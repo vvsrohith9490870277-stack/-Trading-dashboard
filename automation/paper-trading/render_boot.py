@@ -198,13 +198,18 @@ class _AuditCtx:
     audit.event needs .now(), .NS and (optionally) .pf/.si policy
     versions; the supervisor never imports the engine, so this shim
     supplies them. The event's timestamps come from now() (IST-aware).
+    `now` pins the clock (tests pass the tick's fake now so the
+    event's session_day is the day being supervised, not wall-clock
+    today); without it, now() is the real time.
     """
 
-    def __init__(self, namespace):
+    def __init__(self, namespace, now=None):
         self.NS = namespace
+        self._now = now
 
     def now(self):
-        return datetime.now(IST)
+        return self._now if self._now is not None \
+            else datetime.now(IST)
 
 
 def emit_probe_audit(store, namespace, result):
@@ -243,38 +248,49 @@ def emit_probe_audit(store, namespace, result):
         return False
 
 
-def emit_scan_abandoned_audit(store, namespace, remaining, reserve):
+def emit_scan_abandoned_audit(store, namespace, remaining=None,
+                              reserve=None,
+                              reason='fyers_budget_below_scan_retry_reserve',
+                              day=None):
     """Write the 'scan_abandoned' audit event for a scan retry the
     supervisor refused to start because the remaining Fyers day
     budget is below the reserve kept for EOD and sync_history
-    (I23 on Render).
+    (I23 on Render) — or, with reason 'scan_deadline_reached', for a
+    day whose scan-retry deadline passed with no ok scan (I23
+    rework, Grok review).
 
     Severity ERROR, so the I22 email alert (ERROR audit events)
     picks it up. Returns True when the row was written. Returns
     False when an event for this namespace and day is already
     recorded — at most one abandon event per day, so a low budget
-    does not spam one event per tick — or when the row could not be
-    written (e.g. the paper_events table is missing on a fresh
-    store). Never raises. Only allowlisted fields are written
+    (or a passed deadline) does not spam one event per tick — or
+    when the row could not be written (e.g. the paper_events table
+    is missing on a fresh store). `day` is the IST date the event
+    belongs to (the supervisor passes its tick's day, so a fake
+    clock in tests names the right day); without it, today is used.
+    Never raises. Only allowlisted fields are written
     (audit.clean drops the rest).
     """
     import audit as al
     try:
-        day = datetime.now(IST).date().isoformat()
+        day = day or datetime.now(IST).date()
+        if isinstance(day, str):
+            day = datetime.fromisoformat(day).date()
         try:
             rows = store.execute(
                 'SELECT 1 AS x FROM paper_events WHERE namespace=?'
                 ' AND event_type=? AND session_day=? LIMIT 1',
-                (namespace, 'scan_abandoned', day))
+                (namespace, 'scan_abandoned', day.isoformat()))
             if rows:
                 return False
         except Exception:
             pass
-        ctx = _AuditCtx(namespace)
+        ctx = _AuditCtx(namespace, now=datetime.combine(
+            day, datetime.min.time(), tzinfo=IST))
         row = al.event(
             ctx, 'scan_abandoned',
             outcome='abandoned', severity='ERROR',
-            reason='fyers_budget_below_scan_retry_reserve',
+            reason=reason,
             remaining_budget_requests=remaining,
             scan_retry_reserve_requests=reserve)
         sql, params = al.statements([row])[0]
