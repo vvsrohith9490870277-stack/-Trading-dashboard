@@ -332,7 +332,7 @@ function PagedTab({view, apiView, params = {}, columns, scope, strategy, refresh
       {selected && <RowDetail view={view} row={selected.r} onClose={() => setSelected(null)}/>}
     </>}
     <div className="ad-pager wide">
-      <span>{data ? `${rows.length ? `${(page - 1) * LIMIT + 1}–${(page - 1) * LIMIT + rows.length}` : 0} of ${total} · page ${page} of ${Math.max(1, Math.ceil(total / LIMIT))} · server-paginated; column sort applies to this page` : ' '}</span>
+      <span>{data ? `${rows.length ? `${(page - 1) * LIMIT + 1}–${(page - 1) * LIMIT + rows.length}` : 0} of ${total}${data?.totalCapped ? '+' : ''} · page ${page} of ${Math.max(1, Math.ceil(total / LIMIT))} · server-paginated; column sort applies to this page` : ' '}</span>
       <div><button disabled={page <= 1 || loading} onClick={() => setPage(page - 1)}>Previous</button><button disabled={page * LIMIT >= total || loading} onClick={() => setPage(page + 1)}>Next</button></div>
     </div>
   </div>;
@@ -619,8 +619,8 @@ function RunHealth({data}) {
   const h = data?.health;
   if (!h) return null;
   return <div className="ad-tiles">
-    {h.latestByKind.map(r => <Tile key={r.kind} label={`Last ${r.kind}`} value={<Tag tone={statusTone(r.status)}>{r.status}</Tag>} hint={`${at(r.at)} · ${r.runs} runs`}/>)}
-    <Tile label="Last accepted quote" value={at(h.lastAcceptedQuoteAt)} hint={`${h.quotedSymbols} symbols ever quoted`}/>
+    {h.latestByKind.map(r => <Tile key={r.kind} label={`Last ${r.kind}`} value={<Tag tone={statusTone(r.status)}>{r.status}</Tag>} hint={`${at(r.at)} · ${r.runs}${Number(r.runs) >= 5000 ? '+' : ''} runs`}/>)}
+    <Tile label="Last accepted quote" value={at(h.lastAcceptedQuoteAt)} hint={`${h.quotedSymbols} symbols quoted on the latest quote day and the day before`}/>
   </div>;
 }
 

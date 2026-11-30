@@ -62,6 +62,14 @@ export function publicError(error){
  if(/no such table/i.test(message))return {code:'DB_SCHEMA_MISSING',message:'The configured database does not contain the expected paper tables. Check the server database selection.'};
  return {code:'DATA_UNAVAILABLE',message:'The paper database could not be reached. Check server connectivity or try refreshing shortly.'};
 }
+// Turso read budget: Turso bills every row a statement scans, so reads of the
+// two big append-only tables (paper_quote_audit, paper_runs) are always
+// index-served and bounded. Totals for those tables are counts capped at
+// ROW_COUNT_CAP rows (totalCapped tells the UI to show "N+").
+export const ROW_COUNT_CAP=5000;
+const CAPPED_COUNT_VIEWS=new Set(['runs','quotes']);
+// YYYY-MM-DD +/- n calendar days (UTC arithmetic on a plain date string).
+const shiftDay=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
 // Only fixed SELECT statements below. No client SQL, namespaces, writes or broker access.
 export async function readDashboard(options,execute,now=new Date()){
  const run=execute??(async(sql,args)=>(await getClient().execute({sql,args})).rows);
@@ -71,7 +79,8 @@ export async function readDashboard(options,execute,now=new Date()){
  if(['analytics','scan','qualifiers','prefilter'].includes(options.view)){try{return await readAutomation({...options,day,book},select,now);}catch(error){const e=publicError(error);return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,available:false,error:e};}}
  if(options.view==='demo'){if(options.strategy!==null)throw new Error('BAD_REQUEST');const rows=await select(DEMO_SELECT,[DEMO_NAMESPACE]);return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,demoNamespace:DEMO_NAMESPACE,excludedFromPerformance:true,rows};}
  if(options.view==='history'){
-  const raw=await select('SELECT quote_at,price FROM paper_quote_audit WHERE namespace=? AND symbol=? AND accepted=1 AND price>0 AND quote_at IS NOT NULL ORDER BY quote_at DESC,id DESC LIMIT 60',[book,options.symbol]);
+  // Newest 2000 accepted rows of the symbol by index (namespace,symbol,accepted,id), then the newest 60 by quote time.
+  const raw=await select('SELECT quote_at,price FROM (SELECT id,quote_at,price FROM paper_quote_audit WHERE namespace=? AND symbol=? AND accepted=1 ORDER BY id DESC LIMIT 2000) WHERE price>0 AND quote_at IS NOT NULL ORDER BY quote_at DESC,id DESC LIMIT 60',[book,options.symbol]);
   const seen=new Set();const rows=raw.filter(r=>{if(seen.has(r.quote_at))return false;seen.add(r.quote_at);return numeric(r.price)>0;}).reverse();
   return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,symbol:options.symbol,source:'Accepted recorded Fyers quotes',rows};
  }
@@ -89,14 +98,16 @@ export async function readDashboard(options,execute,now=new Date()){
   if(options.status!==undefined){where+=' AND status=?';args.push(options.status);}
   if(options.kind!==undefined){where+=' AND kind=?';args.push(options.kind);}
   if(options.accepted!==undefined){where+=' AND accepted=?';args.push(options.accepted);}
-  if(options.scope==='today'){where+=` AND date(${d.date},'+5 hours','+30 minutes')=?`;args.push(day);}
+  // Today (IST): an index-friendly string range that covers both UTC 'Z' and IST-offset timestamps of the day, plus the exact IST date test.
+  if(options.scope==='today'){where+=` AND date(${d.date},'+5 hours','+30 minutes')=? AND ${d.date}>=? AND ${d.date}<?`;args.push(day,shiftDay(day,-1),shiftDay(day,1));}
   const pageArgs=[...args,options.limit,(options.page-1)*options.limit];
   const rowsSql=fields=>`SELECT ${fields} FROM ${d.table} WHERE ${where} ORDER BY ${d.order} LIMIT ? OFFSET ?`;
   // Newer engine columns (pending_exit on positions, execution_path on fills) are read when present; older databases fall back to the base fields.
   const extra={positions:',pending_exit,pending_exit_since',fills:',execution_path'}[options.view];
   const readRows=async()=>{if(!extra)return select(rowsSql(d.fields),pageArgs);try{return await select(rowsSql(d.fields+extra),pageArgs);}catch(e){if(/no such column/i.test(String(e?.message??'')))return select(rowsSql(d.fields),pageArgs);throw e;}};
-  const [counts,rows]=await Promise.all([select(`SELECT COUNT(*) AS total FROM ${d.table} WHERE ${where}`,args),readRows()]);
-  const base={readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,view:options.view,market:marketState(now),page:options.page,limit:options.limit,total:Number(counts[0].total)};
+  const countSql=CAPPED_COUNT_VIEWS.has(options.view)?`SELECT COUNT(*) AS total FROM (SELECT 1 FROM ${d.table} WHERE ${where} LIMIT ${ROW_COUNT_CAP})`:`SELECT COUNT(*) AS total FROM ${d.table} WHERE ${where}`;
+  const [counts,rows]=await Promise.all([select(countSql,args),readRows()]);
+  const base={readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,view:options.view,market:marketState(now),page:options.page,limit:options.limit,total:Number(counts[0].total),...(CAPPED_COUNT_VIEWS.has(options.view)?{totalCapped:Number(counts[0].total)>=ROW_COUNT_CAP}:{})};
   if(options.view==='positions'){
    // Stop / target / exit rule per position: S7 trail = trail_level(high_water) from config TRAIL; S1-6 rule levels only from stored completed bars.
    const views=rows.map(r=>positionView(r,now.getTime()));const [inputs,pauses,costs,entries]=await Promise.all([loadExitInputs(select,book,views),pauseStates(select,book),entryCosts(select,book,views),entrySignals(select,book,views)]);
@@ -112,7 +123,8 @@ export async function readDashboard(options,execute,now=new Date()){
    // Pending orders: exits carry the held position's current stop / rule level; entries carry the policy sizing context and the signal-bar close.
    // Current price for each order's stock: the latest accepted recorded quote (never fetched live here).
    const qs=[...new Set(rows.map(r=>r.symbol))];const lastQuote=new Map();
-   if(qs.length)for(const q of await select(`SELECT q.symbol,q.price,q.quote_at FROM paper_quote_audit q WHERE q.namespace=? AND q.accepted=1 AND q.price>0 AND q.symbol IN (${qs.map(()=>'?').join(',')}) AND q.id=(SELECT MAX(m.id) FROM paper_quote_audit m WHERE m.namespace=q.namespace AND m.symbol=q.symbol AND m.accepted=1 AND m.price>0)`,[book,...qs]))lastQuote.set(q.symbol,{price:numeric(q.price),quote_at:q.quote_at??null});
+   // One index seek per symbol on (namespace,symbol,accepted,id): newest accepted row with a positive price.
+   if(qs.length)for(const q of await select(`SELECT q.symbol,q.price,q.quote_at FROM paper_quote_audit q WHERE q.id IN (SELECT (SELECT m.id FROM paper_quote_audit m WHERE m.namespace=? AND m.symbol=s.value AND m.accepted=1 AND m.price>0 ORDER BY m.id DESC LIMIT 1) FROM json_each(?) s) LIMIT ${qs.length}`,[book,JSON.stringify(qs)]))lastQuote.set(q.symbol,{price:numeric(q.price),quote_at:q.quote_at??null});
    const pend=rows.filter(r=>r.status==='pending');let held=[],plans=new Map(),closes=new Map(),pauses={available:false,rows:[]};
    if(pend.length){
     const sells=pend.filter(r=>r.side==='SELL'),buys=pend.filter(r=>r.side==='BUY');
