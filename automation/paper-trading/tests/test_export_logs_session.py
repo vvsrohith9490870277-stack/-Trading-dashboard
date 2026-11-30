@@ -41,21 +41,29 @@ class ExportLogsSessionTests(unittest.TestCase):
         for suffix in ('', '-wal', '-shm', '-journal'):
             Path(str(self.db) + suffix).unlink(missing_ok=True)
 
-    def _run(self, *args):
+    def _env(self):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(('TURSO_', 'PAPER_', 'RENDER_'))}
         env.update({'PAPER_RUNTIME': 'render', 'RENDER_MODE': 'live',
                     'PAPER_TEST_DATABASE': str(self.db),
                     'PAPER_STATE_DIR': self.tmp.name,
                     'PAPER_SESSIOND_DISABLE': '1'})
+        return env
+
+    def _run(self, *args):
         # exactly what the scheduler runs (render_app._job_runner)
         return subprocess.run([sys.executable, 'engine.py', 'export-logs',
                                *args], capture_output=True, text=True,
-                              env=env, timeout=300, cwd=str(ROOT))
+                              env=self._env(), timeout=300, cwd=str(ROOT))
 
     def _expected(self):
-        import engine as e
-        return e.completed_day(e.now()).isoformat()
+        # a fresh process: other tests in the suite patch the imported engine
+        r = subprocess.run([sys.executable, '-c', 'import engine as e;'
+                            'print(e.completed_day(e.now()).isoformat())'],
+                           capture_output=True, text=True, env=self._env(),
+                           timeout=120, cwd=str(ROOT))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip().splitlines()[-1]
 
     def test_scheduled_job_without_session_exports_latest_completed(self):
         sched = json.loads((ROOT / 'render_schedule.json').read_text())
