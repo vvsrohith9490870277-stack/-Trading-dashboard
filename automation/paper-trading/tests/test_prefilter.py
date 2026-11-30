@@ -1,4 +1,5 @@
 import unittest,sys,uuid
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 import numpy as np,pandas as pd
@@ -50,6 +51,19 @@ class CalculationTests(unittest.TestCase):
     if 'open,high' in sql:rows[0]['trade_date']='2026-11-04'
     return rows
   with self.assertRaisesRegex(RuntimeError,'missing_verified_exchange_session'):p.benchmark(e,GapDB(),date(2026,11,6))
+ def test_benchmark_session_check_uses_policy_symbol(self):
+  # The expected-session query must read the policy benchmark symbol
+  # (NIFTY50-INDEX), not a hardcoded 'NIFTY500'. A row stored under the
+  # wrong symbol must not fail the check: with the hardcoded value the
+  # stray Saturday row below raises spuriously; with the policy value the
+  # same check passes.
+  class SymbolDB:
+   def query(self,sql,args):
+    if 'open,high' in sql:return [{'trade_date':'2026-11-05','open':100,'high':101,'low':99,'close':100,'volume':0},{'trade_date':'2026-11-06','open':101,'high':102,'low':100,'close':101,'volume':0}]
+    if args[0]=='NIFTY500':return [{'trade_date':'2026-11-07'}]
+    return [{'trade_date':'2026-11-05'},{'trade_date':'2026-11-06'}]
+  from datetime import date
+  out=p.benchmark(e,SymbolDB(),date(2026,11,6));self.assertEqual(len(out),2)
  def test_strict_trend_not_equal(self):
   s,b=frames();s[['open','close']]=100;s.high=101;s.low=99;r=p.evaluate(s,b,'2026-11-06');self.assertFalse(r['checks']['close_above_sma50']);self.assertFalse(r['checks']['sma50_above_sma200']);self.assertFalse(r['checks']['return20_positive'])
 
@@ -102,6 +116,118 @@ class EntryGuardTests(unittest.TestCase):
   def indicator(i,g):return g.assign(entry_condition=True,exit_condition=True)
   with patch.object(e,'now',return_value=fixtures.T.replace(hour=16)),patch.object(e,'universe',return_value=['RELIANCE-EQ']),patch.object(e,'read_history',return_value=s),patch.object(e.pf,'benchmark',return_value=b),patch.object(e.pf,'evaluate',return_value={'status':'FAIL'}),patch.object(e,'indicator',side_effect=indicator):
    r=e.scan(self.db,None);self.assertEqual(r['signals_queued'],1);q=self.db.query("SELECT side FROM paper_signals WHERE namespace=? AND status='pending'",(e.NS,));self.assertEqual([x['side'] for x in q],['SELL']);self.assertEqual(r['latest_qualifiers'],0)
+ def test_stale_held_position_exits_and_alerts_after_252_sessions(self):
+  self.assertTrue(e.fill(self.db,self.signal(),self.quote(),fixtures.T)['filled'])
+  self.db.batch([('UPDATE paper_positions SET entry_at=? WHERE namespace=? AND strategy=1 AND symbol=?',('2025-09-01T09:15:00+05:30',e.NS,'RELIANCE-EQ'))])
+  self.db.batch([('INSERT INTO paper_watermarks VALUES(?,?,?,?)',(e.NS,1,'RELIANCE-EQ','2026-11-06'))])
+  dates=pd.bdate_range(end='2026-11-09',periods=300).strftime('%Y-%m-%d')
+  def f(c):return pd.DataFrame({'trade_date':dates,'open':c,'high':c+1,'low':c-1,'close':c,'volume':100.})
+  s=f(100.);s['symbol']='RELIANCE-EQ';b=f(100.)
+  with patch.object(e,'now',return_value=fixtures.T.replace(hour=16)),patch.object(e,'universe',return_value=['RELIANCE-EQ']),patch.object(e,'read_history',return_value=s),patch.object(e.pf,'benchmark',return_value=b),patch.object(e.pf,'evaluate',return_value={'status':'PASS'}):
+   r=e.scan(self.db,None)
+  q=self.db.query("SELECT side,reason FROM paper_signals WHERE namespace=? AND strategy=1 AND symbol='RELIANCE-EQ' AND side='SELL' AND status='pending'",(e.NS,));self.assertEqual(len(q),1);self.assertTrue(q[0]['reason'].startswith('stale_held_exit'))
+  import json as _json;ev=self.db.query("SELECT data_json FROM paper_events WHERE namespace=? AND event_type='stale_held_position'",(e.NS,));self.assertEqual(len(ev),1);self.assertGreaterEqual(_json.loads(ev[0]['data_json'])['held_sessions'],252)
+ def test_stale_held_boundary_exactly_252_sessions_exits(self):
+  # F18 boundary: held exactly 252 sessions MUST exit. The frame has 300
+  # business days ending 2026-11-09, but session_inputs.filter_history
+  # removes 15 NSE holidays, leaving 285 rows the engine counts. Entry on
+  # 2025-10-31 (the 34th filtered session) puts exactly 252 bars in
+  # [entry_day, bar]. held_sessions is asserted == 252, not >=, so this
+  # test pins the exact threshold: it fails if the threshold moves to 253.
+  self.assertTrue(e.fill(self.db,self.signal(),self.quote(),fixtures.T)['filled'])
+  dates=pd.bdate_range(end='2026-11-09',periods=300).strftime('%Y-%m-%d')
+  self.db.batch([('UPDATE paper_positions SET entry_at=? WHERE namespace=? AND strategy=1 AND symbol=?',('2025-10-31T09:15:00+05:30',e.NS,'RELIANCE-EQ'))])
+  self.db.batch([('INSERT INTO paper_watermarks VALUES(?,?,?,?)',(e.NS,1,'RELIANCE-EQ','2026-11-06'))])
+  def f(c):return pd.DataFrame({'trade_date':dates,'open':c,'high':c+1,'low':c-1,'close':c,'volume':100.})
+  s=f(100.);s['symbol']='RELIANCE-EQ';b=f(100.)
+  with patch.object(e,'now',return_value=fixtures.T.replace(hour=16)),patch.object(e,'universe',return_value=['RELIANCE-EQ']),patch.object(e,'read_history',return_value=s),patch.object(e.pf,'benchmark',return_value=b),patch.object(e.pf,'evaluate',return_value={'status':'PASS'}):
+   r=e.scan(self.db,None)
+  q=self.db.query("SELECT side,reason FROM paper_signals WHERE namespace=? AND strategy=1 AND symbol='RELIANCE-EQ' AND side='SELL' AND status='pending'",(e.NS,));self.assertEqual(len(q),1);self.assertTrue(q[0]['reason'].startswith('stale_held_exit'))
+  import json as _json;ev=self.db.query("SELECT data_json FROM paper_events WHERE namespace=? AND event_type='stale_held_position'",(e.NS,));self.assertEqual(len(ev),1);self.assertEqual(_json.loads(ev[0]['data_json'])['held_sessions'],252)
+ def test_stale_held_boundary_exactly_251_sessions_does_not_exit(self):
+  # F18 boundary: held exactly 251 sessions must NOT exit. Entry on
+  # 2025-11-03 (the 35th filtered session, one session after the 252
+  # entry) puts exactly 251 bars in [entry_day, bar]. This test pins the
+  # exact threshold: it fails if the threshold moves to 251 (the 251-held
+  # position would then exit).
+  self.assertTrue(e.fill(self.db,self.signal(),self.quote(),fixtures.T)['filled'])
+  dates=pd.bdate_range(end='2026-11-09',periods=300).strftime('%Y-%m-%d')
+  self.db.batch([('UPDATE paper_positions SET entry_at=? WHERE namespace=? AND strategy=1 AND symbol=?',('2025-11-03T09:15:00+05:30',e.NS,'RELIANCE-EQ'))])
+  self.db.batch([('INSERT INTO paper_watermarks VALUES(?,?,?,?)',(e.NS,1,'RELIANCE-EQ','2026-11-06'))])
+  def f(c):return pd.DataFrame({'trade_date':dates,'open':c,'high':c+1,'low':c-1,'close':c,'volume':100.})
+  s=f(100.);s['symbol']='RELIANCE-EQ';b=f(100.)
+  with patch.object(e,'now',return_value=fixtures.T.replace(hour=16)),patch.object(e,'universe',return_value=['RELIANCE-EQ']),patch.object(e,'read_history',return_value=s),patch.object(e.pf,'benchmark',return_value=b),patch.object(e.pf,'evaluate',return_value={'status':'PASS'}):
+   r=e.scan(self.db,None)
+  q=self.db.query("SELECT side FROM paper_signals WHERE namespace=? AND strategy=1 AND symbol='RELIANCE-EQ' AND side='SELL' AND status='pending'",(e.NS,));self.assertEqual(q,[])
+  ev=self.db.query("SELECT data_json FROM paper_events WHERE namespace=? AND event_type='stale_held_position'",(e.NS,));self.assertEqual(ev,[])
+ def test_recently_held_position_does_not_exit_as_stale(self):
+  self.assertTrue(e.fill(self.db,self.signal(),self.quote(),fixtures.T)['filled'])
+  self.db.batch([('UPDATE paper_positions SET entry_at=? WHERE namespace=? AND strategy=1 AND symbol=?',('2026-11-06T09:15:00+05:30',e.NS,'RELIANCE-EQ'))])
+  self.db.batch([('INSERT INTO paper_watermarks VALUES(?,?,?,?)',(e.NS,1,'RELIANCE-EQ','2026-11-06'))])
+  dates=pd.bdate_range(end='2026-11-09',periods=300).strftime('%Y-%m-%d')
+  def f(c):return pd.DataFrame({'trade_date':dates,'open':c,'high':c+1,'low':c-1,'close':c,'volume':100.})
+  s=f(100.);s['symbol']='RELIANCE-EQ';b=f(100.)
+  with patch.object(e,'now',return_value=fixtures.T.replace(hour=16)),patch.object(e,'universe',return_value=['RELIANCE-EQ']),patch.object(e,'read_history',return_value=s),patch.object(e.pf,'benchmark',return_value=b),patch.object(e.pf,'evaluate',return_value={'status':'PASS'}):
+   r=e.scan(self.db,None)
+  q=self.db.query("SELECT side FROM paper_signals WHERE namespace=? AND strategy=1 AND symbol='RELIANCE-EQ' AND side='SELL' AND status='pending'",(e.NS,));self.assertEqual(q,[])
+  ev=self.db.query("SELECT data_json FROM paper_events WHERE namespace=? AND event_type='stale_held_position'",(e.NS,));self.assertEqual(ev,[])
+ def test_missed_s7_trail_touch_queues_sell_and_keeps_alert(self):
+  # I19: a completed bar touched the S7 trail (low 89.0 below the 90.0
+  # trail on high_water 100.0) while the position stayed open, i.e. the
+  # monitor missed it. The scan must queue a SELL for the next session
+  # AND still write the old missed_stop_touch alert. The indicator is
+  # pinned to no-exit so the only exit source is the missed touch.
+  self.assertTrue(e.fill(self.db,self.signal(strategy=7),self.quote(),fixtures.T)['filled'])
+  self.db.batch([('UPDATE paper_positions SET entry_at=?,high_water=? WHERE namespace=? AND strategy=7 AND symbol=?',('2026-11-06T09:15:00+05:30',100.0,e.NS,'RELIANCE-EQ'))])
+  self.db.batch([('INSERT INTO paper_watermarks VALUES(?,?,?,?)',(e.NS,7,'RELIANCE-EQ','2026-11-06'))])
+  dates=pd.bdate_range(end='2026-11-09',periods=300).strftime('%Y-%m-%d')
+  def f(c):return pd.DataFrame({'trade_date':dates,'open':c,'high':c+1,'low':c-1,'close':c,'volume':100.})
+  s=f(100.);s['symbol']='RELIANCE-EQ';s.loc[s.index[-1],'low']=89.0
+  b=f(100.)
+  def indicator(i,g):return g.assign(entry_condition=False,exit_condition=False)
+  with patch.object(e,'now',return_value=fixtures.T.replace(hour=16)),patch.object(e,'universe',return_value=['RELIANCE-EQ']),patch.object(e,'read_history',return_value=s),patch.object(e.pf,'benchmark',return_value=b),patch.object(e.pf,'evaluate',return_value={'status':'PASS'}),patch.object(e,'indicator',side_effect=indicator):
+   r=e.scan(self.db,None)
+  self.assertEqual(r['signals_queued'],1)
+  q=self.db.query("SELECT side,reason,bar_date,eligible_date FROM paper_signals WHERE namespace=? AND strategy=7 AND symbol='RELIANCE-EQ' AND side='SELL' AND status='pending'",(e.NS,));self.assertEqual(len(q),1);self.assertEqual(q[0]['reason'],'missed_trail_touch');self.assertEqual(q[0]['bar_date'],'2026-11-09');self.assertEqual(q[0]['eligible_date'],'2026-11-11')
+  import json as _json;ev=self.db.query("SELECT data_json FROM paper_events WHERE namespace=? AND event_type='missed_stop_touch'",(e.NS,));self.assertEqual(len(ev),1);d=_json.loads(ev[0]['data_json']);self.assertEqual(d['bar_date'],'2026-11-09');self.assertEqual(d['threshold'],90.0);self.assertEqual(d['price'],89.0)
+ def test_missed_s7_trail_touch_not_queued_when_untouched(self):
+  # I19 guard: with the trail untouched (last-bar low 99.0, above the
+  # 90.0 trail), the same scan must queue NO SELL and write NO alert.
+  self.assertTrue(e.fill(self.db,self.signal(strategy=7),self.quote(),fixtures.T)['filled'])
+  self.db.batch([('UPDATE paper_positions SET entry_at=?,high_water=? WHERE namespace=? AND strategy=7 AND symbol=?',('2026-11-06T09:15:00+05:30',100.0,e.NS,'RELIANCE-EQ'))])
+  self.db.batch([('INSERT INTO paper_watermarks VALUES(?,?,?,?)',(e.NS,7,'RELIANCE-EQ','2026-11-06'))])
+  dates=pd.bdate_range(end='2026-11-09',periods=300).strftime('%Y-%m-%d')
+  def f(c):return pd.DataFrame({'trade_date':dates,'open':c,'high':c+1,'low':c-1,'close':c,'volume':100.})
+  s=f(100.);s['symbol']='RELIANCE-EQ'
+  b=f(100.)
+  def indicator(i,g):return g.assign(entry_condition=False,exit_condition=False)
+  with patch.object(e,'now',return_value=fixtures.T.replace(hour=16)),patch.object(e,'universe',return_value=['RELIANCE-EQ']),patch.object(e,'read_history',return_value=s),patch.object(e.pf,'benchmark',return_value=b),patch.object(e.pf,'evaluate',return_value={'status':'PASS'}),patch.object(e,'indicator',side_effect=indicator):
+   r=e.scan(self.db,None)
+  self.assertEqual(r['signals_queued'],0)
+  q=self.db.query("SELECT side FROM paper_signals WHERE namespace=? AND strategy=7 AND symbol='RELIANCE-EQ' AND side='SELL' AND status='pending'",(e.NS,));self.assertEqual(q,[])
+  ev=self.db.query("SELECT data_json FROM paper_events WHERE namespace=? AND event_type='missed_stop_touch'",(e.NS,));self.assertEqual(ev,[])
+ def test_split_ex_date_does_not_cause_false_exit(self):
+  self.assertTrue(e.fill(self.db,self.signal(),self.quote(),fixtures.T)['filled'])
+  self.db.batch([('INSERT INTO paper_corporate_actions(symbol,ex_date,kind,ratio_num,ratio_den,cash_paise,source,recorded_at) VALUES(?,?,?,?,?,?,?,?)',('RELIANCE-EQ','2026-11-09','SPLIT',2,1,None,'TEST',fixtures.T.isoformat()))])
+  self.db.batch([('INSERT INTO paper_watermarks VALUES(?,?,?,?)',(e.NS,1,'RELIANCE-EQ','2026-11-06'))])
+  dates=pd.bdate_range(end='2026-11-09',periods=253).strftime('%Y-%m-%d')
+  def f(c):return pd.DataFrame({'trade_date':dates,'open':c,'high':c+1,'low':c-1,'close':c,'volume':100.})
+  s=f(100.);s.loc[s.index[-1],['open','high','low','close']]=[50.,51.,49.,50.];s['symbol']='RELIANCE-EQ';b=f(100.)
+  with patch.object(e,'now',return_value=fixtures.T.replace(hour=16)),patch.object(e,'universe',return_value=['RELIANCE-EQ']),patch.object(e,'read_history',return_value=s),patch.object(e.pf,'benchmark',return_value=b),patch.object(e.pf,'evaluate',return_value={'status':'PASS'}):
+   r=e.scan(self.db,None)
+  q=self.db.query("SELECT side FROM paper_signals WHERE namespace=? AND side='SELL' AND status='pending'",(e.NS,));self.assertEqual(q,[])
+ def test_split_exit_fires_without_corporate_action_record(self):
+  # Control for the test above: with no corporate-action record the engine
+  # cannot know about the split, so the raw-price exit fires. This pins the
+  # pre-fix behaviour the back-adjustment corrects.
+  self.assertTrue(e.fill(self.db,self.signal(),self.quote(),fixtures.T)['filled'])
+  self.db.batch([('INSERT INTO paper_watermarks VALUES(?,?,?,?)',(e.NS,1,'RELIANCE-EQ','2026-11-06'))])
+  dates=pd.bdate_range(end='2026-11-09',periods=253).strftime('%Y-%m-%d')
+  def f(c):return pd.DataFrame({'trade_date':dates,'open':c,'high':c+1,'low':c-1,'close':c,'volume':100.})
+  s=f(100.);s.loc[s.index[-1],['open','high','low','close']]=[50.,51.,49.,50.];s['symbol']='RELIANCE-EQ';b=f(100.)
+  with patch.object(e,'now',return_value=fixtures.T.replace(hour=16)),patch.object(e,'universe',return_value=['RELIANCE-EQ']),patch.object(e,'read_history',return_value=s),patch.object(e.pf,'benchmark',return_value=b),patch.object(e.pf,'evaluate',return_value={'status':'PASS'}):
+   r=e.scan(self.db,None)
+  q=self.db.query("SELECT side,reason FROM paper_signals WHERE namespace=? AND strategy=1 AND symbol='RELIANCE-EQ' AND side='SELL' AND status='pending'",(e.NS,));self.assertEqual(len(q),1);self.assertTrue(q[0]['reason'].startswith('daily_exit'))
  def test_unfiltered_legacy_input_proof_cannot_fill(self):
   for sql,args in [('DELETE FROM paper_entry_input_proofs WHERE namespace=?',(e.NS,)),('UPDATE paper_entry_input_proofs SET policy_version=? WHERE namespace=?',('old_inputs',e.NS)),('UPDATE paper_entry_input_proofs SET observed_at=? WHERE namespace=?',('2000-01-01',e.NS)),('UPDATE paper_qualifier_states SET checklist_json=? WHERE namespace=?',('{}',e.NS))]:
    signal=self.signal();self.db.batch([(sql,args)]);self.assertFalse(e.fill(self.db,signal,self.quote(),fixtures.T)['filled'])
@@ -113,3 +239,42 @@ class EntryGuardTests(unittest.TestCase):
   with patch.object(e,'now',return_value=fixtures.T.replace(hour=16)),patch.object(e,'universe',return_value=['RELIANCE-EQ']),patch.object(e,'read_history',return_value=s),patch.object(e.pf,'benchmark',return_value=s),patch.object(e.pf,'evaluate',return_value={'status':'PASS'}),patch.object(e,'indicator',side_effect=indicator):
    report=e.scan(self.db,None,snapshot_only=True)
   self.assertEqual(seen,list(range(1,8)));self.assertEqual(report['signals_queued'],0);self.assertFalse(report['input_validation']['raw_rows_mutated'])
+ def _rerun_scan_frames(self):
+  # Bar D is 2026-11-06 (Friday); the signal is eligible 2026-11-09 (Monday), so a fill at
+  # fixtures.T (2026-11-09 10:00) is eligible. The two scans run at 16:00 and 17:00 on 2026-11-06.
+  s,b=frames();s['symbol']='RELIANCE-EQ'
+  return s,b
+ def _scan_at(self,s,b,when):
+  def indicator(i,g):return g.assign(entry_condition=True,exit_condition=False)
+  with patch.object(e,'now',return_value=when),patch.object(e,'universe',return_value=['RELIANCE-EQ']),patch.object(e,'read_history',return_value=s),patch.object(e.pf,'benchmark',return_value=b),patch.object(e.pf,'evaluate',return_value={'status':'PASS'}),patch.object(e,'indicator',side_effect=indicator):
+   return e.scan(self.db,None)
+ def test_scan_rerun_same_bar_keeps_pending_buy_fillable(self):
+  s,b=self._rerun_scan_frames()
+  self.db.batch([('INSERT INTO paper_watermarks VALUES(?,?,?,?)',(e.NS,1,'RELIANCE-EQ','2026-11-05'))])
+  t1=(fixtures.T-timedelta(days=3)).replace(hour=16);t2=(fixtures.T-timedelta(days=3)).replace(hour=17)
+  r1=self._scan_at(s,b,t1);self.assertEqual(r1['signals_queued'],1)
+  rows=self.db.query("SELECT * FROM paper_signals WHERE namespace=? AND status='pending'",(e.NS,));self.assertEqual(len(rows),1);sid=rows[0]['id']
+  self.assertEqual(self.db.query("SELECT observed_at FROM paper_entry_input_proofs WHERE namespace=? AND signal_id=?",(e.NS,sid))[0]['observed_at'],t1.isoformat())
+  r2=self._scan_at(s,b,t2);self.assertEqual(r2['signals_queued'],0)
+  self.seed_adv('RELIANCE-EQ',200000000)
+  signal=self.db.query("SELECT * FROM paper_signals WHERE namespace=? AND id=?",(e.NS,sid))[0]
+  # The signal is eligible on 2026-11-08 (the Muhurat special session 14:20-15:15, the next
+  # session after bar 2026-11-06), so the fill runs then, with a fresh quote inside that session.
+  tf=(fixtures.T-timedelta(days=1)).replace(hour=14,minute=30)
+  r=e.fill(self.db,signal,{'symbol':'RELIANCE-EQ','price':100,'quote_at':tf.isoformat()},tf);self.assertTrue(r['filled'],r)
+  self.assertEqual(self.db.query("SELECT observed_at FROM paper_entry_input_proofs WHERE namespace=? AND signal_id=?",(e.NS,sid))[0]['observed_at'],t2.isoformat())
+  self.assertEqual(self.db.query("SELECT scanned_at FROM paper_qualifier_states WHERE namespace=? AND symbol=? AND strategy=1 AND bar_date='2026-11-06'",(e.NS,'RELIANCE-EQ'))[0]['scanned_at'],t2.isoformat())
+  self.assertEqual(self.db.query("SELECT observed_at FROM paper_prefilter_states WHERE namespace=? AND symbol=? AND bar_date='2026-11-06'",(e.NS,'RELIANCE-EQ'))[0]['observed_at'],t2.isoformat())
+ def test_scan_rerun_does_not_rewrite_proof_of_non_pending_signal(self):
+  s,b=self._rerun_scan_frames()
+  self.db.batch([('INSERT INTO paper_watermarks VALUES(?,?,?,?)',(e.NS,1,'RELIANCE-EQ','2026-11-05'))])
+  t1=(fixtures.T-timedelta(days=3)).replace(hour=16);t2=(fixtures.T-timedelta(days=3)).replace(hour=17)
+  r1=self._scan_at(s,b,t1);self.assertEqual(r1['signals_queued'],1)
+  rows=self.db.query("SELECT * FROM paper_signals WHERE namespace=? AND status='pending'",(e.NS,));self.assertEqual(len(rows),1);sid=rows[0]['id']
+  self.db.batch([("UPDATE paper_signals SET status='blocked_prefilter' WHERE namespace=? AND id=?",(e.NS,sid))])
+  r2=self._scan_at(s,b,t2);self.assertEqual(r2['signals_queued'],0)
+  self.assertEqual(self.db.query("SELECT observed_at FROM paper_entry_input_proofs WHERE namespace=? AND signal_id=?",(e.NS,sid))[0]['observed_at'],t1.isoformat())
+  # the re-run itself happened: qualifier and prefilter advanced to T2, only the proof was held back
+  self.assertEqual(self.db.query("SELECT scanned_at FROM paper_qualifier_states WHERE namespace=? AND symbol=? AND strategy=1 AND bar_date='2026-11-06'",(e.NS,'RELIANCE-EQ'))[0]['scanned_at'],t2.isoformat())
+  self.assertEqual(self.db.query("SELECT observed_at FROM paper_prefilter_states WHERE namespace=? AND symbol=? AND bar_date='2026-11-06'",(e.NS,'RELIANCE-EQ'))[0]['observed_at'],t2.isoformat())
+  self.assertEqual(self.db.query("SELECT status FROM paper_signals WHERE namespace=? AND id=?",(e.NS,sid))[0]['status'],'blocked_prefilter')
