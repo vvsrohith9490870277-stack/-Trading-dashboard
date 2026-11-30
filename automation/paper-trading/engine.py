@@ -1378,8 +1378,10 @@ def main():
   try:
    db=_db();e=sys.modules[__name__]
    if args.command=='export-logs':
-    if not args.session or not 1<=args.max_events<=200000:raise ValueError('export_arguments')
-    print(js(al.export(e,db,args.session,args.format,args.max_events)))
+    # The Render audit_export job runs export-logs without --session: default to the latest completed session (calendar rule as repair-history).
+    session_day=args.session or completed_day(now()).isoformat()
+    if not 1<=args.max_events<=200000:raise ValueError('export_arguments')
+    print(js(al.export(e,db,session_day,args.format,args.max_events)))
    elif args.command=='replay-audit':
     if not 1<=args.max_files<=1000:raise ValueError('replay_arguments')
     print(js(al.replay(e,db,args.max_files)))

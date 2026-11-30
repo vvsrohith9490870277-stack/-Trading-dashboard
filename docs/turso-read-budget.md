@@ -148,6 +148,7 @@ paper_runs ×2, paper_price_bands, paper_decisions ×2, small job tables). That 
 - **Index shapes**: `paper_runs(namespace,kind,at,id)` replaces the proposed `(namespace,kind,id)`. It serves both the
   kind filter and its time order. `paper_quote_audit(namespace,accepted,observed_at,id)` was added for the
   accepted/rejected filter.
-- **Render `audit_export` job**: by the code, Render runs `engine.py export-logs` without `--session`, which the
-  engine rejects (`export_arguments`), so that 18:20 job likely fails every day; the EOD job writes the daily export
-  itself. Not changed here.
+- **Render `audit_export` job** (fixed 30 Nov, approved 23:13 IST): Render ran `engine.py export-logs` without
+  `--session`, which the engine rejected (`export_arguments`), so the 18:20 job failed every day. `export-logs` now
+  defaults to the engine's latest completed session (`completed_day(now())`); an explicit `--session` is unchanged.
+  The 18:00 `revalue` job has the same shape (`revalue-eod` requires `--session`) and is not changed here.
