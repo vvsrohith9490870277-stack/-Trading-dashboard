@@ -412,6 +412,12 @@ def _fill(db,s,q,t):
  ok,why=valid_quote(q,t);reference,path=execution_reference(q,stop=bool(s.get('stop')),stop_level=s.get('stop_level'),pending_exit=bool(s.get('pending_exit')),at=t,side=s.get('side'));guard=market_guard(q,band_for(db,s['symbol'],t.date().isoformat()) if q else None)
  if not ok:
   decide(db,s,t,'SKIP',why,'quote_not_fillable',{'price':q.get('price') if q else None},path);return {'filled':False,'reason':why,'execution_path':path}
+ if book_price(q.get('bid'))==0 and book_price(q.get('ask'))==0:
+  # M6: bid AND ask both zero is an empty book: no counterparty on either side, so no paper fill
+  # (entry or exit). The signal stays pending and is retried on the next quote; nothing is assumed.
+  decide(db,s,t,'SKIP','EMPTY_ORDER_BOOK','bid_and_ask_both_zero_no_fill',{'price':q.get('price'),'bid':0,'ask':0},path)
+  log('order_skipped',strategy=s['strategy'],symbol=s['symbol'],signal_id=s.get('id'),cause='EMPTY_ORDER_BOOK',price=q.get('price'),quantity=0)
+  return {'filled':False,'reason':'EMPTY_ORDER_BOOK','quantity':0,'execution_path':path}
  if s['eligible_date']>t.date().isoformat():
   decide(db,s,t,'HOLD','not_yet_eligible','entry_waits_for_eligible_session',{},path);return {'filled':False,'reason':'not_yet_eligible','execution_path':path}
  if s['side']=='SELL':
@@ -441,7 +447,7 @@ def _fill(db,s,q,t):
    _surveillance_alert(db,t,ready)
    return {'filled':False,'reason':'SURVEILLANCE_DATA_MISSING','quantity':0,'execution_path':path}
  r=db.call({'action':'fill','namespace':NS,'signal':s,'quantity':quantity,'price':reference,'isin':ISINS.get(s['symbol']),'quote_at':q['quote_at'],'at':t.isoformat(),'audit_run_id':al.run_id(),'execution_path':path,'strategy_version':RULE_HASH.get(str(s['strategy'])),'circuit':guard['circuit'],'circuit_source':guard['circuit_source'],'series':guard['series'],'surveillance':guard['surveillance'],'lock_unknown':guard['lock_unknown']});log('paper_fill_attempt',strategy=s['strategy'],symbol=s['symbol'],result=r)
- if isinstance(r,dict) and r.get('reason') in ('SLEEVE_SLOT_FULL','ISIN_CAP','INSUFFICIENT_CASH','ADV_FILTER_SKIP','ADV_PARTICIPATION_CAP','CIRCUIT_LOCKED','SERIES_TRANSITION_BE_BZ','ASM_GSM_RESTRICTION','KILL_PAUSE'):
+ if isinstance(r,dict) and r.get('reason') in ('SLEEVE_SLOT_FULL','ISIN_CAP','INSUFFICIENT_CASH','ADV_FILTER_SKIP','ADV_PARTICIPATION_CAP','CIRCUIT_LOCKED','SERIES_TRANSITION_BE_BZ','ASM_GSM_RESTRICTION','KILL_PAUSE','POST_FILL_NOTIONAL_CAP','MASTER_CAPITAL_CAP'):
   log('order_skipped',strategy=s['strategy'],symbol=s['symbol'],signal_id=s['id'],cause=r['reason'],price=reference,open_positions=r.get('open_positions'),max_positions_per_sleeve=cap.POLICY['max_positions_per_sleeve'],max_strategies_per_isin=cap.POLICY['max_strategies_per_isin'],quantity=0)
  if isinstance(r,dict) and 'qty' in r:r['quantity']=r['qty']
  return r

@@ -119,6 +119,18 @@ def price_paise(fill_price):
         raise ValueError('price_requires_positive_paise')
     return paise
 
+def max_slippage_fraction(policy=None):
+    """Largest BUY slippage the frozen policy can produce, as a fraction (I32 tolerance).
+
+    executionSlippage (fees.mjs) charges base_bps + multiplier_bps x (order / ADV) / participation_rate,
+    and the participation cap keeps order / ADV <= participation_rate, so the per-trade maximum is
+    max(base bps) + multiplier bps, times the stress multiplier when stress applies. Every number is
+    read from capital_policy.json; nothing is repeated here (18 bps x 1.5 = 27 bps today)."""
+    p = POLICY if policy is None else policy
+    base = max(p['slippage_base_bps_through_20cr'], p['slippage_base_bps_above_20cr'])
+    return (base + p['slippage_participation_multiplier_bps']) * p['slippage_stress_multiplier'] / 10000
+
+
 def integer_shares(fill_price, target_notional_inr=None):
     """floor(target notional / fill price). Zero means the order cannot buy one share."""
     target = POLICY['target_notional_inr'] if target_notional_inr is None else target_notional_inr
