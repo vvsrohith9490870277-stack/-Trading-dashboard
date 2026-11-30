@@ -210,6 +210,23 @@ def run_job(store, namespace, job, session_day, owner_id, runner):
         else None
     exit_code = result.get('exit_code') if isinstance(result, dict) \
         else None
+    if isinstance(exit_code, int) and exit_code == 75:
+        # EX_TEMPFAIL: the child could not run because the engine
+        # lock was held by another engine command (e.g. the
+        # intraday worker, which takes it every 30 s). A transient
+        # "retry later", not a failure: record 'retry' so the day
+        # is not counted as done and the job is due again next
+        # tick, and so /health shows it instead of hiding it as
+        # 'ok'. (The breaker counts starts, so a persistently busy
+        # lock still trips it after 3 starts in the window.)
+        store.execute(
+            'UPDATE paper_job_runs SET status=?, finished_at=?,'
+            ' exit_code=?, result_json=?'
+            ' WHERE namespace=? AND job=? AND session_day=?',
+            ('retry', _now_iso(), exit_code,
+             json.dumps({**result, 'starts': starts}),
+             namespace, job, session_day))
+        return result
     if isinstance(exit_code, int) and exit_code != 0:
         # The child exited nonzero: it failed, whatever its stdout
         # said. (Before this, a failed adaptive_eod child — e.g. the

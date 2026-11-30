@@ -328,6 +328,38 @@ class SchedulerTests(_SupervisorMixin, unittest.TestCase):
         self._join(sup)
         self.assertEqual(self.calls, ['revalue'])
 
+    def test_breaker_blocked_eod_does_not_block_sync_history(self):
+        # Grok review of the shadow fix: the breaker filter must be
+        # applied to the catch-up list BEFORE deciding to fall back
+        # to the normal schedule. If eod failed 3 times (breaker
+        # open) and is the only catch-up job at 17:30, the tick
+        # must still run sync_history (due now) instead of running
+        # nothing for the rest of the evening.
+        import render_jobs as rj
+        from datetime import datetime as _dt
+        from zoneinfo import ZoneInfo as _ZI
+        sup = self._sup(self.store)
+        # _refresh_breakers reads breakers for the real today, so
+        # seed eod's breaker for today (not the simulated FRI date
+        # used for the schedule). The filter itself only checks the
+        # job name, so this tests the reorder correctly.
+        today = _dt.now(_ZI('Asia/Kolkata')).date().isoformat()
+        # Seed eod's breaker: 3 failed starts in the window.
+        for _ in range(3):
+            rj.run_job(self.store, 'paper_v2', 'eod', today,
+                       owner_id='render:h:1:1',
+                       runner=lambda n: {'exit_code': 1,
+                                         'stdout_tail': '',
+                                         'stderr_tail': '',
+                                         'peak_rss_mb': 10})
+        self.assertIn('eod', rj.open_breakers(
+            self.store, 'paper_v2', today,
+            max_starts=3, window_min=30))
+        sup._manage_jobs(now=_at(FRI, 17, 30))
+        self._join(sup)
+        self.assertIn('sync_history', self.calls)
+        self.assertNotIn('eod', self.calls)
+
     def test_no_job_runs_twice_same_day(self):
         sup = self._sup(self.store)
         sup._manage_jobs(now=_at(FRI, 8, 50))
@@ -422,6 +454,43 @@ class SchedulerTests(_SupervisorMixin, unittest.TestCase):
                          [('error', 'child_exit_1')])
         self.assertFalse(rfs.job_completed_today(
             self.store, 'paper_v2', 'adaptive_eod', '2026-11-20'))
+
+    def test_lock_busy_child_records_retry_in_both_tables(self):
+        # The engine exits 75 (EX_TEMPFAIL) when its lock is held
+        # by another engine command (e.g. the intraday worker,
+        # which takes it every 30 s): a transient "retry later",
+        # not a failure. The supervisor must record 'retry', not
+        # 'failed' or 'ok', in both job tables, so /health.schedule
+        # shows it and the day is not counted done.
+        sup = self._sup(self.store)
+        report = json.dumps({'status': 'another_engine_command_running'})
+        orig = ra.run_job_streaming
+        ra.run_job_streaming = lambda cmd, env, timeout=1800, \
+            rss_cap_mb=None: {'exit_code': 75,
+                              'stdout_tail': report + '\n',
+                              'stderr_tail': '', 'peak_rss_mb': 10}
+        try:
+            sup._job_runner = lambda job: ra.Supervisor._job_runner(sup,
+                                                                     job)
+            sup._run_job_sync({'name': 'scan',
+                               'command': 'scan', 'time': '08:45'},
+                              now=_at(FRI, 8, 50))
+        finally:
+            ra.run_job_streaming = orig
+        paper = self.store.execute(
+            "SELECT status, exit_code FROM paper_job_runs"
+            " WHERE namespace='paper_v2'"
+            " AND job='scan' AND session_day='2026-11-20'")
+        self.assertEqual([(r['status'], r['exit_code']) for r in paper],
+                         [('retry', 75)])
+        row = self.store.execute(
+            'SELECT status, error_code FROM render_job_runs'
+            ' WHERE namespace=? AND job=? AND trade_date=?',
+            ('paper_v2', 'scan', '2026-11-20'))
+        self.assertEqual([(r['status'], r['error_code']) for r in row],
+                         [('retry', 'child_exit_75')])
+        self.assertFalse(rfs.job_completed_today(
+            self.store, 'paper_v2', 'scan', '2026-11-20'))
 
     def test_job_exception_recorded_and_scheduler_alive(self):
         sup = self._sup(self.store)

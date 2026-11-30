@@ -1300,7 +1300,7 @@ def main():
   return
  with (rm.state_path(ROOT,'engine.lock')).open('a+') as lock:
   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-  except BlockingIOError:print(js({'status':'another_engine_command_running'}));return
+  except BlockingIOError:print(js({'status':'another_engine_command_running'}));sys.exit(75)
   db=_db()
   audit_scope=al.scope(sys.modules[__name__],db,args.command) if args.command!='init' else contextlib.nullcontext()
   try:
