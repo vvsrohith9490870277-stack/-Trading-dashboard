@@ -180,20 +180,50 @@ class CatchUpTests(unittest.TestCase):
             self.sched, _at(HOL, 15, 10), set(), self.cfg)
         self.assertEqual(due, [])
 
-    def test_scan_catch_up_deadline_uses_config_eod_due(self):
-        # The deadline is config sessiond_eod_due, not a hard-coded
-        # time: a 15:00 EOD in the config stops the retry at 15:10,
-        # and a missing value falls back to 16:20.
+    def test_scan_catch_up_deadline_uses_config_scan_retry_until(self):
+        # I23 rework (Grok review): the deadline is config
+        # scan_retry_until, not the EOD 16:20 — a 15:00 value stops
+        # the retry at 15:10, and a missing value falls back to
+        # 15:30 (so 15:10 still retries).
         cfg = _config()
-        cfg['sessiond_eod_due'] = '15:00'
+        cfg['scan_retry_until'] = '15:00'
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 15, 10), set(), cfg)
         self.assertEqual(due, [])
         cfg = _config()
-        del cfg['sessiond_eod_due']
+        del cfg['scan_retry_until']
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 15, 10), set(), cfg)
         self.assertEqual([j['name'] for j in due], ['scan'])
+
+    def test_scan_not_caught_up_at_1605(self):
+        # I23 rework regression (Grok review): at 16:05 — after the
+        # 15:30 retry deadline and after the 16:00 completed-bar
+        # cutoff — no scan is offered. The old 16:20 deadline let
+        # the scan run here, when today's bar is not loaded yet, so
+        # every symbol was skipped and all watermarks moved.
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 16, 5), set(), self.cfg)
+        self.assertEqual(due, [])
+
+    def test_scan_retry_deadline_reader(self):
+        # scan_retry_until "15:30" from the config; a missing or
+        # unparsable value fails closed to 15:30, never to 16:20.
+        self.assertEqual(
+            rfs.scan_retry_deadline(self.cfg).strftime('%H:%M'),
+            '15:30')
+        cfg = _config()
+        cfg['scan_retry_until'] = '14:00'
+        self.assertEqual(
+            rfs.scan_retry_deadline(cfg).strftime('%H:%M'), '14:00')
+        cfg = _config()
+        del cfg['scan_retry_until']
+        self.assertEqual(
+            rfs.scan_retry_deadline(cfg).strftime('%H:%M'), '15:30')
+        cfg = _config()
+        cfg['scan_retry_until'] = 'not-a-time'
+        self.assertEqual(
+            rfs.scan_retry_deadline(cfg).strftime('%H:%M'), '15:30')
 
     def test_scan_catch_up_spacing_blocks_retry_within_15_minutes(self):
         # I23 on Render: a scan attempt 10 minutes ago is too soon
@@ -227,11 +257,12 @@ class CatchUpTests(unittest.TestCase):
         self.assertEqual([j['name'] for j in due], ['eod'])
 
     def test_eod_not_caught_up_before_1610(self):
-        # I23 on Render: at 16:00 the EOD is not caught up yet — but
-        # the scan IS (its retry deadline is now 16:20, not 15:00).
+        # I23 rework: at 16:00 neither job is caught up — the scan
+        # retry deadline (15:30) has passed and the EOD (16:10) has
+        # not arrived yet.
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 16, 0), set(), self.cfg)
-        self.assertEqual([j['name'] for j in due], ['scan'])
+        self.assertEqual(due, [])
 
     def test_no_catch_up_when_completed(self):
         due = rfs.catch_up_due_jobs(
@@ -250,6 +281,43 @@ class CatchUpTests(unittest.TestCase):
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 18, 30), set(), self.cfg)
         self.assertEqual([j['name'] for j in due], ['eod'])
+
+
+class ScanRetryConfigTests(unittest.TestCase):
+    def test_validate_scan_retry_config_ok(self):
+        deadline, cutoff = rfs.validate_scan_retry_config(_config())
+        self.assertEqual(deadline.strftime('%H:%M'), '15:30')
+        self.assertEqual(cutoff.strftime('%H:%M'), '16:00')
+
+    def test_validate_scan_retry_config_missing_key_ok(self):
+        cfg = _config()
+        del cfg['scan_retry_until']
+        deadline, cutoff = rfs.validate_scan_retry_config(cfg)
+        self.assertEqual(deadline.strftime('%H:%M'), '15:30')
+        self.assertEqual(cutoff.strftime('%H:%M'), '16:00')
+
+    def test_validate_scan_retry_config_at_cutoff_fails(self):
+        # A deadline AT the 16:00 cutoff is a scan that targets a
+        # bar that cannot be loaded yet — the supervisor must refuse
+        # to start, with a clear error.
+        cfg = _config()
+        cfg['scan_retry_until'] = '16:00'
+        with self.assertRaisesRegex(
+                ValueError, 'must be before completed_bar_cutoff'):
+            rfs.validate_scan_retry_config(cfg)
+
+    def test_validate_scan_retry_config_after_cutoff_fails(self):
+        cfg = _config()
+        cfg['scan_retry_until'] = '16:20'
+        with self.assertRaisesRegex(
+                ValueError, 'must be before completed_bar_cutoff'):
+            rfs.validate_scan_retry_config(cfg)
+
+    def test_validate_scan_retry_config_unparsable_fails(self):
+        cfg = _config()
+        cfg['scan_retry_until'] = 'half past three'
+        with self.assertRaisesRegex(ValueError, 'not an "HH:MM"'):
+            rfs.validate_scan_retry_config(cfg)
 
 
 class _SupervisorMixin:
@@ -449,18 +517,20 @@ class SchedulerTests(_SupervisorMixin, unittest.TestCase):
         sup._health_cache = cache
         self.assertEqual(sup._scan_retry_budget(), (800, 856))
 
-    def test_scan_retry_abandoned_when_budget_below_reserve(self):
-        # I23 on Render: a failed 08:50 scan attempt, 800 calls left
-        # (< reserve 856) at 10:00 — the retry is abandoned, an
-        # ERROR scan_abandoned audit event is recorded once, and a
-        # second tick does not emit a second event.
+    def test_scan_retry_alert_only_when_budget_below_reserve(self):
+        # I23 rework (Grok review): a failed 08:50 scan attempt,
+        # 800 calls left (< reserve 856) at 10:00 — the retry still
+        # RUNS (it costs 0 Fyers calls), and the low budget only
+        # writes one ERROR scan_abandoned audit event for the day;
+        # a second tick does not emit a second event. The old
+        # behaviour abandoned the retry here.
         self._events_table()
         sup = self._sup(self.store)
         self._seed_scan_attempts([_at(FRI, 8, 50)])
         self._set_budget_used(sup, 3200)
         sup._manage_jobs(now=_at(FRI, 10, 0))
         self._join(sup)
-        self.assertNotIn('scan', self.calls)
+        self.assertIn('scan', self.calls)
         rows = self.store.execute(
             'SELECT event_type, severity, data_json FROM paper_events'
             " WHERE namespace='paper_v2'")
@@ -474,10 +544,92 @@ class SchedulerTests(_SupervisorMixin, unittest.TestCase):
         self.assertEqual(data['scan_retry_reserve_requests'], 856)
         sup._manage_jobs(now=_at(FRI, 10, 0))
         self._join(sup)
-        self.assertNotIn('scan', self.calls)
+        self.assertEqual(self.calls.count('scan'), 1)
         rows = self.store.execute(
             "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
         self.assertEqual(len(rows), 1)
+
+    def test_scan_abandoned_written_once_when_deadline_passes(self):
+        # I23 rework: at 15:45 — after the 15:30 retry deadline —
+        # with no ok scan today, one ERROR scan_abandoned event
+        # (reason scan_deadline_reached) is written; a second tick
+        # does not write a second one. No job runs at 15:45.
+        self._events_table()
+        sup = self._sup(self.store)
+        sup._manage_jobs(now=_at(FRI, 15, 45))
+        self._join(sup)
+        # No scan runs at 15:45 (a housekeeping job may — record_outages
+        # is due around then — but the scan must not).
+        self.assertNotIn('scan', self.calls)
+        rows = self.store.execute(
+            'SELECT event_type, severity, data_json FROM paper_events'
+            " WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['event_type'], 'scan_abandoned')
+        self.assertEqual(rows[0]['severity'], 'ERROR')
+        data = json.loads(rows[0]['data_json'])
+        self.assertEqual(data['reason'], 'scan_deadline_reached')
+        sup._manage_jobs(now=_at(FRI, 15, 45))
+        self._join(sup)
+        rows = self.store.execute(
+            "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 1)
+
+    def test_scan_abandoned_not_written_before_deadline(self):
+        # Before 15:30 the deadline has not passed — no event, even
+        # with no scan today.
+        self._events_table()
+        sup = self._sup(self.store)
+        sup._manage_jobs(now=_at(FRI, 15, 0))
+        self._join(sup)
+        rows = self.store.execute(
+            "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 0)
+
+    def test_scan_abandoned_not_written_when_scan_ran_ok(self):
+        # An ok scan already today means the deadline passing is
+        # not an abandonment — no event.
+        self._events_table()
+        sup = self._sup(self.store)
+        self._seed_scan_attempts([_at(FRI, 8, 50)], status='ok')
+        sup._manage_jobs(now=_at(FRI, 15, 45))
+        self._join(sup)
+        rows = self.store.execute(
+            "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 0)
+
+    def test_scan_abandoned_not_written_on_holiday(self):
+        # A holiday has no scan to abandon — no event at 15:45.
+        self._events_table()
+        sup = self._sup(self.store)
+        sup._manage_jobs(now=_at(HOL, 15, 45))
+        self._join(sup)
+        rows = self.store.execute(
+            "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 0)
+
+    def test_scan_abandoned_not_written_without_lease(self):
+        # A standby supervisor (no lease) never writes for the day.
+        self._events_table()
+        sup = self._sup(self.store, lease_held=False)
+        sup._manage_jobs(now=_at(FRI, 15, 45))
+        self._join(sup)
+        rows = self.store.execute(
+            "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 0)
+
+    def test_supervisor_init_rejects_deadline_at_cutoff(self):
+        # Startup check, end to end: a real Supervisor refuses to
+        # start when scan_retry_until is at or after the
+        # completed-bar cutoff.
+        cfg = _config()
+        cfg['scan_retry_until'] = '16:20'
+        with mock.patch.object(ra, 'repo_config',
+                               return_value=cfg):
+            with self.assertRaisesRegex(
+                    ValueError, 'must be before completed_bar_cutoff'):
+                ra.Supervisor(self.store, 'paper_v2', 'live',
+                              'render:h:1:1')
 
     def test_scan_retry_runs_when_budget_above_reserve(self):
         self._events_table()
