@@ -286,6 +286,11 @@ def fetch_snapshot(store, namespace_configured, namespace_effective,
     function never raises for a store error.
     """
     today = now.date().isoformat()
+    # Turso read budget: day filters are index ranges (an ISO timestamp
+    # starts with its day, so substr(x,1,10)=today <=> today <= x <
+    # tomorrow), served by paper_fills_day_idx and
+    # paper_decisions_recorded_idx instead of a scan of the namespace.
+    tomorrow = (now.date() + timedelta(days=1)).isoformat()
     snapshot = {
         'now_ist': now, 'in_session': in_monitor_window(config, now),
         'namespace_configured': namespace_configured,
@@ -357,9 +362,9 @@ def fetch_snapshot(store, namespace_configured, namespace_effective,
         ' ON d.namespace = f.namespace'
         ' AND d.signal_id = f.signal_id'
         " AND d.decision_type = 'ENTRY'"
-        ' WHERE f.namespace=? AND substr(f.filled_at, 1, 10)=?'
+        ' WHERE f.namespace=? AND f.filled_at>=? AND f.filled_at<?'
         ' AND d.signal_id IS NULL LIMIT 10',
-        (namespace_effective, today))
+        (namespace_effective, today, tomorrow))
     if rows is not None:
         snapshot['fills_without_decision'] = rows
 
@@ -367,9 +372,9 @@ def fetch_snapshot(store, namespace_configured, namespace_effective,
     rows = _select(
         's7_exit_decisions',
         'SELECT strategy, symbol, recorded_at FROM paper_decisions'
-        " WHERE namespace=? AND strategy=7 AND decision_type='EXIT'"
-        ' AND substr(recorded_at, 1, 10)=? LIMIT 50',
-        (namespace_effective, today))
+        ' WHERE namespace=? AND recorded_at>=? AND recorded_at<?'
+        " AND strategy=7 AND decision_type='EXIT' LIMIT 50",
+        (namespace_effective, today, tomorrow))
     if rows is not None:
         snapshot['s7_exit_decisions'] = rows
 

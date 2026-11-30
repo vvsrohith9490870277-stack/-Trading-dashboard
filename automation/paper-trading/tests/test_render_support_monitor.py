@@ -722,7 +722,9 @@ class ConstantsTests(unittest.TestCase):
         self.assertEqual(rapp.SUPERVISOR_TICK_SECONDS, 60)
         old = os.environ.pop('RENDER_HEALTH_REFRESH_S', None)
         try:
-            self.assertEqual(rh.health_refresh_seconds(), 300)
+            # Turso read budget: 300 s is the market-hours interval.
+            self.assertEqual(rh.health_refresh_seconds(
+                datetime(2026, 11, 30, 10, 0, tzinfo=IST)), 300)
         finally:
             if old is not None:
                 os.environ['RENDER_HEALTH_REFRESH_S'] = old

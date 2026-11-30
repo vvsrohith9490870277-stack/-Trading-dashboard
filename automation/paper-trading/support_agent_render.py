@@ -24,8 +24,9 @@ How it differs from the box version:
   status transitions), NOT to support_monitor_findings (the
   monitor's flat table). The monitor stays the fast watchdog (5 min);
   the agent is the deep pass.
-- Interval is 15 minutes by default, not the box policy's 5 minutes:
-  each agent cycle re-reads the full session day's events over Turso
+- Interval is 30 minutes by default (15 before the 30 Nov 2026 Turso
+  read budget), not the box policy's 5 minutes:
+  each agent cycle reads the session day's new events (DetectorReadCache) over Turso
   HTTP (the monitor's cycles are 5 bounded SELECTs), so the longer
   interval keeps the read load bounded. Override with
   SUPPORT_AGENT_INTERVAL_S (clamped to 300-3600).
@@ -41,7 +42,7 @@ repo's support_agent module).
 
 Env:
   SUPPORT_AGENT_ENABLED    '1' (default) to run, '0' to disable.
-  SUPPORT_AGENT_INTERVAL_S seconds between cycles (default 900),
+  SUPPORT_AGENT_INTERVAL_S seconds between cycles (default 1800),
     clamped to [300, 3600].
 
 A cycle never stops the worker: each cycle is try/except, and it
@@ -61,7 +62,7 @@ IST = ZoneInfo('Asia/Kolkata')
 
 AGENT_ENABLED_ENV = 'SUPPORT_AGENT_ENABLED'
 AGENT_INTERVAL_ENV = 'SUPPORT_AGENT_INTERVAL_S'
-DEFAULT_INTERVAL_S = 900
+DEFAULT_INTERVAL_S = 1800  # Turso read budget (30 Nov 2026): was 900
 MIN_INTERVAL_S = 300
 MAX_INTERVAL_S = 3600
 MAX_BACKOFF_MULTIPLIER = 6  # sleep at most interval * 6 after errors
@@ -79,7 +80,7 @@ def agent_enabled(env=None):
 
 
 def agent_interval_seconds(env=None):
-    """Seconds between cycles (default 900), clamped to [300, 3600]."""
+    """Seconds between cycles (default 1800), clamped to [300, 3600]."""
     env = os.environ if env is None else env
     try:
         value = int(env.get(AGENT_INTERVAL_ENV, str(DEFAULT_INTERVAL_S)))
@@ -163,6 +164,9 @@ class Agent:
                  state_fn=None):
         self.store = store
         self.adapter = TursoAdapter(store)
+        # Turso read budget: incremental trading-table reads across
+        # cycles (same detector inputs, only appended rows re-read).
+        self.read_cache = sa.DetectorReadCache()
         self.namespace = namespace
         self.config = config
         self.now_fn = now_fn or (lambda: datetime.now(IST))
@@ -218,7 +222,7 @@ class Agent:
             out = sa.run_v3_production_detectors(
                 self.adapter, self.namespace, session_day,
                 now_at=now.isoformat(), trading_db=self.adapter,
-                observation_only=True)
+                observation_only=True, read_cache=self.read_cache)
             results = out.get('results') or []
             created = sum(1 for r in results if r.get('created'))
             self.runs_total += 1

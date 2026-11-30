@@ -141,8 +141,9 @@ class EnvTests(unittest.TestCase):
         self.assertFalse(sar.agent_enabled({'SUPPORT_AGENT_ENABLED': '0'}))
         self.assertTrue(sar.agent_enabled({'SUPPORT_AGENT_ENABLED': 'no'}))
 
-    def test_interval_default_900(self):
-        self.assertEqual(sar.agent_interval_seconds({}), 900)
+    def test_interval_default_1800(self):
+        # Turso read budget (30 Nov 2026): every 30 minutes, was 15.
+        self.assertEqual(sar.agent_interval_seconds({}), 1800)
 
     def test_interval_clamped(self):
         self.assertEqual(
@@ -155,7 +156,7 @@ class EnvTests(unittest.TestCase):
         self.assertEqual(
             sar.agent_interval_seconds(
                 {'SUPPORT_AGENT_INTERVAL_S': 'bad'}),
-            900)
+            1800)
         self.assertEqual(
             sar.agent_interval_seconds(
                 {'SUPPORT_AGENT_INTERVAL_S': '600'}),

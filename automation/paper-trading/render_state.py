@@ -50,7 +50,12 @@ def migrate(store):
     lines = [ln for ln in text.splitlines() if not ln.strip().startswith('--')]
     stmts = [(s.strip(), ()) for s in '\n'.join(lines).split(';') if s.strip()]
     store.execute_many(stmts)
-    return {'tables': sorted(SCHEMA_TABLES)}
+    # Turso read budget: the engine-table indexes the supervisor's hot
+    # reads need (the supervisor never runs engine init). Best effort,
+    # one statement each; never raises.
+    import read_budget_indexes as rbi
+    indexes = rbi.ensure_read_indexes(store)
+    return {'tables': sorted(SCHEMA_TABLES), 'indexes': indexes}
 
 
 class SqliteStore:
@@ -89,6 +94,13 @@ class SqliteStore:
     def read_count(self):
         """Reads dispatched through this store since the process started."""
         return self.reads
+
+    def rows_read_total(self):
+        """Local SQLite reports no billed rows: the read-statement count."""
+        return self.reads
+
+    def rows_read_source(self):
+        return 'query_count_proxy'
 
     def execute_many(self, statements):
         counts = []
@@ -164,10 +176,38 @@ class TursoHttpStore:
         # in _pipeline (below), the single place a statement is actually
         # sent; no limits are enforced, this only counts.
         self.reads = 0
+        # Rows read as billed by Turso (fix/turso-read-budget): the sum
+        # of `rows_read` over every execute result (reads and writes;
+        # a write that scans rows is billed for them too). Stays None
+        # until a response actually carries rows_read.
+        self.rows_read = None
 
     def read_count(self):
         """Reads dispatched through this store since the process started."""
         return self.reads
+
+    def rows_read_total(self):
+        """Turso-reported rows read since the process started, or the
+        read-statement count when no response carried rows_read."""
+        return self.rows_read if self.rows_read is not None else self.reads
+
+    def rows_read_source(self):
+        return ('turso_response_rows_read' if self.rows_read is not None
+                else 'query_count_proxy')
+
+    def _count_rows_read(self, results):
+        for res in results:
+            if not isinstance(res, dict) or res.get('type') != 'ok':
+                continue
+            result = (res.get('response') or {}).get('result') or {}
+            value = result.get('rows_read')
+            if isinstance(value, bool):
+                continue
+            try:
+                n = int(value)
+            except (TypeError, ValueError):
+                continue
+            self.rows_read = (self.rows_read or 0) + max(0, n)
 
     def _pipeline(self, reqs, read_only=False):
         body = {'requests': reqs}
@@ -207,6 +247,7 @@ class TursoHttpStore:
                     err = res.get('error') or {}
                     msg = str(err.get('message') or err.get('code') or 'turso_error')
                     raise TursoHttpError('turso_error:' + msg[:120])
+            self._count_rows_read(results)
             # ok shape: {'type': 'ok', 'response': {'type': 'execute',
             # 'result': {'cols', 'rows', 'affected_row_count', ...}}}
             return [((res.get('response') or {}).get('result') or {})

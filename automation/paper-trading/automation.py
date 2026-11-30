@@ -373,15 +373,20 @@ def monitor_coverage(e,db,d):
  ss=e.session(d)
  if not ss:return None
  o=datetime.combine(d,ss[0],tzinfo=e.IST);c=datetime.combine(d,ss[1],tzinfo=e.IST)
- ts=[datetime.fromisoformat(x['at']) for x in db.query("SELECT at FROM paper_runs WHERE namespace=? AND kind='monitor' AND substr(at,1,10)=? ORDER BY at",(e.NS,str(d)))]
+ # Turso read budget: a range on paper_runs_ns_at_idx (namespace,at,id) instead of substr(at,1,10)=day (a full scan).
+ # Same rows: an ISO timestamp starts with its day, so substr(at,1,10)=d  <=>  d <= at < d+1.
+ ts=[datetime.fromisoformat(x['at']) for x in db.query("SELECT at FROM paper_runs WHERE namespace=? AND at>=? AND at<? AND kind='monitor' ORDER BY at",(e.NS,str(d),str(d+timedelta(days=1))))]
  pts=[o]+[x for x in ts if o<=x<=c]+[c];credit=float(e.CFG['worker_coverage_credit_seconds'])
  covered=sum(min((b-a).total_seconds(),credit) for a,b in zip(pts,pts[1:])) if ts else 0
  return {'checks':len(pts)-2,'coverage':round(covered/(c-o).total_seconds(),4)}
 OUTAGES_SCHEMA='CREATE TABLE IF NOT EXISTS paper_outages(namespace TEXT NOT NULL,session_day TEXT NOT NULL,kind TEXT NOT NULL,detected_at TEXT NOT NULL,detail_json TEXT NOT NULL,PRIMARY KEY(namespace,session_day,kind))'
+# Turso read budget: a past session whose outage check has run once is final (its monitor runs, scan batch and EOD
+# row cannot appear later, and outage rows are insert-once), so it is not re-read every 30 minutes for ten sessions.
+OUTAGE_CHECKS_SCHEMA='CREATE TABLE IF NOT EXISTS paper_outage_checks(namespace TEXT NOT NULL,session_day TEXT NOT NULL,checked_at TEXT NOT NULL,PRIMARY KEY(namespace,session_day))'
 def record_outages(e,db,lookback=None):
  """Durable day-missing / outage records for recent sessions: no monitoring, low coverage, missing scan, missing EOD.
  Insert-once per (session, kind); each new row also emits an audit event. Never backfills prices or fills."""
- db.batch([(OUTAGES_SCHEMA,())])
+ db.batch([(OUTAGES_SCHEMA,()),(OUTAGE_CHECKS_SCHEMA,())])
  t=e.now();lookback=lookback or int(e.CFG['outage_lookback_sessions']);days=_session_days_before(e,t.date(),lookback)
  ss=e.session(t.date())
  if ss and t.weekday()<5 and t.timetz().replace(tzinfo=None)>=e.COMPLETED_CUTOFF:days=[t.date()]+days
@@ -389,13 +394,16 @@ def record_outages(e,db,lookback=None):
  first=db.query('SELECT MIN(substr(scanned_at,1,10)) AS d FROM paper_scan_batches WHERE namespace=?',(e.NS,))
  golive=first[0]['d'] if first and first[0]['d'] else None
  days=[d for d in days if golive and str(d)>=golive]
+ past=[d for d in days if d<t.date()]
+ checked={r['session_day'] for r in db.query('SELECT session_day FROM paper_outage_checks WHERE namespace=? AND session_day>=? AND session_day<=?',(e.NS,str(min(past)),str(max(past))))} if past else set()
+ days=[d for d in days if str(d) not in checked]
  new=[]
  for d in days:
   findings=[];cov=monitor_coverage(e,db,d)
   if cov is not None:
    if cov['checks']==0:findings.append(('no_monitoring',cov))
    elif cov['coverage']<float(e.CFG['outage_min_monitor_coverage']):findings.append(('monitor_coverage_low',cov))
-  if not db.query('SELECT 1 FROM paper_scan_batches WHERE namespace=? AND substr(scanned_at,1,10)=? LIMIT 1',(e.NS,str(d))):findings.append(('scan_missing',{}))
+  if not db.query('SELECT 1 FROM paper_scan_batches WHERE namespace=? AND scanned_at>=? AND scanned_at<? LIMIT 1',(e.NS,str(d),str(d+timedelta(days=1)))):findings.append(('scan_missing',{}))
   if not db.query('SELECT 1 FROM paper_eod WHERE namespace=? AND day=? LIMIT 1',(e.NS,str(d))):findings.append(('eod_missing',{}))
   for kind,detail in findings:
    n=db.query('SELECT COUNT(*) AS n FROM paper_outages WHERE namespace=? AND session_day=? AND kind=?',(e.NS,str(d),kind))[0]['n']
@@ -403,6 +411,7 @@ def record_outages(e,db,lookback=None):
    db.batch([('INSERT OR IGNORE INTO paper_outages(namespace,session_day,kind,detected_at,detail_json) VALUES(?,?,?,?,?)',(e.NS,str(d),kind,t.isoformat(),e.js(detail)))])
    al.emit(e,db,'session_outage_recorded',outcome='failed',severity='ERROR',missed_session=str(d),reason=kind,**({'coverage':detail.get('coverage'),'checks':detail.get('checks')} if detail else {}))
    new.append({'session_day':str(d),'kind':kind,**detail})
+  if d<t.date():db.batch([('INSERT OR IGNORE INTO paper_outage_checks(namespace,session_day,checked_at) VALUES(?,?,?)',(e.NS,str(d),t.isoformat()))])
  return {'status':'ok','checked_sessions':[str(d) for d in days],'new_records':new}
 
 def eod(e,db):

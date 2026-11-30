@@ -51,3 +51,8 @@ CREATE TABLE IF NOT EXISTS render_job_runs(
   error_code TEXT,
   PRIMARY KEY(namespace, job, trade_date)
 );
+-- Turso read budget (fix/turso-read-budget): the scheduler, breakers and
+-- catch-up read one day of job rows; without these a session_day /
+-- trade_date filter walks every row of the namespace.
+CREATE INDEX IF NOT EXISTS paper_job_runs_day_idx ON paper_job_runs(namespace, session_day);
+CREATE INDEX IF NOT EXISTS render_job_runs_day_idx ON render_job_runs(namespace, trade_date);

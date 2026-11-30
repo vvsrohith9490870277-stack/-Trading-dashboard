@@ -84,3 +84,8 @@ CREATE INDEX IF NOT EXISTS paper_runs_ns_kind_at_idx ON paper_runs(namespace,kin
 CREATE INDEX IF NOT EXISTS paper_quote_audit_ns_observed_idx ON paper_quote_audit(namespace,observed_at,id);
 CREATE INDEX IF NOT EXISTS paper_quote_audit_ns_accepted_idx ON paper_quote_audit(namespace,accepted,observed_at,id);
 CREATE INDEX IF NOT EXISTS paper_quote_audit_ns_symbol_idx ON paper_quote_audit(namespace,symbol,accepted,id);
+-- Turso read budget: supervisor /health, support agent and support monitor day reads.
+CREATE INDEX IF NOT EXISTS paper_events_type_idx ON paper_events(namespace,event_type,recorded_at);
+CREATE INDEX IF NOT EXISTS paper_price_bands_date_idx ON paper_price_bands(trade_date);
+CREATE INDEX IF NOT EXISTS paper_decisions_recorded_idx ON paper_decisions(namespace,recorded_at);
+CREATE INDEX IF NOT EXISTS paper_decisions_signal_idx ON paper_decisions(namespace,signal_id,decision_type);

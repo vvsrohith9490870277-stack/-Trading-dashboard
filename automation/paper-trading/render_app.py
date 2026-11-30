@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import read_budget as rb
 import render_health as rh
 import render_jobs as rj
 import render_lease as rl
@@ -452,6 +453,7 @@ class Supervisor:
         except Exception:
             started = True
         if not started:
+            self._job_state_cache = None
             return
         try:
             result = rj.run_job(self.store, self.namespace, job['name'],
@@ -494,10 +496,14 @@ class Supervisor:
                 status, error)
         except Exception:
             pass
+        # Turso read budget: the job tables just changed; the next
+        # tick re-reads them instead of using the cached job state.
+        self._job_state_cache = None
 
     def _refresh_health_store(self, force=False):
         """Refresh the cached /health store fields (Task 3), at most
-        once per RENDER_HEALTH_REFRESH_S (default 300 s) unless forced.
+        once per rh.health_refresh_seconds() (300 s in NSE market hours,
+        1800 s otherwise; Turso read budget) unless forced.
         One refresh is a handful of SELECTs; /health itself never
         touches the store. A failed refresh keeps the last good values
         (stale, with store_age_s growing) and marks store_ok false;
@@ -509,7 +515,7 @@ class Supervisor:
             self._health_cache = cache
         if not force and cache.get('refreshed_at') is not None and \
                 time.time() - cache['refreshed_at'] < \
-                rh.health_refresh_seconds():
+                rh.health_refresh_seconds(datetime.now(IST)):
             return cache
         err = None
         result = None
@@ -525,6 +531,21 @@ class Supervisor:
             result = rh.refresh_store_fields(
                 self.store, self.namespace, self.mode,
                 schedule=sched, config=self.config)
+            # Turso read budget: fold the store's rows-read counter into
+            # the IST-day total (persisted; one WARN event per day over
+            # RENDER_TURSO_ROWS_READ_WARN). Never fails the refresh.
+            try:
+                meter = getattr(self, '_read_meter', None)
+                if meter is None:
+                    meter = rb.ReadMeter(self.store, self.namespace)
+                    self._read_meter = meter
+                result['fields']['store_rows_read'] = meter.sample(
+                    datetime.now(IST),
+                    persist=bool(getattr(self, 'lease_held', False)))
+                result.get('reasons', {}).pop('store_rows_read', None)
+            except Exception as ex:
+                result.setdefault('reasons', {})['store_rows_read'] = \
+                    type(ex).__name__
             if not result.get('ok'):
                 # The store answered nothing: every read group failed.
                 err = 'store_unreachable'
@@ -564,15 +585,49 @@ class Supervisor:
             pass
         return self.breakers
 
-    def _manage_jobs(self, now=None):
-        if self._job_thread is not None and self._job_thread.is_alive():
-            return
-        now = now or datetime.now(IST)
+    # Turso read budget: the job tables are read into an in-memory
+    # job state at most every JOB_STATE_TTL_S (by the tick's clock),
+    # after every job this supervisor finishes, and fresh again right
+    # before a job is started, so the 60 s tick no longer reads them
+    # on every idle tick. A job started by another process shows up
+    # within the TTL; it is never re-run because the start decision
+    # always uses a fresh read (and record_job_start guards it too).
+    JOB_STATE_TTL_S = 600
+
+    def _job_state(self, now, force=False):
+        """{'day', 'loaded_at', 'last', 'completed'} for `now`'s IST
+        day, cached; None when last_run_times cannot be read (the
+        tick then starts nothing, as before). `completed` is None when
+        its read failed (catch-up skipped, adaptive_eod held back, as
+        before). Breakers are refreshed into self.breakers on every
+        reload (a read failure keeps the last known breakers)."""
+        day = now.date().isoformat()
+        cache = getattr(self, '_job_state_cache', None)
+        if (not force and cache is not None and cache['day'] == day
+                and 0 <= (now - cache['loaded_at']).total_seconds()
+                < self.JOB_STATE_TTL_S):
+            return cache
         try:
-            sched = rsch.load_schedule(mode=self.mode)
-            last = rj.last_run_times(self.store, self.namespace)
+            last = rj.last_run_times(self.store, self.namespace, now=now)
         except Exception:
-            return
+            self._job_state_cache = None
+            return None
+        try:
+            completed = rfs.completed_jobs_today(
+                self.store, self.namespace, day)
+        except Exception:
+            completed = None
+        self._refresh_breakers()
+        cache = {'day': day, 'loaded_at': now, 'last': last,
+                 'completed': completed}
+        self._job_state_cache = cache
+        return cache
+
+    def _pick_due_jobs(self, sched, now, state):
+        """The due jobs for `now` from a job state (the pre-cache
+        _manage_jobs selection, unchanged)."""
+        last = state['last']
+        completed = state['completed']
         # Startup catch-up first (full schedule, brief 23 Nov 2026):
         # a missed scan (before 15:00) or a missed EOD (after 16:10)
         # after a restart is a trading job and outranks housekeeping.
@@ -583,13 +638,12 @@ class Supervisor:
         # after a restart. On a normal tick the catch-up is empty
         # (the slot has not passed yet, or the job already ran).
         due = []
-        try:
-            completed = rfs.completed_jobs_today(
-                self.store, self.namespace, now.date().isoformat())
-            due = rfs.catch_up_due_jobs(
-                sched, now, completed, self.config)
-        except Exception:
-            pass
+        if completed is not None:
+            try:
+                due = rfs.catch_up_due_jobs(
+                    sched, now, completed, self.config)
+            except Exception:
+                due = []
         # A job whose breaker is open is not started again today.
         # Apply the filter to the catch-up list BEFORE deciding to
         # fall back to the normal schedule: if every catch-up job
@@ -597,18 +651,15 @@ class Supervisor:
         # must still consider the normal due jobs (e.g.
         # sync_history at 17:30) instead of running nothing for
         # the rest of the evening.
-        self._refresh_breakers()
         due = [j for j in due if j['name'] not in self.breakers]
         if not due:
             try:
                 due = rsch.due_jobs(sched, now=now, last_run=last)
             except Exception:
-                return
-            if not due:
-                return
+                return []
             due = [j for j in due if j['name'] not in self.breakers]
             if not due:
-                return
+                return []
         # Adaptive EOD depends on today's history sync (Grok review of
         # PR #25): the adaptive job needs sync_history's data, so it
         # must not run before sync_history has finished ok today. The
@@ -619,13 +670,30 @@ class Supervisor:
         # stale data). A store read failure leaves the dependency
         # unsatisfied: the job is skipped this tick, never run blind.
         if any(j['name'] == 'adaptive_eod' for j in due):
-            try:
-                completed_today = rfs.completed_jobs_today(
-                    self.store, self.namespace, now.date().isoformat())
-            except Exception:
-                completed_today = set()
-            if 'sync_history' not in completed_today:
+            if 'sync_history' not in (completed or set()):
                 due = [j for j in due if j['name'] != 'adaptive_eod']
+        return due
+
+    def _manage_jobs(self, now=None):
+        if self._job_thread is not None and self._job_thread.is_alive():
+            return
+        now = now or datetime.now(IST)
+        try:
+            sched = rsch.load_schedule(mode=self.mode)
+        except Exception:
+            return
+        state = self._job_state(now)
+        if state is None:
+            return
+        due = self._pick_due_jobs(sched, now, state)
+        if not due:
+            return
+        # Something looks due on the cached state: decide on a fresh
+        # read of the job tables before starting it.
+        state = self._job_state(now, force=True)
+        if state is None:
+            return
+        due = self._pick_due_jobs(sched, now, state)
         if not due:
             return
         job = due[0]
@@ -976,6 +1044,7 @@ class Supervisor:
             job_rss_cap_mb=job_rss_cap_mb(),
             quote_probe=fields.get('quote_probe'),
             store_reads_total=fields.get('store_reads_total'),
+            store_rows_read=fields.get('store_rows_read'),
             support_monitor=getattr(
                 self, 'support_monitor_state', None),
             support_agent=getattr(

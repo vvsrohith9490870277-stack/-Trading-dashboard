@@ -127,13 +127,45 @@ def memory_over_limit(rss_mb, limit=MEMORY_LIMIT_MB):
     return rss_mb > limit
 
 
-def health_refresh_seconds():
-    """Background refresher interval in seconds (env
-    RENDER_HEALTH_REFRESH_S, default 300)."""
+# Turso read budget: one refresh is a handful of SELECTs, so it runs every
+# RENDER_HEALTH_REFRESH_S (default 300 s) during the NSE cash session
+# (09:15-15:30 IST, Mon-Fri) and every RENDER_HEALTH_OFFHOURS_REFRESH_S
+# (default 1800 s) otherwise, when nothing the fields describe moves
+# fast. /health itself never reads the store either way.
+# The last good quote batch: one seek on paper_events_type_idx
+# (namespace, event_type, recorded_at) instead of sorting every event
+# of the namespace.
+LAST_QUOTE_SQL = ('SELECT data_json, recorded_at FROM paper_events'
+                  " WHERE namespace=? AND event_type='quote_batch_response'"
+                  ' ORDER BY recorded_at DESC LIMIT 1')
+MARKET_OPEN_IST = (9, 15)
+MARKET_CLOSE_IST = (15, 30)
+
+
+def _env_seconds(name, default):
     try:
-        return max(1, int(os.environ.get('RENDER_HEALTH_REFRESH_S', '300')))
+        return max(1, int(os.environ.get(name, str(default))))
     except ValueError:
-        return 300
+        return default
+
+
+def in_market_hours(now=None):
+    """True 09:15 <= now < 15:30 IST on a weekday."""
+    now = (now or datetime.now(IST)).astimezone(IST)
+    if now.weekday() >= 5:
+        return False
+    minute = now.hour * 60 + now.minute
+    return (MARKET_OPEN_IST[0] * 60 + MARKET_OPEN_IST[1]
+            <= minute < MARKET_CLOSE_IST[0] * 60 + MARKET_CLOSE_IST[1])
+
+
+def health_refresh_seconds(now=None):
+    """Background refresher interval in seconds: RENDER_HEALTH_REFRESH_S
+    (default 300) in market hours, RENDER_HEALTH_OFFHOURS_REFRESH_S
+    (default 1800) outside them."""
+    if in_market_hours(now):
+        return _env_seconds('RENDER_HEALTH_REFRESH_S', 300)
+    return _env_seconds('RENDER_HEALTH_OFFHOURS_REFRESH_S', 1800)
 
 
 def _parse_ts(value):
@@ -218,7 +250,7 @@ _HEALTH_FIELDS = (
     'box_conflict_check', 'peak_job_rss_mb', 'last_job_peak_rss_mb',
     'breakers', 'worker_status', 'worker_consecutive_failures',
     'worker_last_quote_ok_at', 'quote_probe', 'store_reads_total',
-    'schedule')
+    'schedule', 'store_rows_read')
 
 
 def new_health_cache():
@@ -238,6 +270,7 @@ def new_health_cache():
             'worker_consecutive_failures': None,
             'worker_last_quote_ok_at': None, 'quote_probe': None,
             'store_reads_total': None, 'schedule': None,
+            'store_rows_read': None,
         },
         'reasons': {k: 'not_refreshed_yet' for k in _HEALTH_FIELDS},
     }
@@ -360,10 +393,10 @@ def refresh_store_fields(store, namespace, mode, now=None, schedule=None,
         for k in ('jobs', 'jobs_today', 'last_job', 'peak_job_rss_mb',
                   'last_job_peak_rss_mb', 'breakers'):
             reasons[k] = reason
-    # last_run_times (all days) is a separate GROUP BY query; it feeds
+    # last_run_times (last 31 days, day-index range) is a separate GROUP BY query; it feeds
     # the 'jobs' field. A failure here leaves only 'jobs' empty.
     try:
-        last_runs = rj.last_run_times(store, namespace)
+        last_runs = rj.last_run_times(store, namespace, days=31)
         fields['jobs'] = {k: v.isoformat() for k, v in last_runs.items()}
         ok_groups += 1
     except Exception as ex:
@@ -432,10 +465,7 @@ def refresh_store_fields(store, namespace, mode, now=None, schedule=None,
     # never moves this. No row (quotes never succeeded) leaves it
     # null with a reason, not a made-up timestamp.
     try:
-        rows = store.execute(
-            'SELECT data_json, recorded_at FROM paper_events'
-            " WHERE namespace=? AND event_type='quote_batch_response'"
-            ' ORDER BY recorded_at DESC LIMIT 1', (namespace,))
+        rows = store.execute(LAST_QUOTE_SQL, (namespace,))
         if rows:
             try:
                 data = json.loads(rows[0].get('data_json') or '{}')
@@ -601,7 +631,7 @@ def build_snapshot(mode, namespace, active_runner, lease_held, lease, worker,
                    reasons=None, peak_job_rss_mb=None,
                    last_job_peak_rss_mb=None, job_rss_cap_mb=None,
                    quote_probe=None, store_reads_total=None,
-                   support_monitor=None, support_agent=None,
+                   store_rows_read=None, support_monitor=None, support_agent=None,
                    fyers_auth=None, schedule=None):
     """Build the /health payload (brief 01 Task 6.3).
 
@@ -711,6 +741,10 @@ def build_snapshot(mode, namespace, active_runner, lease_held, lease, worker,
         'store_ok': store_ok,
         'store_age_s': store_age_s,
         'store_reads_total': store_reads_total,
+        # Turso read budget: the supervisor's IST-day rows read
+        # (read_budget.ReadMeter; source says whether it is Turso's own
+        # rows_read or the read-statement proxy).
+        'store_rows_read': store_rows_read,
         # Read-only support monitor (brief 23 Nov 2026): the monitor
         # runner replaces this dict wholesale after each cycle; when
         # the monitor never ran (or is disabled) the fields are the

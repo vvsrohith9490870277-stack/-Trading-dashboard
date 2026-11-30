@@ -17,7 +17,7 @@ stored starts after the cause is fixed.
 import json
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 
 def _now_iso():
@@ -254,24 +254,35 @@ def run_job(store, namespace, job, session_day, owner_id, runner):
     return result
 
 
-def last_run_times(store, namespace):
+def last_run_times(store, namespace, since_day=None, now=None, days=1):
     """{job name: aware datetime of its last completed (status ok) run}.
 
     finished_at is stored in UTC by _now_iso(); parse it as UTC and convert
     to IST. (Parsing it as IST directly puts last_run 5.5 h behind the real
     run, so due_jobs() would report the job due again for the rest of its
     catch-up window and the supervisor would re-run it every tick.)
+
+    Turso read budget: only runs with session_day >= since_day are read
+    (an index range on paper_job_runs_day_idx) instead of every ok row
+    the namespace ever had. The default bound is `days` (1) before
+    today's IST date, which is all due_jobs() needs: it only compares
+    the last run with today's slots. /health and render_ctl pass a
+    longer window.
     """
     from zoneinfo import ZoneInfo
     from datetime import timezone
+    ist = ZoneInfo('Asia/Kolkata')
+    if since_day is None:
+        today = (now or datetime.now(ist)).astimezone(ist).date()
+        since_day = (today - timedelta(days=days)).isoformat()
     rows = store.execute(
         'SELECT job, MAX(finished_at) AS f FROM paper_job_runs'
-        ' WHERE namespace=? AND status=? GROUP BY job',
-        (namespace, 'ok'))
+        ' WHERE namespace=? AND session_day>=? AND status=? GROUP BY job',
+        (namespace, since_day, 'ok'))
     out = {}
     for r in rows:
         if r['f']:
             out[r['job']] = datetime.strptime(
                 r['f'], '%Y-%m-%dT%H:%M:%S').replace(
-                    tzinfo=timezone.utc).astimezone(ZoneInfo('Asia/Kolkata'))
+                    tzinfo=timezone.utc).astimezone(ist)
     return out

@@ -17,6 +17,11 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 import render_health as rh
+# Turso read budget: RENDER_HEALTH_REFRESH_S is the market-hours interval
+# (Monday 30 Nov 2026 10:00 IST); off-hours use RENDER_HEALTH_OFFHOURS_REFRESH_S.
+from datetime import datetime as _datetime  # noqa: E402
+from zoneinfo import ZoneInfo as _ZoneInfo  # noqa: E402
+_MARKET_HOURS_NOW = _datetime(2026, 11, 30, 10, 0, tzinfo=_ZoneInfo('Asia/Kolkata'))
 import render_lease as rl
 import render_state as rs
 
@@ -914,19 +919,19 @@ class HealthRefreshTests(unittest.TestCase):
             os.environ['RENDER_HEALTH_REFRESH_S'] = self._old
 
     def test_default_is_300_seconds(self):
-        self.assertEqual(rh.health_refresh_seconds(), 300)
+        self.assertEqual(rh.health_refresh_seconds(_MARKET_HOURS_NOW), 300)
 
     def test_explicit_value_is_respected(self):
         os.environ['RENDER_HEALTH_REFRESH_S'] = '60'
-        self.assertEqual(rh.health_refresh_seconds(), 60)
+        self.assertEqual(rh.health_refresh_seconds(_MARKET_HOURS_NOW), 60)
 
     def test_invalid_value_falls_back_to_300(self):
         os.environ['RENDER_HEALTH_REFRESH_S'] = 'not-a-number'
-        self.assertEqual(rh.health_refresh_seconds(), 300)
+        self.assertEqual(rh.health_refresh_seconds(_MARKET_HOURS_NOW), 300)
 
     def test_value_is_clamped_to_at_least_1(self):
         os.environ['RENDER_HEALTH_REFRESH_S'] = '0'
-        self.assertEqual(rh.health_refresh_seconds(), 1)
+        self.assertEqual(rh.health_refresh_seconds(_MARKET_HOURS_NOW), 1)
 
 class JobGuardTests(unittest.TestCase):
     """Task 2 (render-deploy-03): per-job memory guard + crash-loop

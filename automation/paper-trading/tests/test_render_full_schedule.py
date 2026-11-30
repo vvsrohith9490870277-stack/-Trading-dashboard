@@ -23,6 +23,9 @@ sys.path.insert(0, str(HERE))
 import render_app as ra
 import render_full_schedule as rfs
 import render_health as rh
+# Turso read budget: RENDER_HEALTH_REFRESH_S is the market-hours interval
+# (Monday 30 Nov 2026 10:00 IST); off-hours use RENDER_HEALTH_OFFHOURS_REFRESH_S.
+_MARKET_HOURS_NOW = datetime(2026, 11, 30, 10, 0, tzinfo=ZoneInfo('Asia/Kolkata'))
 import render_jobs as rj
 import render_schedule as rsch
 import render_state as rs
@@ -745,7 +748,7 @@ class FrozenConstantTests(unittest.TestCase):
         self.assertEqual(ra.SUPERVISOR_TICK_SECONDS, 60)
         old = os.environ.pop('RENDER_HEALTH_REFRESH_S', None)
         try:
-            self.assertEqual(rh.health_refresh_seconds(), 300)
+            self.assertEqual(rh.health_refresh_seconds(_MARKET_HOURS_NOW), 300)
         finally:
             if old is not None:
                 os.environ['RENDER_HEALTH_REFRESH_S'] = old

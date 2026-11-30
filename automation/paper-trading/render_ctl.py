@@ -455,7 +455,7 @@ def cmd_status(args):
             lease = rl.get_lease(store, namespace)
             import render_jobs as rj
             jobs = {k: v.isoformat() for k, v in
-                    rj.last_run_times(store, namespace).items()}
+                    rj.last_run_times(store, namespace, days=31).items()}
         except Exception:
             pass
     stalled = False
