@@ -4,8 +4,8 @@ Turso bills **rows scanned**: a `LIMIT 1` without a usable index still reads the
 500 M rows read and 10 M rows written per month. The new DB went live on 23 Nov and used ~500 M reads in ~8 days
 (~60 M/day). Since then it refuses all reads ("SQL read operations are forbidden").
 
-This branch implements the approved changes 1-7 and 9 from the 30 Nov analysis. Item 8 (retention) was not approved
-and is not included. Trading, stops, strategy rules and the frozen files are unchanged.
+This branch implements the approved changes 1-7 and 9 from the 30 Nov analysis, and item 8 (retention, approved
+30 Nov 20:51 IST). Trading, stops, strategy rules and the frozen files are unchanged.
 
 ## What changed
 
@@ -20,6 +20,8 @@ and is not included. Trading, stops, strategy rules and the frozen files are unc
 | 7 | Repo scripts | `live/support_runner.py` used `paper_events WHERE session_day=?`, a full table scan. It now reads per namespace through the indexes and returns the same rows. The engine/trading `SELECT *` reads were left alone (no trading change). `support_finding_verify.py` reads a local snapshot, not Turso. |
 | 9 | Rows-read counter | `TursoHttpStore` sums Turso's own `rows_read` from every pipeline result (field documented in Turso's SQL-over-HTTP reference). It falls back to a read-statement count when responses carry none. `/health.store_rows_read` shows the IST-day total, its `rows_read_source` and `over_budget`. The total is persisted in `paper_runtime_kv` and survives restarts (lease holder only). One `turso_read_budget_exceeded` WARN event per day goes to `paper_events` over `RENDER_TURSO_ROWS_READ_WARN` (default 8,000,000). Scope: the supervisor process (health, scheduler, lease, monitor, agent). Engine children (worker, scan, eod) use `@libsql/client`, which does not expose rows_read, so they are not counted. |
 
+| 8 | Retention (`retention.py`, `engine.py retention`) | Keeps the last 60 IST days of `paper_quote_audit` and `paper_runs` in namespace `paper_v2`. Older rows are written to a gzipped JSONL archive, re-read and checked, and only then deleted by primary key. See "Retention" below. |
+
 ### Indexes (all `CREATE INDEX IF NOT EXISTS`, additive)
 
 They are listed in `schema.sql` (engine init) or `render_schema.sql`. `render_state.migrate()` also creates them through
@@ -32,6 +34,51 @@ time and never fails the boot.
 - `paper_job_runs(namespace,session_day)`, `render_job_runs(namespace,trade_date)`
 - `paper_price_bands(trade_date)`
 - `paper_decisions(namespace,recorded_at)`, `paper_decisions(namespace,signal_id,decision_type)`
+
+## Retention (item 8)
+
+**Deleted:** rows of `paper_quote_audit` (by `observed_at`) and `paper_runs` (by `at`) in namespace `paper_v2` whose IST
+day is more than 60 days before today (the cutoff day itself is kept).
+
+**Kept, whatever their age:**
+- every quote of a symbol with an open position (`paper_positions.qty>0`), so a holding's price history stays whole;
+- the latest accepted quote of each symbol (the dashboard's "last price" lookup);
+- the latest run of each kind (the dashboard's run-health tiles);
+- every other table: positions, fills, decisions, signals, shadow signals, pnl/cash, charges, job runs, events,
+  scan batches, outages, EOD reports. The frozen accounting reads none of the two tables (the engine only inserts
+  into them). `paper_v1`, trial and test namespaces are refused before any statement is sent; the old DB is never
+  opened (the job uses the runtime's own DB).
+
+Readers checked: the dashboard history view (newest 60 accepted quotes of a symbol), last-quote lookup, runs/quotes
+tabs and run health; `record_outages` (10-session lookback, well inside 60 days); `sessiond` (today only); the
+support agent and support monitor (do not read these tables); the trial compare (trial namespace). Only the
+dashboard's Runs/Quotes tabs lose pages older than 60 days, which is the intent.
+
+**Archive:** `<state>/out/retention/<table>-paper_v2-before-<cutoff>-<IST stamp>-<id>.jsonl.gz` (mode 0600), next
+to the daily `audit-<day>.jsonl` exports, or `PAPER_RETENTION_ARCHIVE_DIR` when set. One JSON object per deleted row,
+all columns. The file is written to a temp name, fsynced, renamed, then re-read; the delete only runs when the ids
+in the file equal the ids to delete.
+
+**On Render the state dir is `/tmp/paper-state` (no disk on the free plan), so an archive there is lost on the next
+restart or deploy.** The job therefore refuses to delete on Render while the archive dir is under `/tmp`, unless
+`PAPER_RETENTION_ARCHIVE_DIR` points at durable storage or `PAPER_RETENTION_ALLOW_EPHEMERAL_ARCHIVE=1` accepts the
+loss. Dry runs are always allowed.
+
+**Bounds and schedule:** reads page through `(namespace, ts, id)` indexes, 500 rows per statement, at most 200
+statements per table per run (100k rows); deletes go 500 ids per statement by primary key. The Render schedule runs
+`retention` at 18:40 IST on trading days (after `audit_export` 18:20); it acts at most once every 6 days (weekly)
+and refuses to delete 09:00-16:00 IST on trading days. A run that hits the bound reports `more_remaining` and the
+next run continues. A second run with nothing old writes no archive and deletes nothing. If a run stops between
+archive and delete, the next run archives those rows again (a duplicate archive line, never a lost row).
+
+**Commands** (in `automation/paper-trading`, with the runtime's DB env):
+- `python engine.py retention --dry-run`: counts only (`older_than_cutoff`, `would_delete`, `protected`).
+- `python engine.py retention [--ignore-weekly]`: archive then delete.
+
+Read cost: the new DB went live on 23 Nov 2026, so nothing is older than 60 days until about 22 Jan 2027; until
+then each weekly run reads ~a few hundred rows (protection lookups) and deletes nothing. After that each weekly run
+reads and deletes ~1 week of old rows (deletes count as rows written). It keeps `paper_quote_audit` near 60 days
+(~2-3x smaller over time) and stops the tables growing without bound.
 
 ## Before / after (rows read per day, same method as the 30 Nov analysis)
 
@@ -81,19 +128,26 @@ paper_runs ×2, paper_price_bands, paper_decisions ×2, small job tables). That 
 5. **Vercel deploy** of the dashboard (commit 1/3 also applies cleanly onto `main`). Check that a second request
    within 60 s returns `x-vercel-cache: HIT`.
 6. Watch `/health.store_rows_read.rows_read_today` for a day and compare it with the estimates above.
+7. **Retention.** Run `python engine.py retention --dry-run` and check the counts. Then either set
+   `PAPER_RETENTION_ARCHIVE_DIR` to durable storage, or run the first `python engine.py retention` once from a machine
+   with a durable disk and the RW env (archives land in its `out/retention/`; copy them somewhere safe), or accept
+   ephemeral archives on Render with `PAPER_RETENTION_ALLOW_EPHEMERAL_ARCHIVE=1`. Without one of these the Render job
+   only refuses (`archive_dir_not_durable`) and deletes nothing.
 
 ## Open decisions
 
-- **Retention** (item 8, not approved): pruning or archiving `paper_quote_audit` and `paper_runs` older than N days.
+- **Retention archive storage**: Render has no durable disk; pick one of the three options in deploy step 7.
 - **Plan**: wait for the reset, or upgrade now.
-- **Alert level**: the over-budget event is `WARN`. If it should page/email like other alerts, switch it to `ERROR`.
+- Decided 30 Nov 20:51 IST: retention approved (item 8); the over-budget alert stays `WARN`; the Runs tab keeps the
+  two-day symbol count.
 - **Counter scope**: engine child processes are not counted. A query-count proxy in `db.mjs` is possible next.
-- **Dashboard semantics**:
-  - the Runs tab quote tile now says "symbols quoted on the latest quote day and the day before" (it was "ever quoted");
-  - counts of runs and quotes show "5000+" past the cap.
+- **Dashboard semantics**: counts of runs and quotes show "5000+" past the cap.
 - **Window details**:
   - the monitor keeps its existing 09:10-15:40 window (5 and 10 min margins) rather than a strict 09:15-15:30;
   - the /health market-hours window is weekday-based, not holiday-aware, so holidays refresh every 300 s.
 - **Index shapes**: `paper_runs(namespace,kind,at,id)` replaces the proposed `(namespace,kind,id)`. It serves both the
   kind filter and its time order. `paper_quote_audit(namespace,accepted,observed_at,id)` was added for the
   accepted/rejected filter.
+- **Render `audit_export` job**: by the code, Render runs `engine.py export-logs` without `--session`, which the
+  engine rejects (`export_arguments`), so that 18:20 job likely fails every day; the EOD job writes the daily export
+  itself. Not changed here.

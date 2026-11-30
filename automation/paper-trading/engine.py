@@ -1236,7 +1236,7 @@ def migrate(db):
  pos=db.query('PRAGMA table_info(paper_positions)')
  if pos and not any(c.get('name')=='pending_exit' for c in pos):
   db.batch([('ALTER TABLE paper_positions ADD COLUMN pending_exit INTEGER NOT NULL DEFAULT 0',()),('ALTER TABLE paper_positions ADD COLUMN pending_exit_since TEXT',())])
-SUPERVISION_COMMANDS = ('worker', 'ensure-monitor', 'health', 'preflight', 'ensure-session', 'guardian', 'replay-audit', 'export-logs', 'support', 'sessiond', 'ensure-sessiond', 'record-outages', 'adaptive-eod')
+SUPERVISION_COMMANDS = ('worker', 'ensure-monitor', 'health', 'preflight', 'ensure-session', 'guardian', 'replay-audit', 'export-logs', 'support', 'sessiond', 'ensure-sessiond', 'record-outages', 'adaptive-eod', 'retention')
 READ_ONLY_COMMANDS = ('trades-today', 'status', 'positions', 'pnl', 'charges', 'finance', 'overlap', 'funnel')
 
 def _ensure_session(e,db):
@@ -1262,7 +1262,8 @@ def _db():
 MUTATING_COMMANDS = ('worker', 'scan', 'bootstrap', 'eod', 'revalue-eod',
                      'sync-history', 'monitor-once', 'repair-history',
                      'weekly', 'sessiond', 'guardian', 'ensure-monitor',
-                     'ensure-session', 'ensure-sessiond', 'adaptive-eod')
+                     'ensure-session', 'ensure-sessiond', 'adaptive-eod',
+                     'retention')
 
 def runner_guard(command):
  """Refuse a mutating command when another runner is active (Task 4).
@@ -1366,9 +1367,10 @@ def adaptive_eod_cli(session_day=None):
 
 def main():
  parser=argparse.ArgumentParser(description='Paper-only Fyers-data/Turso-ledger engine; never broker orders.')
- parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod']);parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
+ parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
  if not 1<=args.max_history_requests<=1100 or not 1<=args.max_history_seconds<=1080:parser.error('historical repair budget outside safe bounds')
- guard = runner_guard(args.command)
+ # retention --dry-run only reads, so the runner guard treats it as read-only.
+ guard = runner_guard('retention-dry-run' if args.command=='retention' and args.dry_run else args.command)
  if guard is not None:
   print(js(guard));sys.exit(3)
  if args.command in SUPERVISION_COMMANDS:
@@ -1383,6 +1385,10 @@ def main():
     print(js(al.replay(e,db,args.max_files)))
    elif args.command=='support':
     print(js(sa.run_cli(e,db,args.session)))
+   elif args.command=='retention':
+    # Item 8 (Turso read budget): weekly, after hours, paper_v2 only; archive before delete.
+    import retention as rt
+    with al.scope(e,db,args.command):print(js(rt.run_cli(e,db,dry_run=args.dry_run,ignore_weekly=args.ignore_weekly)))
    elif args.command=='adaptive-eod':
     report, code = adaptive_eod_cli(args.session)
     print(js(report))
