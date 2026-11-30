@@ -147,9 +147,13 @@ def run_job(store, namespace, job, session_day, owner_id, runner):
     snapshot was stale, so nothing was simulated), the attempt is
     recorded 'blocked' — not 'ok' — so /health.schedule shows it and
     the day is not counted as done (a blocked day is re-run by a
-    later catch-up). The runner's returned dict is never modified;
-    the stored result_json merges in this attempt's start (the
-    breaker count).
+    later catch-up). When the runner reports a nonzero exit_code
+    (the child failed, e.g. the engine's adaptive-eod command
+    exited 1), the attempt is recorded 'failed' with that exit code
+    — not 'ok' — for the same reason. A result without an exit_code
+    (older runners) keeps the previous behaviour. The runner's
+    returned dict is never modified; the stored result_json merges
+    in this attempt's start (the breaker count).
     """
     attempt = _next_attempt(store, namespace, job, session_day)
     claimed = int(time.time())
@@ -204,6 +208,21 @@ def run_job(store, namespace, job, session_day, owner_id, runner):
         return result
     sim = result.get('simulation_status') if isinstance(result, dict) \
         else None
+    exit_code = result.get('exit_code') if isinstance(result, dict) \
+        else None
+    if isinstance(exit_code, int) and exit_code != 0:
+        # The child exited nonzero: it failed, whatever its stdout
+        # said. (Before this, a failed adaptive_eod child — e.g. the
+        # runner file missing — was recorded 'ok' with exit_code 0,
+        # so the day counted as done and /health showed nothing.)
+        store.execute(
+            'UPDATE paper_job_runs SET status=?, finished_at=?,'
+            ' exit_code=?, result_json=?'
+            ' WHERE namespace=? AND job=? AND session_day=?',
+            ('failed', _now_iso(), exit_code,
+             json.dumps({**result, 'starts': starts}),
+             namespace, job, session_day))
+        return result
     status = ('blocked' if isinstance(sim, str)
               and sim.startswith('BLOCKED') else 'ok')
     store.execute(

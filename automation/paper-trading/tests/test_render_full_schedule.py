@@ -386,6 +386,43 @@ class SchedulerTests(_SupervisorMixin, unittest.TestCase):
         self.assertFalse(rfs.job_completed_today(
             self.store, 'paper_v2', 'adaptive_eod', '2026-11-20'))
 
+    def test_failed_child_records_failed_in_both_tables(self):
+        # The masked failure: the engine child exits 1 (e.g. the
+        # adaptive runner file is missing), and the supervisor must
+        # record 'failed'/'error', not 'ok', in both job tables, so
+        # /health.schedule shows it and the day is not counted done.
+        sup = self._sup(self.store)
+        report = json.dumps({'phase': 'eod', 'session_day': '2026-11-20',
+                             'status': 'FAILED',
+                             'error': 'adaptive_runner_not_found'})
+        orig = ra.run_job_streaming
+        ra.run_job_streaming = lambda cmd, env, timeout=1800, \
+            rss_cap_mb=None: {'exit_code': 1,
+                              'stdout_tail': report + '\n',
+                              'stderr_tail': '', 'peak_rss_mb': 10}
+        try:
+            sup._job_runner = lambda job: ra.Supervisor._job_runner(sup,
+                                                                     job)
+            sup._run_job_sync({'name': 'adaptive_eod',
+                               'command': 'adaptive-eod', 'time': '17:45'},
+                              now=_at(FRI, 17, 50))
+        finally:
+            ra.run_job_streaming = orig
+        paper = self.store.execute(
+            "SELECT status, exit_code FROM paper_job_runs"
+            " WHERE namespace='paper_v2'"
+            " AND job='adaptive_eod' AND session_day='2026-11-20'")
+        self.assertEqual([(r['status'], r['exit_code']) for r in paper],
+                         [('failed', 1)])
+        row = self.store.execute(
+            'SELECT status, error_code FROM render_job_runs'
+            ' WHERE namespace=? AND job=? AND trade_date=?',
+            ('paper_v2', 'adaptive_eod', '2026-11-20'))
+        self.assertEqual([(r['status'], r['error_code']) for r in row],
+                         [('error', 'child_exit_1')])
+        self.assertFalse(rfs.job_completed_today(
+            self.store, 'paper_v2', 'adaptive_eod', '2026-11-20'))
+
     def test_job_exception_recorded_and_scheduler_alive(self):
         sup = self._sup(self.store)
         self.fail_jobs = {'scan'}
@@ -575,6 +612,30 @@ class ScheduleHealthTests(unittest.TestCase):
         job = sched['jobs']['adaptive_eod']
         self.assertEqual(job['last_status'], 'blocked')
         self.assertEqual(job['last_error_code'], 'BLOCKED_STALE_INPUT')
+
+    def test_schedule_field_shows_failed_child(self):
+        # A failed adaptive_eod child (exit 1) shows as 'failed' in
+        # /health.schedule from the paper_job_runs fallback, and
+        # 'error' once the scheduler's render_job_runs row is
+        # written — never 'ok'.
+        rj.run_job(self.store, 'paper_v2', 'adaptive_eod', '2026-11-20',
+                   owner_id='render:h:1:1',
+                   runner=lambda n: {'exit_code': 1,
+                                     'stdout_tail': json.dumps(
+                                         {'phase': 'eod', 'status': 'FAILED',
+                                          'error':
+                                              'adaptive_runner_not_found'}),
+                                     'stderr_tail': ''})
+        sched = self._schedule_field(_at(FRI, 18, 0))
+        job = sched['jobs']['adaptive_eod']
+        self.assertEqual(job['last_status'], 'failed')
+        self.assertEqual(job['last_error_code'], 'exit_1')
+        rfs.record_job_finish(self.store, 'paper_v2', 'adaptive_eod',
+                              '2026-11-20', 'error', 'child_exit_1')
+        sched = self._schedule_field(_at(FRI, 18, 0))
+        job = sched['jobs']['adaptive_eod']
+        self.assertEqual(job['last_status'], 'error')
+        self.assertEqual(job['last_error_code'], 'child_exit_1')
 
     def test_build_snapshot_carries_schedule(self):
         snap = rh.build_snapshot(
