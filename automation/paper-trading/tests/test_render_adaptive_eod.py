@@ -9,6 +9,7 @@ live/tests/.
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -63,8 +64,51 @@ class AdaptiveEodCommandTests(unittest.TestCase):
         argv = run.call_args.args[0]
         self.assertEqual(argv[0], sys.executable)
         self.assertEqual(argv[1],
-                         str(engine.ROOT.parent / 'live' / 'adaptive_runner.py'))
+                         str(engine.ROOT.parent.parent / 'live' /
+                             'adaptive_runner.py'))
+        # The path must be a real file in the repo layout: the old
+        # path (ROOT.parent / 'live') was automation/live, which
+        # never existed, so the 17:45 job spawned against a missing
+        # file and the shadow sim never ran.
+        self.assertTrue(Path(argv[1]).is_file())
         self.assertEqual(argv[2:], ['eod', '--session', '2026-11-25'])
+
+    def test_cli_runner_path_resolves_to_existing_file(self):
+        # No mock: the path expression itself must resolve to the
+        # real runner in the repo layout.
+        runner = (engine.ROOT.parent.parent / 'live' /
+                  'adaptive_runner.py')
+        self.assertTrue(runner.is_file(), str(runner))
+
+    def test_cli_missing_runner_is_failure(self):
+        # The Render incident: the runner path did not exist, and the
+        # job still reported ok. A missing runner must report FAILED
+        # naming the path, without spawning anything.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp) / 'automation' / 'paper-trading'
+            fake_root.mkdir(parents=True)
+            with mock.patch.object(engine, 'ROOT', fake_root), \
+                    mock.patch.object(engine.subprocess, 'run') as run:
+                out, code = engine.adaptive_eod_cli('2026-11-25')
+        run.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertEqual(out['status'], 'FAILED')
+        self.assertEqual(out['error'], 'adaptive_runner_not_found')
+        self.assertEqual(out['runner'],
+                         str(fake_root.parent.parent / 'live' /
+                             'adaptive_runner.py'))
+
+    def test_cli_spawn_oserror_is_failure(self):
+        # The runner vanished between the existence check and the
+        # spawn (or cannot start): same FAILED report, never "ok".
+        with mock.patch.object(engine.subprocess, 'run') as run:
+            run.side_effect = FileNotFoundError(
+                2, 'No such file', 'adaptive_runner.py')
+            out, code = engine.adaptive_eod_cli('2026-11-25')
+        self.assertEqual(code, 1)
+        self.assertEqual(out['status'], 'FAILED')
+        self.assertEqual(out['error'], 'adaptive_runner_spawn_failed')
+        self.assertIn('adaptive_runner.py', out['runner'])
 
     def test_cli_defaults_session_to_now_ist(self):
         # The session defaults to the engine clock's current IST date.

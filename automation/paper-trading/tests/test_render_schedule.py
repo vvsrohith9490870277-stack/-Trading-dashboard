@@ -225,6 +225,25 @@ class JobRunTests(unittest.TestCase):
         self.assertEqual(rows[0]['status'], 'ok')
         self.assertEqual(rows[0]['attempt'], 1)
 
+    def test_run_job_records_failed_for_nonzero_exit(self):
+        # The masked failure: a child that exited nonzero (the engine
+        # adaptive-eod command with a missing runner) used to be
+        # recorded 'ok' with exit_code 0. It must be 'failed' with
+        # the real exit code, so the day is not counted as done and
+        # a later catch-up can re-run it.
+        out = rj.run_job(self.store, 'paper_v2', 'adaptive_eod',
+                         '2026-11-20', owner_id='render:h:1:1',
+                         runner=lambda name: {'exit_code': 1,
+                                              'stdout_tail': '',
+                                              'stderr_tail': ''})
+        self.assertEqual(out['exit_code'], 1)
+        rows = self.store.execute(
+            "SELECT status, exit_code FROM paper_job_runs"
+            " WHERE namespace='paper_v2' AND job='adaptive_eod'")
+        self.assertEqual(rows[0]['status'], 'failed')
+        self.assertEqual(rows[0]['exit_code'], 1)
+        self.assertEqual(rj.last_run_times(self.store, 'paper_v2'), {})
+
     def test_run_job_records_error(self):
         def boom(name):
             raise RuntimeError('engine exploded')

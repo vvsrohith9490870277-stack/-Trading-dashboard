@@ -1314,7 +1314,22 @@ def adaptive_eod_cli(session_day=None):
     A EOD not reconciled by the deadline) is not a failure: exit 0.
     """
     day = session_day or now().date().isoformat()
-    runner = ROOT.parent / 'live' / 'adaptive_runner.py'
+    # live/ is a sibling of automation/ (repo root and the Render
+    # image: the Dockerfile copies live/ to /app/live/ while engine.py
+    # lives at /app/automation/paper-trading/engine.py). ROOT is
+    # automation/paper-trading, so the runner is two levels up, not
+    # one: ROOT.parent / 'live' is automation/live, which does not
+    # exist — the 17:45 job spawned against a missing file and the
+    # failure was masked (see run_job: a nonzero child exit used to
+    # be recorded 'ok').
+    runner = ROOT.parent.parent / 'live' / 'adaptive_runner.py'
+    if not runner.is_file():
+        # Never spawn a missing runner: report FAILED naming the
+        # path, so a future path break is visible instead of
+        # silently counting as a run.
+        return ({'phase': 'eod', 'session_day': day, 'status': 'FAILED',
+                 'error': 'adaptive_runner_not_found',
+                 'runner': str(runner)}, 1)
     # Inner timeout 1140 s: 60 s under the schedule's timeout_s (1200 s)
     # for adaptive_eod, so a hung runner fails gracefully here (status
     # FAILED / adaptive_eod_timeout) instead of being killed by the
@@ -1326,6 +1341,13 @@ def adaptive_eod_cli(session_day=None):
     except subprocess.TimeoutExpired:
         return ({'phase': 'eod', 'session_day': day, 'status': 'FAILED',
                  'error': 'adaptive_eod_timeout'}, 1)
+    except OSError as ex:
+        # The runner vanished (or cannot start) between the check
+        # above and the spawn: same FAILED report, never "ok".
+        return ({'phase': 'eod', 'session_day': day, 'status': 'FAILED',
+                 'error': 'adaptive_runner_spawn_failed',
+                 'runner': str(runner),
+                 'spawn_error': type(ex).__name__}, 1)
     try:
         report = json.loads(p.stdout)
     except ValueError:
@@ -1408,7 +1430,7 @@ def main():
   return
  with (rm.state_path(ROOT,'engine.lock')).open('a+') as lock:
   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-  except BlockingIOError:print(js({'status':'another_engine_command_running'}));return
+  except BlockingIOError:print(js({'status':'another_engine_command_running'}));sys.exit(75)
   db=_db()
   audit_scope=al.scope(sys.modules[__name__],db,args.command) if args.command!='init' else contextlib.nullcontext()
   try:

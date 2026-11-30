@@ -458,13 +458,31 @@ class Supervisor:
                                 day, self.owner_id, self._job_runner(job))
             status, error = 'ok', None
             if isinstance(result, dict):
-                # A BLOCKED adaptive simulation is not a success: the
-                # day was not simulated, so record 'blocked' (with the
-                # reason) in render_job_runs too, matching the
-                # paper_job_runs row run_job just wrote.
-                sim = result.get('simulation_status')
-                if isinstance(sim, str) and sim.startswith('BLOCKED'):
-                    status, error = 'blocked', sim
+                # A child that exited nonzero failed: record 'error'
+                # in render_job_runs too, matching the paper_job_runs
+                # row run_job just wrote, so /health.schedule shows
+                # it and the day is not counted as done. (Before
+                # this, a failed adaptive_eod child was recorded
+                # 'ok' here as well as in paper_job_runs.)
+                exit_code = result.get('exit_code')
+                if isinstance(exit_code, int) and exit_code == 75:
+                    # EX_TEMPFAIL: the engine lock was held, so the
+                    # child did not run. A transient "retry later":
+                    # record 'retry' in render_job_runs too,
+                    # matching the paper_job_runs row run_job just
+                    # wrote, so /health.schedule shows it.
+                    status, error = 'retry', 'child_exit_75'
+                elif isinstance(exit_code, int) and exit_code != 0:
+                    status, error = 'error', 'child_exit_%s' % exit_code
+                else:
+                    # A BLOCKED adaptive simulation is not a success:
+                    # the day was not simulated, so record 'blocked'
+                    # (with the reason) in render_job_runs too,
+                    # matching the paper_job_runs row run_job just
+                    # wrote.
+                    sim = result.get('simulation_status')
+                    if isinstance(sim, str) and sim.startswith('BLOCKED'):
+                        status, error = 'blocked', sim
         except Exception as ex:
             # Recorded in paper_job_runs; the next tick retries
             # in-window. A job exception never kills the scheduler
@@ -572,6 +590,15 @@ class Supervisor:
                 sched, now, completed, self.config)
         except Exception:
             pass
+        # A job whose breaker is open is not started again today.
+        # Apply the filter to the catch-up list BEFORE deciding to
+        # fall back to the normal schedule: if every catch-up job
+        # is breaker-blocked (e.g. eod failed 3 times), the tick
+        # must still consider the normal due jobs (e.g.
+        # sync_history at 17:30) instead of running nothing for
+        # the rest of the evening.
+        self._refresh_breakers()
+        due = [j for j in due if j['name'] not in self.breakers]
         if not due:
             try:
                 due = rsch.due_jobs(sched, now=now, last_run=last)
@@ -579,9 +606,9 @@ class Supervisor:
                 return
             if not due:
                 return
-        # A job whose breaker is open is not started again today.
-        self._refresh_breakers()
-        due = [j for j in due if j['name'] not in self.breakers]
+            due = [j for j in due if j['name'] not in self.breakers]
+            if not due:
+                return
         # Adaptive EOD depends on today's history sync (Grok review of
         # PR #25): the adaptive job needs sync_history's data, so it
         # must not run before sync_history has finished ok today. The
