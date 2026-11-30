@@ -33,7 +33,7 @@ class BudgetTests(unittest.TestCase):
    self.clock['t']=T+timedelta(seconds=i+10);self.b.check('history');self.b.record('history')
   self.clock['t']=T+timedelta(seconds=40)
   with self.assertRaisesRegex(RuntimeError,'market_data_budget_exhausted_reserve'):self.b.check('history')
-  self.b.check('quotes')  # monitor may still use the reserve
+  self.b.check('quotes',purpose='monitor')  # the session monitor may still use the reserve (I20: only the monitor)
  def test_minute_cap(self):
   e.MD['budget_requests_per_minute']=3
   for i in range(3):
