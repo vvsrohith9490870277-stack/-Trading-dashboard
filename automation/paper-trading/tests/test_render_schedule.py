@@ -267,7 +267,9 @@ class JobRunTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['attempt'], 2)
         self.assertEqual(rows[0]['status'], 'ok')
-        last = rj.last_run_times(self.store, 'paper_v2')
+        # Turso read budget: last_run_times is day-bounded (default: since
+        # yesterday by the wall clock); bound it to the fixture's day.
+        last = rj.last_run_times(self.store, 'paper_v2', since_day='2026-11-19')
         self.assertIn('scan', last)
 
     def test_last_run_times_makes_job_not_due_in_window(self):
@@ -281,7 +283,9 @@ class JobRunTests(unittest.TestCase):
             "UPDATE paper_job_runs SET finished_at='2026-11-20T03:15:00'"
             " WHERE namespace='paper_v2' AND job='scan'")
         sched = rsch.load_schedule()
-        last = rj.last_run_times(self.store, 'paper_v2')
+        # Turso read budget: last_run_times is day-bounded (default: since
+        # yesterday by the wall clock); bound it to the fixture's day.
+        last = rj.last_run_times(self.store, 'paper_v2', since_day='2026-11-19')
         from datetime import datetime
         from zoneinfo import ZoneInfo
         ist = ZoneInfo('Asia/Kolkata')

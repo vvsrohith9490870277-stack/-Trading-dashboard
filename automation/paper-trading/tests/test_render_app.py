@@ -90,6 +90,8 @@ class HealthFieldsTests(unittest.TestCase):
         'last_job', 'rss_mb', 'children_rss_mb', 'fyers_budget', 'auth',
         'git_sha', 'version', 'breakers', 'store_ok', 'store_age_s',
         'store_reads_total', 'reasons', 'peak_job_rss_mb',
+        # Turso read budget: IST-day rows read (read_budget.ReadMeter).
+        'store_rows_read',
         'last_job_peak_rss_mb',
         'job_rss_cap_mb',
         # Read-only support monitor (brief 23 Nov 2026).
