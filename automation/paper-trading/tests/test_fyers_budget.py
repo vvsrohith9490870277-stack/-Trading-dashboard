@@ -23,9 +23,9 @@ class BudgetTests(unittest.TestCase):
   Path(self.tmp.name).unlink(missing_ok=True)
  def test_records_and_daily_exhaustion(self):
   for i in range(5):
-   self.clock['t']=T+timedelta(seconds=i+10);self.b.check('quotes');self.b.record('quotes')
+   self.clock['t']=T+timedelta(seconds=i+10);self.b.check('quotes',purpose='monitor');self.b.record('quotes')
   self.clock['t']=T+timedelta(seconds=30)
-  with self.assertRaisesRegex(RuntimeError,'market_data_budget_exhausted_day'):self.b.check('quotes')
+  with self.assertRaisesRegex(RuntimeError,'market_data_budget_exhausted_day'):self.b.check('quotes',purpose='monitor')
   snap=self.b.snapshot();self.assertEqual(snap['requests'],5);self.assertEqual(snap['remaining_today'],0);self.assertEqual(snap['by_route']['quotes'],5)
  def test_history_cannot_spend_session_reserve(self):
   # day=5, reserve=2, so history may use 3
@@ -37,10 +37,10 @@ class BudgetTests(unittest.TestCase):
  def test_minute_cap(self):
   e.MD['budget_requests_per_minute']=3
   for i in range(3):
-   self.clock['t']=T+timedelta(seconds=i);self.b.check('quotes');self.b.record('quotes')
+   self.clock['t']=T+timedelta(seconds=i);self.b.check('quotes',purpose='monitor');self.b.record('quotes')
   self.clock['t']=T+timedelta(seconds=10)
-  with self.assertRaisesRegex(RuntimeError,'market_data_budget_exhausted_minute'):self.b.check('quotes')
-  self.clock['t']=T+timedelta(seconds=71);self.b.check('quotes')
+  with self.assertRaisesRegex(RuntimeError,'market_data_budget_exhausted_minute'):self.b.check('quotes',purpose='monitor')
+  self.clock['t']=T+timedelta(seconds=71);self.b.check('quotes',purpose='monitor')
  def test_new_ist_day_resets(self):
   self.b.check('quotes');self.b.record('quotes')
   self.clock['t']=T+timedelta(days=1);self.b.check('quotes')
