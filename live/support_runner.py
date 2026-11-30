@@ -111,6 +111,24 @@ def merge_engine_events(snap_path, events):
     return added
 
 
+def day_events_all_namespaces(trading, session_day, max_namespaces=200):
+    """Every paper_events row of `session_day`, all namespaces.
+
+    Turso read budget (30 Nov 2026): `WHERE session_day=?` alone cannot
+    use any index (paper_events_session leads with namespace), so it
+    scanned the whole table. Same rows, index-served: walk the distinct
+    namespaces with one primary-key seek each, then read each
+    namespace's day through paper_events_session."""
+    out, after = [], ''
+    for _ in range(max_namespaces):
+        r = trading.query('SELECT namespace FROM paper_events WHERE namespace>? ORDER BY namespace LIMIT 1', (after,)) or []
+        if not r:
+            break
+        after = r[0]['namespace']
+        out.extend(trading.query('SELECT * FROM paper_events WHERE namespace=? AND session_day=?', (after, session_day)) or [])
+    return out
+
+
 def build_parser():
     """Parser used by the 16:45 routine: run_support.sh --session YYYY-MM-DD [--now ISO]."""
     ap = argparse.ArgumentParser()
@@ -233,7 +251,7 @@ def main(argv=None):
     import support_exit_evidence as evd
     ev_rows = list(engine_events)
     try:
-        ev_rows.extend(trading.query('SELECT * FROM paper_events WHERE session_day=?', (day,)) or [])
+        ev_rows.extend(day_events_all_namespaces(trading, day))
         for f in (trading.query("SELECT * FROM paper_fills WHERE namespace LIKE ?", ('paper_exit_test%',)) or []):
             if f.get('filled_at'):
                 ev_rows.append({**f, 'event_type': 'paper_fill', 'source_at': f['filled_at']})
