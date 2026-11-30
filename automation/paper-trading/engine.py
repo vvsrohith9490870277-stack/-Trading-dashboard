@@ -148,8 +148,11 @@ class RequestBudget:
  def _window(self,state,seconds):
   t=self.clock();cut=t.timestamp()-seconds
   return sum(1 for x in state.get('times') or [] if x>cut)
- def check(self,route):
-  """Raise market_data_budget_exhausted before sending if this request would breach a cap."""
+ def check(self,route,purpose=None):
+  """Raise market_data_budget_exhausted before sending if this request would breach a cap.
+  The last budget_reserve_for_session_monitor requests of the day are kept for the live
+  session monitor (purpose='monitor', I20): every other caller and route (history, probes,
+  self-tests, depth outside the monitor) stops at day - reserve."""
   state=self._load();t=self.clock()
   day=int(MD.get('budget_requests_per_day',4000));minute=int(MD.get('budget_requests_per_minute',40));second=int(MD.get('budget_requests_per_second',4))
   reserve=int(MD.get('budget_reserve_for_session_monitor',1500))
@@ -157,7 +160,7 @@ class RequestBudget:
   if per_sec>=second:raise RuntimeError('market_data_budget_exhausted_second')
   if per_min>=minute:raise RuntimeError('market_data_budget_exhausted_minute')
   if used>=day:raise RuntimeError('market_data_budget_exhausted_day')
-  if route=='history' and used>=max(0,day-reserve):raise RuntimeError('market_data_budget_exhausted_reserve')
+  if purpose!='monitor' and used>=max(0,day-reserve):raise RuntimeError('market_data_budget_exhausted_reserve')
  def record(self,route):
   self.path.parent.mkdir(parents=True,exist_ok=True)
   with self.path.open('a+') as fh:
@@ -209,7 +212,7 @@ class MarketData:
   attempts=int(MD['max_attempts'])
   for attempt in range(attempts):
    if not hasattr(self,'budget'):self.budget=RequestBudget()
-   self.budget.check(route)
+   self.budget.check(route,purpose=getattr(self,'budget_purpose',None))
    wait=MD['min_request_interval_seconds']-(time.monotonic()-self.last)
    if wait>0:time.sleep(wait)
    self.last=time.monotonic()
@@ -232,25 +235,36 @@ class MarketData:
   symbols=list(symbols);out={};batch_at=now();clock=time.monotonic();batch_id=al.run_id()+':quotes';observed=now()
   if MD.get('quotes_batch_first',True) and symbols:
    al.note('quote_batch_request',batch_id=batch_id,symbols=list(symbols),request_started_at=batch_at,symbols_count=len(symbols),source='FYERS_QUOTES')
-   try:
-    chunk=int(MD.get('quotes_max_symbols_per_request',50) or 50)
-    for i in range(0,len(symbols),chunk):
-     part=symbols[i:i+chunk]
+   # I20: each chunk is isolated. A failed chunk marks only its own symbols as provider
+   # errors (no price, so no fill and no mark) and the remaining chunks are still requested,
+   # so one bad batch cannot stop every exit in the poll. A systemic failure (auth, rate
+   # limit, budget) stops further requests this poll but keeps the chunks already answered.
+   # Only when no chunk was answered does the error propagate (worker backoff/auth pause).
+   chunk=int(MD.get('quotes_max_symbols_per_request',50) or 50);answered=0;first_error=None;failed=[]
+   for i in range(0,len(symbols),chunk):
+    part=symbols[i:i+chunk]
+    try:
      d=self.get('quotes',{'symbols':','.join('NSE:'+s for s in part)})
-     observed=now()
-     for x in (d.get('d') or []):
-      v=x.get('v') or {};stamp=quote_trade_stamp(v);q=quote_from_fyers(x,stamp=stamp)
-      if stamp is None:
-       if MD.get('quotes_freshness')=='exchange_ltt_or_session_observation' and is_open(observed) and positive_price(q.get('price')) is not None:
-        q['quote_at']=observed.isoformat();q['freshness']='session_observation'
-       else:
-        q['quote_at']=None
-      sym=q.get('symbol')
-      if sym:out[sym]=q
-   except RuntimeError as ex:
-    al.note('quote_batch_failed',outcome='failed',severity='ERROR',error_code=al.classified_error(ex),duration_ms=round((time.monotonic()-clock)*1000));raise
-   except Exception as ex:
-    al.note('quote_batch_failed',outcome='failed',severity='ERROR',error_code=al.classified_error(ex),duration_ms=round((time.monotonic()-clock)*1000));raise
+     observed=now();answered+=1
+    except Exception as ex:
+     code=al.classified_error(ex);first_error=first_error or ex;failed+=part
+     al.note('quote_batch_failed',outcome='failed',severity='ERROR',error_code=code,duration_ms=round((time.monotonic()-clock)*1000),batch_id=batch_id,symbols=list(part),symbols_count=len(part),chunk_index=i//chunk)
+     for s in part:out[s]={'symbol':s,'price':None,'quote_at':None,'provider_status':'error','source':'FYERS_QUOTES','error_code':code}
+     if _systemic_quote_error(ex):
+      for s in symbols[i+chunk:]:out.setdefault(s,{'symbol':s,'price':None,'quote_at':None,'provider_status':'error','source':'FYERS_QUOTES','error_code':'not_requested_after_'+code});failed.append(s)
+      break
+     continue
+    for x in (d.get('d') or []):
+     v=x.get('v') or {};stamp=quote_trade_stamp(v);q=quote_from_fyers(x,stamp=stamp)
+     if stamp is None:
+      if MD.get('quotes_freshness')=='exchange_ltt_or_session_observation' and is_open(observed) and positive_price(q.get('price')) is not None:
+       q['quote_at']=observed.isoformat();q['freshness']='session_observation'
+      else:
+       q['quote_at']=None
+     sym=q.get('symbol')
+     if sym:out[sym]=q
+   if not answered and first_error is not None:raise first_error
+   if failed:al.note('quote_batch_partial',outcome='failed',severity='WARN',batch_id=batch_id,symbols=failed[:50],symbols_count=len(failed))
    al.note('quote_batch_response',batch_id=batch_id,request_started_at=batch_at,response_received_at=observed,duration_ms=round((time.monotonic()-clock)*1000),symbols_count=len(symbols),fyers_budget=(self.budget.snapshot() if hasattr(self,'budget') else None))
   depth_when=set(MD.get('depth_when') or [])
   need_depth=[]
@@ -277,6 +291,10 @@ class MarketData:
   return out
  def history(self,symbol,start,end):
   return self.get('history',{'symbol':'NSE:'+symbol,'resolution':'1D','date_format':'1','range_from':str(start),'range_to':str(end) }).get('candles') or []
+def _systemic_quote_error(ex):
+ """Errors that make every further request this poll pointless or harmful (I20)."""
+ s=str(ex)
+ return any(k in s for k in ('auth','token','rate_limit','budget_exhausted'))
 def positive_price(raw):
  try:v=float(raw)
  except (TypeError,ValueError):return None
@@ -800,12 +818,20 @@ def _confirm_circuit_band(api,sym,q):
 def _monitor(db,api):
  t=now()
  if not au.active(sys.modules[__name__],t):r={'status':'market_closed_or_calendar_unverified','at_IST':t.isoformat(),'fills':0};db.run('monitor','closed',**r);return r
- positions=db.positions();signals=db.query("SELECT * FROM paper_signals WHERE namespace=? AND status='pending'",(NS,));symbols=sorted({p['symbol'] for p in positions}|{s['symbol'] for s in signals}|{r['symbol'] for r in db.query("SELECT DISTINCT symbol FROM paper_shadow_signals WHERE namespace=? AND status='pending' AND eligible_date<=?",(NS,t.date().isoformat()))})
+ positions=db.positions();signals=db.query("SELECT * FROM paper_signals WHERE namespace=? AND status='pending'",(NS,));shadow_syms={r['symbol'] for r in db.query("SELECT DISTINCT symbol FROM paper_shadow_signals WHERE namespace=? AND status='pending' AND eligible_date<=?",(NS,t.date().isoformat()))}
+ # I20: held positions (their exits and marks) are quoted first, then pending SELLs, shadow stops, and entries last,
+ # so the first quote chunks always carry the exits.
+ held=sorted({p['symbol'] for p in positions});sells=sorted({s['symbol'] for s in signals if s.get('side')=='SELL'}-set(held))
+ shadow=sorted(shadow_syms-set(held)-set(sells));buys=sorted({s['symbol'] for s in signals}-set(held)-set(sells)-set(shadow))
+ symbols=held+sells+shadow+buys
  if not symbols:
   pz.evaluate(sys.modules[__name__],db,t.date().isoformat())
   al.emit(sys.modules[__name__],db,'monitor_idle',open_positions=0,pending_signals=0,poll_seconds=CFG['poll_seconds'])
   return {'status':'idle','fills':0,'at_IST':t.isoformat()}
  request_started=now();request_clock=time.monotonic();al.emit(sys.modules[__name__],db,'quote_request',request_started_at=request_started, symbols_count=len(symbols),open_positions=len(positions),pending_signals=len(signals))
+ # The monitor may spend the session reserve of the Fyers day budget; nobody else may (I20).
+ try:api.budget_purpose='monitor'
+ except Exception:pass
  quotes=api.quotes(symbols);t=now();al.emit(sys.modules[__name__],db,'quote_response',request_started_at=request_started,response_received_at=t,duration_ms=round((time.monotonic()-request_clock)*1000),symbols_count=len(symbols))
  quote_rows=[]
  for sym,q in quotes.items():
