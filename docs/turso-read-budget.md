@@ -151,4 +151,9 @@ paper_runs ×2, paper_price_bands, paper_decisions ×2, small job tables). That 
 - **Render `audit_export` job** (fixed 30 Nov, approved 23:13 IST): Render ran `engine.py export-logs` without
   `--session`, which the engine rejected (`export_arguments`), so the 18:20 job failed every day. `export-logs` now
   defaults to the engine's latest completed session (`completed_day(now())`); an explicit `--session` is unchanged.
-  The 18:00 `revalue` job has the same shape (`revalue-eod` requires `--session`) and is not changed here.
+- **Render `revalue` job** (fixed 1 Dec, approved 06:45 IST): the 18:00 job ran `engine.py revalue-eod` without
+  `--session` and failed the same way (`revalue_needs_session`). `revalue-eod` now also defaults to
+  `completed_day(now())` (today at 18:00 on a trading day, the 16:00 cutoff having passed); an explicit `--session` is
+  unchanged. Safe because `revalue_eod` itself refuses an unverified or uncompleted session, any fill, scale or cash
+  credit after the day, and a day that already has a complete snapshot, and it needs the official NSE close for
+  every open symbol; a replaced incomplete snapshot is preserved first.

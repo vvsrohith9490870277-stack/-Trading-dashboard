@@ -1464,8 +1464,9 @@ def main():
      else:out['snapshot_skipped_market_closed']=True
     elif args.command=='eod':out=au.eod(sys.modules[__name__],db)
     elif args.command=='revalue-eod':
-     if not args.session:raise ValueError('revalue_needs_session')
-     out=au.revalue_eod(sys.modules[__name__],db,args.session)
+     # The Render revalue job runs revalue-eod without --session: default to the latest completed session (as export-logs);
+     # revalue_eod's own guards (completed session, no ledger change after it, no complete snapshot) still apply.
+     out=au.revalue_eod(sys.modules[__name__],db,args.session or completed_day(now()).isoformat())
     elif args.command=='weekly':out=au.weekly(sys.modules[__name__],db)
     log('command_completed',command=args.command,namespace=NS)
     print(js(out))
