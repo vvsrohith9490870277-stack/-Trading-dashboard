@@ -152,10 +152,23 @@ export async function readLedgerView(options,select,day,publicRows){
 }
 
 // Engine-health strip for the Engine runs tab: latest run of each kind and the newest accepted quote.
+// Turso read budget: every statement is an index seek. Kinds are found by a
+// skip-scan over (namespace,kind,at,id) (one seek per kind), per-kind counts
+// are capped at RUN_COUNT_CAP, and the quote summary covers the latest quote
+// day and the day before it (index (namespace,accepted,observed_at,id)).
+export const RUN_COUNT_CAP=5000;
 export async function runHealth(select,namespace){
- const [latest,quote]=await Promise.all([
-  select('SELECT r.kind,r.at,r.status,(SELECT COUNT(*) FROM paper_runs c WHERE c.namespace=r.namespace AND c.kind=r.kind) AS runs FROM paper_runs r WHERE r.namespace=? AND r.id IN (SELECT MAX(id) FROM paper_runs WHERE namespace=? GROUP BY kind) ORDER BY r.at DESC',[namespace,namespace]),
-  select('SELECT MAX(quote_at) AS last_accepted_quote_at,COUNT(DISTINCT symbol) AS quoted_symbols FROM paper_quote_audit WHERE namespace=? AND accepted=1',[namespace])
+ const kinds=[];let after='';
+ for(let i=0;i<64;i++){const r=await select('SELECT kind FROM paper_runs WHERE namespace=? AND kind>? ORDER BY kind LIMIT 1',[namespace,after]);const k=r[0]?.kind;if(k===undefined||k===null)break;kinds.push(k);after=k;}
+ const [perKind,anchor]=await Promise.all([
+  Promise.all(kinds.map(k=>select(`SELECT kind,at,status,(SELECT COUNT(*) FROM (SELECT 1 FROM paper_runs c WHERE c.namespace=? AND c.kind=? LIMIT ${RUN_COUNT_CAP})) AS runs FROM paper_runs WHERE namespace=? AND kind=? ORDER BY at DESC,id DESC LIMIT 1`,[namespace,k,namespace,k]))),
+  select('SELECT observed_at FROM paper_quote_audit WHERE namespace=? AND accepted=1 ORDER BY observed_at DESC,id DESC LIMIT 1',[namespace])
  ]);
+ const latest=perKind.map(r=>r[0]).filter(Boolean).sort((a,b)=>String(b.at).localeCompare(String(a.at)));
+ let quote=[];const last=anchor[0]?.observed_at;
+ if(typeof last==='string'&&/^\d{4}-\d{2}-\d{2}/.test(last)){
+  const from=new Date(Date.parse(last.slice(0,10)+'T00:00:00Z')-86400000).toISOString().slice(0,10);
+  quote=await select('SELECT MAX(quote_at) AS last_accepted_quote_at,COUNT(DISTINCT symbol) AS quoted_symbols FROM (SELECT quote_at,symbol FROM paper_quote_audit WHERE namespace=? AND accepted=1 AND observed_at>=? ORDER BY observed_at DESC,id DESC LIMIT 50000)',[namespace,from]);
+ }
  return {latestByKind:latest,lastAcceptedQuoteAt:quote[0]?.last_accepted_quote_at??null,quotedSymbols:Number(quote[0]?.quoted_symbols??0)};
 }

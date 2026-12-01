@@ -77,3 +77,10 @@ CREATE INDEX IF NOT EXISTS adaptive_logs_corr_idx ON adaptive_decision_logs(name
 CREATE INDEX IF NOT EXISTS adaptive_logs_spawn_idx ON adaptive_decision_logs(namespace,spawn_id,seq);
 CREATE INDEX IF NOT EXISTS adaptive_logs_query_idx ON adaptive_decision_logs(namespace,track,strategy,symbol,category,named_cause);
 CREATE TABLE IF NOT EXISTS paper_outages(namespace TEXT NOT NULL,session_day TEXT NOT NULL,kind TEXT NOT NULL,detected_at TEXT NOT NULL,detail_json TEXT NOT NULL,PRIMARY KEY(namespace,session_day,kind));
+-- Turso read budget (fix/turso-read-budget): Turso bills rows scanned, so the
+-- dashboard's reads of the two big append-only tables must be index seeks.
+CREATE INDEX IF NOT EXISTS paper_runs_ns_at_idx ON paper_runs(namespace,at,id);
+CREATE INDEX IF NOT EXISTS paper_runs_ns_kind_at_idx ON paper_runs(namespace,kind,at,id);
+CREATE INDEX IF NOT EXISTS paper_quote_audit_ns_observed_idx ON paper_quote_audit(namespace,observed_at,id);
+CREATE INDEX IF NOT EXISTS paper_quote_audit_ns_accepted_idx ON paper_quote_audit(namespace,accepted,observed_at,id);
+CREATE INDEX IF NOT EXISTS paper_quote_audit_ns_symbol_idx ON paper_quote_audit(namespace,symbol,accepted,id);

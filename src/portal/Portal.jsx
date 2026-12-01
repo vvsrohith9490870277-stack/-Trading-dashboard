@@ -7,6 +7,7 @@ import {useDashboard} from './data';
 import {istTime} from './format';
 import {Callout, Loading} from './ui';
 import './portal.css';
+import {AUTO_REFRESH_MS, autoRefreshAllowed} from '../refreshPolicy';
 
 const PaperDesk = lazy(() => import('./PaperDesk'));
 const StrategyTester = lazy(() => import('./StrategyTester'));
@@ -26,7 +27,8 @@ export default function Portal() {
   const overview = useDashboard({view: 'overview'}, refreshKey);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => { const id = setInterval(() => setNow(Date.now()), 30000); return () => clearInterval(id); }, []);
-  useEffect(() => { const id = setInterval(() => setRefreshKey(k => k + 1), 300000); return () => clearInterval(id); }, []);
+  // Timer refresh only while visible and in NSE market hours (Turso read budget); the Refresh button is never gated.
+  useEffect(() => { const id = setInterval(() => { if (autoRefreshAllowed()) setRefreshKey(k => k + 1); }, AUTO_REFRESH_MS); return () => clearInterval(id); }, []);
   useEffect(() => { document.title = book === ARCHIVE_BOOK ? `${TITLES[route.key]} · Atlas Desk (archive)` : `${TITLES[route.key]} · Atlas Desk`; }, [route.key, book]);
   const market = overview.data?.market;
 
