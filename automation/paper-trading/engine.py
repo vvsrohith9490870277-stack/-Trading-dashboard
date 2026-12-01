@@ -17,6 +17,7 @@ import capital as cap
 import corporate_actions as ca
 import pauses as pz
 import protective_stops as ps
+import untradeable as ut
 import support_agent as sa
 import reference_feeds as rf
 import exit_selftest as xst
@@ -409,6 +410,14 @@ def _surveillance_alert(db,t,ready):
  try:al.emit(sys.modules[__name__],db,'surveillance_data_missing',outcome='failed',severity='ERROR',reason=ready.get('reason'),unavailable=ready.get('unavailable'),trade_day=t.date().isoformat())
  except Exception:pass
 def _fill(db,s,q,t):
+ # C6: a stock flagged untradeable takes no new entries until it quotes
+ # cleanly again. A valid quote here clears the flag and the entry
+ # proceeds; without one the fill is skipped with the C6 reason. Exits
+ # are never blocked by the flag (a SELL still needs its own valid quote).
+ if s.get('side')=='BUY':
+  blocked=ut.blocked(sys.modules[__name__],db,s['symbol'],q,t)
+  if blocked:
+   decide(db,s,t,'SKIP',blocked,'untradeable_stock_blocks_new_entries',{'price':q.get('price') if q else None},'LTP_LEGACY');return {'filled':False,'reason':blocked,'execution_path':'LTP_LEGACY'}
  ok,why=valid_quote(q,t);reference,path=execution_reference(q,stop=bool(s.get('stop')),stop_level=s.get('stop_level'),pending_exit=bool(s.get('pending_exit')),at=t,side=s.get('side'));guard=market_guard(q,band_for(db,s['symbol'],t.date().isoformat()) if q else None)
  if not ok:
   decide(db,s,t,'SKIP',why,'quote_not_fillable',{'price':q.get('price') if q else None},path);return {'filled':False,'reason':why,'execution_path':path}
@@ -812,6 +821,13 @@ def _monitor(db,api):
   ok,why=valid_quote(q,t);quote_rows.append({'symbol':sym,'price':q.get('price'),'quote_at':q.get('quote_at'),'accepted':ok,'reason':why,'request_started_at':request_started,'response_received_at':t})
  for i in range(0,len(quote_rows),50):al.emit(sys.modules[__name__],db,'quote_checks',rows=quote_rows[i:i+50],count=len(quote_rows[i:i+50]))
  audit_quotes(db,quotes,t)
+ # C6: a flagged stock that quotes cleanly again is tradeable again, so
+ # clear its flag before the fill loop runs. A refresh failure never
+ # breaks the monitor; the flag simply stays until the next poll or EOD.
+ try:ut.refresh(sys.modules[__name__],db,quotes,t)
+ except Exception as ex:
+  try:log('untradeable_refresh_failed',error=type(ex).__name__)
+  except Exception:pass
  opens={sym:q['open'] for sym,q in quotes.items() if isinstance(q,dict) and isinstance(q.get('open'),(int,float)) and not isinstance(q.get('open'),bool) and q['open']>0}
  ca.apply(sys.modules[__name__],db,t.date().isoformat(),opens)
  pz.evaluate(sys.modules[__name__],db,t.date().isoformat())
