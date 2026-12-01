@@ -828,7 +828,16 @@ def consume_checkpoint(db, namespace, batch_limit=500, recorded_at=None, trading
 
 def verify_decision_reconstruction(decisions):
     """Verify hash-chain integrity and reconstructability of paper_decisions rows."""
-    prev = GENESIS
+    return verify_decision_chain(decisions, GENESIS)[0]
+
+
+def verify_decision_chain(decisions, prev):
+    """verify_decision_reconstruction from a given previous entry hash.
+
+    Returns (failures, last_prev). Verifying rows 1..n in one call or in
+    consecutive slices (each slice starting from the previous slice's
+    last_prev) gives the same failures: the check of a row only depends
+    on the row and the entry hash of the row before it."""
     failures = []
     for row in sorted(decisions, key=lambda r: int(r['seq'])):
         seq = int(row['seq'])
@@ -862,7 +871,101 @@ def verify_decision_reconstruction(decisions):
         if missing:
             failures.append({'seq': seq, 'correlation_id': row.get('correlation_id'), 'source_at': row.get('source_at'), 'reason': 'missing_reconstruction_fields', 'fields': missing})
         prev = str(row.get('entry_hash') or '')
-    return failures
+    return failures, prev
+
+
+class DetectorReadCache:
+    """Incremental trading-table reads for run_v3_production_detectors
+    (Turso read budget, 30 Nov 2026).
+
+    The Render support agent runs the detector suite every 30 minutes
+    with the same reader. Without a cache each cycle re-reads every
+    paper_decisions row of the namespace (to re-verify the hash chain),
+    every fill and every signal, and the whole day's paper_events. With
+    it, a cycle reads only what was appended since the previous cycle:
+
+    * paper_events of the session day: rows with a rowid above the
+      highest seen (an INTEGER PRIMARY KEY range; inserts, including
+      spool replays with an old recorded_at, always get a higher
+      rowid), de-duplicated by event_id;
+    * paper_decisions: rows with seq above the last verified seq, the
+      chain continued from the last entry hash; the whole chain is
+      re-verified from GENESIS on the first cycle of each session day,
+      so an edited old row is still reported within a day;
+    * the day's decisions and fills by an index range on
+      recorded_at / filled_at (a superset of the day rule, which is
+      then applied unchanged in Python);
+    * signals only for the day's fills (by primary key).
+
+    Both tables are append-only, so the detector inputs are the same
+    rows as a full read. The cache is in-process only (lost on restart,
+    which simply means one full read)."""
+
+    def __init__(self):
+        self._events = {}
+        self._chains = {}
+
+    def full_verify_day(self, namespace):
+        state = self._chains.get(namespace)
+        return state['day'] if state else None
+
+    def day_events(self, reader, namespace, session_day):
+        key = (namespace, session_day)
+        state = self._events.get(key)
+        if state is None:
+            # A new day: drop older days of this namespace.
+            for k in [k for k in self._events if k[0] == namespace]:
+                del self._events[k]
+            rows = reader.query('SELECT rowid AS rb_rowid, * FROM paper_events WHERE namespace=? AND session_day=? ORDER BY source_at,event_id', (namespace, session_day))
+            state = {'rows': {}, 'rowid': 0}
+            self._events[key] = state
+        else:
+            # paper_events is a rowid table and append-only: every insert
+            # (including a spool replay that carries an old recorded_at)
+            # gets a rowid above the last one seen.
+            rows = reader.query('SELECT rowid AS rb_rowid, * FROM paper_events WHERE rowid>? AND namespace=? AND session_day=? ORDER BY source_at,event_id', (state['rowid'], namespace, session_day))
+        for r in rows:
+            rid = r.pop('rb_rowid', None)
+            if isinstance(rid, int) and rid > state['rowid']:
+                state['rowid'] = rid
+            state['rows'][str(r.get('event_id'))] = r
+        return sorted(state['rows'].values(), key=lambda ev: (str(ev.get('source_at')), str(ev.get('event_id'))))
+
+    def chain_failures(self, reader, namespace, session_day):
+        state = self._chains.get(namespace)
+        if state is None or state['day'] != session_day:
+            state = {'day': session_day, 'seq': 0, 'prev': GENESIS, 'failures': []}
+            self._chains[namespace] = state
+        rows = reader.query('SELECT * FROM paper_decisions WHERE namespace=? AND seq>? ORDER BY seq', (namespace, state['seq']))
+        if rows:
+            fails, prev = verify_decision_chain(rows, state['prev'])
+            state['failures'].extend(fails)
+            state['prev'] = prev
+            state['seq'] = max(int(r['seq']) for r in rows)
+        return list(state['failures'])
+
+    @staticmethod
+    def day_decisions(reader, namespace, session_day):
+        # recorded_at >= source_at, so a decision whose source_at or
+        # recorded_at falls on the IST session day has recorded_at at
+        # or after the previous calendar day's string prefix.
+        lo = (date.fromisoformat(session_day) - timedelta(days=1)).isoformat()
+        return reader.query('SELECT * FROM paper_decisions WHERE namespace=? AND recorded_at>=? ORDER BY seq', (namespace, lo))
+
+    @staticmethod
+    def day_fills(reader, namespace, session_day):
+        d = date.fromisoformat(session_day)
+        lo, hi = (d - timedelta(days=1)).isoformat(), (d + timedelta(days=1)).isoformat()
+        return reader.query('SELECT * FROM paper_fills WHERE namespace=? AND filled_at>=? AND filled_at<? ORDER BY filled_at,id', (namespace, lo, hi))
+
+    @staticmethod
+    def signals_for(reader, namespace, ids):
+        out = []
+        ids = sorted({str(i) for i in ids if i})
+        for i in range(0, len(ids), 200):
+            chunk = ids[i:i + 200]
+            out.extend(reader.query('SELECT * FROM paper_signals WHERE namespace=? AND id IN (%s)' % ','.join('?' * len(chunk)), (namespace, *chunk)))
+        return out
 
 
 def run_detectors(db, namespace, session_day, observation_only=True, stale_threshold_seconds=None, recorded_at=None, trading_db=None):
@@ -1169,7 +1272,7 @@ def collapse_duplicate_findings(db, namespace, session_day, recorded_at=None):
     return closed
 
 
-def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading_db=None, observation_only=True, check_policy_hygiene=False, box_metrics=None, dashboard_probe=None, recorded_at=None, render_scan_completed=False, render_eod_completed=False):
+def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading_db=None, observation_only=True, check_policy_hygiene=False, box_metrics=None, dashboard_probe=None, recorded_at=None, render_scan_completed=False, render_eod_completed=False, read_cache=None):
     """Run the full Production Action Plan v3 detector suite (SEV1-SEV4 + expectation ledger + episodes).
 
     ``render_scan_completed`` / ``render_eod_completed`` (A3): when Render is
@@ -1184,19 +1287,33 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
     stamp = recorded_at or now_ist.isoformat()
     collapse_duplicate_findings(db, namespace, session_day, recorded_at=stamp)
 
-    raw_events = reader.query('SELECT * FROM paper_events WHERE namespace=? AND session_day=? ORDER BY source_at,event_id', (namespace, session_day))
+    # read_cache (DetectorReadCache, the Render agent): incremental reads of the same rows; None keeps the full reads.
+    if read_cache is not None:
+        raw_events = read_cache.day_events(reader, namespace, session_day)
+    else:
+        raw_events = reader.query('SELECT * FROM paper_events WHERE namespace=? AND session_day=? ORDER BY source_at,event_id', (namespace, session_day))
     events = sorted(
         (ev for ev in raw_events if parse_ist(ev['source_at']) <= now_ist),
         key=lambda ev: (parse_ist(ev['source_at']), str(ev.get('event_id'))),
     )
-    all_decisions = reader.query('SELECT * FROM paper_decisions WHERE namespace=? ORDER BY seq', (namespace,))
+    if read_cache is not None:
+        all_decisions = None
+        chain_failures = read_cache.chain_failures(reader, namespace, session_day)
+        decision_rows = read_cache.day_decisions(reader, namespace, session_day)
+    else:
+        all_decisions = reader.query('SELECT * FROM paper_decisions WHERE namespace=? ORDER BY seq', (namespace,))
+        chain_failures = None
+        decision_rows = all_decisions
     day_decisions = [
-        d for d in all_decisions
+        d for d in decision_rows
         if ((d.get('source_at') and ist_session_day(d['source_at']) == session_day)
             or (d.get('recorded_at') and ist_session_day(d['recorded_at']) == session_day))
         and parse_ist(d.get('source_at') or d.get('recorded_at')) <= now_ist
     ]
-    fills = reader.query('SELECT * FROM paper_fills WHERE namespace=? ORDER BY filled_at,id', (namespace,))
+    if read_cache is not None:
+        fills = read_cache.day_fills(reader, namespace, session_day)
+    else:
+        fills = reader.query('SELECT * FROM paper_fills WHERE namespace=? ORDER BY filled_at,id', (namespace,))
     day_fills = [
         f for f in fills
         if f.get('filled_at') and ist_session_day(f['filled_at']) == session_day and parse_ist(f['filled_at']) <= now_ist
@@ -1204,7 +1321,11 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
     # A1: host-pause windows (from host_freeze_detected events) explain
     # monitor-staleness gaps that overlap them; computed once, used in §2 and §4.
     host_pause_windows = taxonomy.pause_windows(events)
-    signals = reader.query('SELECT * FROM paper_signals WHERE namespace=?', (namespace,))
+    if read_cache is not None:
+        # Only the day's fills look their signal up (signal_to_fill_latency).
+        signals = read_cache.signals_for(reader, namespace, [f.get('signal_id') for f in day_fills])
+    else:
+        signals = reader.query('SELECT * FROM paper_signals WHERE namespace=?', (namespace,))
     sig_by_id = {str(s['id']): s for s in signals}
     try:
         bands = reader.query('SELECT * FROM paper_price_bands WHERE trade_date=?', (session_day,))
@@ -1809,10 +1930,18 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
         stop_events = [ev for ev in events if ev['event_type'] in ('stop_hit', 'target_hit', 'trail_stop_filled')]
         selftest_rows = list(events)
         try:
-            selftest_rows.extend(reader.query(
-                "SELECT * FROM paper_events WHERE namespace LIKE ? AND session_day=? ORDER BY source_at,event_id",
-                (EXIT_SELFTEST_NS_PREFIX + '%', session_day),
-            ) or [])
+            if read_cache is not None:
+                # Index range on the namespace prefix instead of a LIKE scan of every paper_events row
+                # (LIKE is case-insensitive, so SQLite cannot use the primary key for it).
+                selftest_rows.extend(reader.query(
+                    "SELECT * FROM paper_events WHERE namespace>=? AND namespace<? AND namespace LIKE ? AND session_day=? ORDER BY source_at,event_id",
+                    (EXIT_SELFTEST_NS_PREFIX, EXIT_SELFTEST_NS_PREFIX + '\uffff', EXIT_SELFTEST_NS_PREFIX + '%', session_day),
+                ) or [])
+            else:
+                selftest_rows.extend(reader.query(
+                    "SELECT * FROM paper_events WHERE namespace LIKE ? AND session_day=? ORDER BY source_at,event_id",
+                    (EXIT_SELFTEST_NS_PREFIX + '%', session_day),
+                ) or [])
         except Exception:
             pass
         try:
@@ -1870,7 +1999,7 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
         results.append({**ep, 'detector': 'eod_missed'})
 
     # 11. Decision log reconstruction -> reconstruction_failure (SEV1)
-    for fail in verify_decision_reconstruction(all_decisions):
+    for fail in (chain_failures if chain_failures is not None else verify_decision_reconstruction(all_decisions)):
         cid = str(fail.get('correlation_id') or f"seq:{fail['seq']}")
         first_at = str(fail.get('source_at') or f'{session_day}T15:30:00+05:30')
         emit('reconstruction_failure', cid, first_at, 'SEV1', fail)

@@ -10,13 +10,23 @@ import freezeLock from './freeze_lock.json' with {type:'json'};
 const ADV_EXCLUDED_SESSIONS=Object.keys(engineConfig.indicator_excluded_sessions||{}).sort();
 const a=JSON.parse(fs.readFileSync(0,'utf8'));const root=path.dirname(fileURLToPath(import.meta.url));
 const testRoot=path.resolve(root,'tests')+path.sep+'test_';if(a.test_database&&(!path.resolve(a.test_database).startsWith(testRoot)||!a.test_database.endsWith('.sqlite')))throw Error('invalid_test_path');
-const env={};if(!a.test_database){for(const l of fs.readFileSync(process.env.PAPER_ENV_FILE||'/workspace/sahil-fyers-turso/.env','utf8').split('\n')){const p=l.indexOf('=');if(p>0&&!l.startsWith('#'))env[l.slice(0,p).trim()]=l.slice(p+1).trim().replace(/^(['"])(.*)\1$/,'$2')}}
+// box default: the legacy .env path is only read when the file exists;
+// in render mode the process env (TURSO_*) is used instead (else branch).
+const env={};if(!a.test_database){const ef=process.env.PAPER_ENV_FILE||'/workspace/sahil-fyers-turso/.env';if(fs.existsSync(ef)){for(const l of fs.readFileSync(ef,'utf8').split('\n')){const p=l.indexOf('=');if(p>0&&!l.startsWith('#'))env[l.slice(0,p).trim()]=l.slice(p+1).trim().replace(/^(['"])(.*)\1$/,'$2')}}else{for(const k of['TURSO_DATABASE_URL','TURSO_AUTH_TOKEN'])if(process.env[k])env[k]=process.env[k]}}
 const db=createClient(a.test_database?{url:'file:'+a.test_database}:{url:env.TURSO_DATABASE_URL,authToken:env.TURSO_AUTH_TOKEN});let tx;
 const rows=r=>r.rows.map(x=>Object.fromEntries(Object.entries(x).map(([k,v])=>[k,typeof v==='bigint'?Number(v):v])));
+// Tuples form of a query result (render-deploy-03 Task 1): column names
+// plus one array per row, so the Python side never builds a per-row
+// dict list for the scan's history reads. Same bigint conversion.
+const rowArrays=r=>r.rows.map(x=>r.columns.map(c=>{const v=x[c];return typeof v==='bigint'?Number(v):v}));
 const GENESIS='0'.repeat(64);
 // Policy numbers are read only from the locked JSON files; refuse to run if any differs from freeze_lock.json.
 {const lockDigest=v=>crypto.createHash('sha256').update(stable(v)).digest('hex');const locked={'capital_policy.json':capitalPolicy,'charge_policy.json':policy,'charge_rates.json':rates};for(const [name,value] of Object.entries(locked))if(lockDigest(value)!==freezeLock.files?.[name])throw Error('freeze_policy_lock_mismatch');if(capitalPolicy.version!==freezeLock.capital_policy_version)throw Error('freeze_policy_lock_mismatch')}
 const SLEEVE_SLOTS=capitalPolicy.max_positions_per_sleeve,ISIN_CAP=capitalPolicy.max_strategies_per_isin,SLEEVE_PAISE=capitalPolicy.sleeve_capital_inr*100;
+// I32: the executed BUY notional may exceed target_notional only by the policy's own maximum slippage
+// (max base bps + participation multiplier bps, x stress multiplier); mirrors capital.max_slippage_fraction.
+const MAX_SLIP_BPS=(Math.max(capitalPolicy.slippage_base_bps_through_20cr,capitalPolicy.slippage_base_bps_above_20cr)+capitalPolicy.slippage_participation_multiplier_bps)*capitalPolicy.slippage_stress_multiplier;
+const POST_FILL_CAP_PAISE=Math.floor(capitalPolicy.target_notional_inr*100*(10000+MAX_SLIP_BPS)/10000),MASTER_PAISE=capitalPolicy.master_capital_inr*100;
 const PART=fraction(capitalPolicy.participation_rate),PART_LABEL=String(capitalPolicy.participation_rate).replace('.','_');
 const EXECUTION_PATHS=new Set(['LTP_LEGACY','FEED_OPEN','AUCTION_CAPTURE','FALLBACK_OPEN']);
 function stable(v){if(Array.isArray(v))return '['+v.map(stable).join(',')+']';if(v&&typeof v==='object')return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+stable(v[k])).join(',')+'}';return JSON.stringify(v===undefined?null:v)}
@@ -73,7 +83,7 @@ async function laggedAdv(tx,symbol,day){
 }
 try{
 if(a.action==='register_policy'){const val=JSON.stringify(policy);await db.execute({sql:'INSERT OR IGNORE INTO paper_charge_policies(version,policy_json) VALUES(?,?)',args:[policy.version,val]});const r=rows(await db.execute({sql:'SELECT policy_json FROM paper_charge_policies WHERE version=?',args:[policy.version]}))[0];if(r.policy_json!==val)throw Error('immutable_policy_changed');console.log(JSON.stringify({policy_version:policy.version}));}
-else if(a.action==='query'){const r=await db.execute({sql:a.sql,args:a.args||[]});console.log(JSON.stringify(rows(r)))}
+else if(a.action==='query'){const r=await db.execute({sql:a.sql,args:a.args||[]});console.log(JSON.stringify(a.tuples?{columns:r.columns,rows:rowArrays(r)}:rows(r)))}
 else if(a.action==='batch'){await db.batch(a.statements,'write');console.log('{}')}
 else if(a.action==='decision'){
  tx=await db.transaction('write');
@@ -147,6 +157,8 @@ else if(a.action==='decision'){
   }
   const mine=shares[shares.length-1];fees.dp=mine.dp;fees.dp_gst=mine.dp_gst;fees.total+=mine.dp+mine.dp_gst;
  }
+ if(side==='BUY'&&Number(turnover)>POST_FILL_CAP_PAISE){await orderAudit('paper_order_blocked','POST_FILL_NOTIONAL_CAP',{quantity:0});await decide('SKIP','POST_FILL_NOTIONAL_CAP','executed_notional_above_target_plus_max_policy_slippage',{quantity:Number(q),price:Number(a.price),fill_price:fillPrice,order_notional_paise:Number(turnover),notional_cap_paise:POST_FILL_CAP_PAISE,max_slippage_bps:MAX_SLIP_BPS,open_positions:open,filters:{post_fill_notional:'fail'}});await tx.commit();console.log(JSON.stringify({filled:false,reason:'POST_FILL_NOTIONAL_CAP',quantity:0,order_notional_paise:Number(turnover),notional_cap_paise:POST_FILL_CAP_PAISE,execution_path:path,correlation_id:s.id}));process.exit(0)}
+ if(side==='BUY'){const invested=rows(await tx.execute({sql:'SELECT qty,entry_price FROM paper_positions WHERE namespace=? AND qty>0 AND strategy BETWEEN 1 AND ?',args:[n,capitalPolicy.strategy_count]})).reduce((v,x)=>v+Math.round(Number(x.qty)*Number(x.entry_price)*100),0);const after=invested+Number(turnover);if(after>MASTER_PAISE){await orderAudit('paper_order_blocked','MASTER_CAPITAL_CAP',{quantity:0});await decide('SKIP','MASTER_CAPITAL_CAP','total_invested_would_exceed_master_capital',{quantity:Number(q),price:Number(a.price),invested_paise:invested,order_notional_paise:Number(turnover),master_capital_paise:MASTER_PAISE,open_positions:open,filters:{master_capital:'fail'}});await tx.commit();console.log(JSON.stringify({filled:false,reason:'MASTER_CAPITAL_CAP',quantity:0,invested_paise:invested,order_notional_paise:Number(turnover),master_capital_paise:MASTER_PAISE,execution_path:path,correlation_id:s.id}));process.exit(0)}}
  if(side==='BUY'){const spent=Number(rows(await tx.execute({sql:'SELECT COALESCE(SUM(net_cashflow_paise),0) AS n FROM paper_fill_costs WHERE namespace=? AND strategy=?',args:[n,s.strategy]}))[0].n);const credited=Number(rows(await tx.execute({sql:'SELECT COALESCE(SUM(amount_paise),0) AS n FROM paper_cash_credits WHERE namespace=? AND strategy=?',args:[n,s.strategy]}))[0].n);const cash=capitalPolicy.sleeve_capital_inr*100+spent+credited;const need=Number(turnover)+fees.total;if(cash<need){await orderAudit('paper_order_blocked','INSUFFICIENT_CASH',{quantity:0});await decide('SKIP','INSUFFICIENT_CASH','sleeve_cash_must_cover_notional_and_fees',{quantity:Number(q),price:Number(a.price),cash_paise:cash,need_paise:need,open_positions:open,filters:{sleeve_slot:'pass',isin_cap:'pass',sleeve_cash:'fail'}});await tx.commit();console.log(JSON.stringify({filled:false,reason:'INSUFFICIENT_CASH',quantity:0,cash_paise:cash,need_paise:need,execution_path:path,correlation_id:s.id}));process.exit(0)}}
  const pol=JSON.stringify(policy);await tx.execute({sql:'INSERT OR IGNORE INTO paper_charge_policies(version,policy_json) VALUES(?,?)',args:[policy.version,pol]});
  if(rows(await tx.execute({sql:'SELECT policy_json FROM paper_charge_policies WHERE version=?',args:[policy.version]}))[0].policy_json!==pol)throw Error('immutable_policy_changed');
