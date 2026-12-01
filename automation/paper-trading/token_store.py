@@ -85,7 +85,8 @@ class TokenStore:
         except Exception:
             raise TokenStoreError('token_enc_key_invalid') from None
         data = dict(token)
-        data['issued_at'] = datetime.now(IST).isoformat()
+        if not data.get('issued_at'):
+            data['issued_at'] = datetime.now(IST).isoformat()
         raw = fernet.encrypt(json.dumps(data).encode()).decode()
         self._kv_put(TOKEN_KEY, raw, data['issued_at'])
         return data

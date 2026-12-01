@@ -194,5 +194,76 @@ class WorkerBackoffErrorDetailTests(unittest.TestCase):
         self.assertEqual(data['failures'], 1)
 
 
+class MissingTokenClassificationTests(unittest.TestCase):
+    def _api(self, env):
+        api = e.MarketData.__new__(e.MarketData)
+        api.env = env
+        api.last = 0
+        api.refreshed = False
+        tmp = tempfile.NamedTemporaryFile(suffix='.json', delete=False)
+        tmp.close()
+        self.addCleanup(lambda: Path(tmp.name).unlink(missing_ok=True))
+        api.budget = e.RequestBudget(tmp.name)
+        return api
+
+    def test_missing_token_is_token_unavailable_not_transport(self):
+        api = self._api({'FYERS_APP_ID': 'fixture'})
+        called = []
+
+        def boom(*a, **k):
+            called.append(1)
+            raise AssertionError('Fyers must not be called without a token')
+
+        with patch.object(e.requests, 'get', side_effect=boom), \
+             patch.object(e.time, 'sleep'):
+            with self.assertRaises(RuntimeError) as cm:
+                api.get('quotes', {'symbols': 'NSE:RELIANCE-EQ'})
+        self.assertEqual(str(cm.exception), 'token_unavailable')
+        self.assertEqual(al.classified_error(cm.exception),
+                         'token_unavailable')
+        self.assertNotEqual(al.classified_error(cm.exception),
+                            'market_data_transport_failed')
+        self.assertEqual(called, [])
+
+
+class MonitorCheckLogDetailTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixtures.PaperTests.setUpClass.__func__(cls)
+
+    @classmethod
+    def tearDownClass(cls):
+        fixtures.PaperTests.tearDownClass.__func__(cls)
+
+    setUp = fixtures.PaperTests.setUp
+
+    def test_monitor_check_log_carries_redacted_otp_http_status(self):
+        recorded = []
+        orig_log = e.log
+
+        def capturing_log(kind, **data):
+            recorded.append((kind, dict(data)))
+            return orig_log(kind, **data)
+
+        err = RuntimeError('token_refresh_failed')
+        err.detail = {'http_status': 400, 's': 'error', 'code': -111,
+                      'message': 'otp v3 unavailable pin 123456'}
+        import automation as a
+        with patch.object(e, 'monitor', side_effect=err), \
+             patch.object(e, 'log', side_effect=capturing_log):
+            a.worker(e, self.db, sleep=lambda _: None, max_polls=1,
+                     api_factory=lambda: object())
+        checks = [data for kind, data in recorded if kind == 'monitor_check']
+        self.assertTrue(checks, 'monitor_check was not logged')
+        detail = checks[0].get('error_detail')
+        self.assertIsNotNone(detail)
+        text = detail if isinstance(detail, str) else json.dumps(detail)
+        self.assertIn('400', text)
+        self.assertNotIn('123456', text)
+        self.assertIn('[redacted]', text)
+
+
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -311,12 +311,14 @@ class Supervisor:
         # _agent_state below); snapshot() serves it from memory.
         self.support_agent_state = sar.default_state(
             enabled=sar.agent_enabled())
-        # Fyers token auto-refresh (brief 23 Nov 2026): one manager
-        # per supervisor process. It keeps the token in memory only
-        # and never writes it anywhere; see render_fyers_auth.
+        # Fyers token auto-refresh: one manager per supervisor
+        # process. Successful logins are persisted to the encrypted
+        # token store so a later process can reuse a same-day token;
+        # see render_fyers_auth.
         self._fyers_auth = rfa.FyersTokenManager(
             env=dict(os.environ), mode=self.mode,
-            stored_refresh_token=self._stored_refresh_token)
+            stored_refresh_token=self._stored_refresh_token,
+            token_store=self._open_token_store())
 
     # -- worker ---------------------------------------------------------
     def _worker_cmd(self):
@@ -324,12 +326,19 @@ class Supervisor:
             return [sys.executable, '-c', 'import time; time.sleep(3600)']
         return [sys.executable, 'engine.py', 'worker']
 
+    def _open_token_store(self):
+        """Encrypted TokenStore over this supervisor's store, or None."""
+        try:
+            import token_store as ts
+            return ts.TokenStore(self.store)
+        except Exception:
+            return None
+
     def _stored_refresh_token(self):
         """Refresh token from the encrypted token store, or None.
 
-        Read-only and fails closed: any store problem returns None,
-        and the manager then falls back to the full TOTP login. The
-        manager never writes to the store."""
+        Fails closed: any store problem returns None, and the manager
+        then falls back to the full TOTP login."""
         try:
             import token_store as ts
             tok = ts.TokenStore(self.store).get_token()

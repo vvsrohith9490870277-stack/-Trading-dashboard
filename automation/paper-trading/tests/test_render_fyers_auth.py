@@ -155,7 +155,8 @@ class FakeSleep:
 
 
 def make_manager(env_extra=None, session=None, clock=None, sleep=None,
-                 stored_refresh_token=None, mode='live', nudge=True):
+                 stored_refresh_token=None, token_store=None, mode='live',
+                 nudge=True):
     """A manager with fakes. The clock starts Monday 2026-11-23 08:00
     IST with at least 10 s left in the TOTP window, so no test waits
     unless it sets the clock itself (nudge=False keeps the clock
@@ -171,10 +172,12 @@ def make_manager(env_extra=None, session=None, clock=None, sleep=None,
     if env_extra is not None:
         env.update(env_extra)
     session = session if session is not None else FakeFyersSession()
-    return rfa.FyersTokenManager(
-        env=env, mode=mode, session_factory=lambda: session,
-        now_fn=clock, sleep_fn=sleep,
-        stored_refresh_token=stored_refresh_token), session, clock, sleep
+    kwargs = dict(env=env, mode=mode, session_factory=lambda: session,
+                  now_fn=clock, sleep_fn=sleep,
+                  stored_refresh_token=stored_refresh_token)
+    if token_store is not None:
+        kwargs['token_store'] = token_store
+    return rfa.FyersTokenManager(**kwargs), session, clock, sleep
 
 
 def make_store(tmpdir=None):
@@ -377,7 +380,8 @@ class V3FallbackTests(unittest.TestCase):
         # The detail is the LAST attempt's (v3's), not v2's.
         self.assertEqual(cm.exception.detail,
                          {'s': 'error', 'code': -111,
-                          'message': 'otp v3 unavailable'})
+                          'message': 'otp v3 unavailable',
+                          'http_status': 400})
         tails = [c['url'].rsplit('/', 1)[-1] for c in sess.calls]
         self.assertEqual(tails, ['send_login_otp_v2',
                                  'send_login_otp_v3'])
@@ -390,7 +394,8 @@ class V3FallbackTests(unittest.TestCase):
         self.assertEqual(st['last_error_code'], 'send_otp_failed')
         self.assertEqual(st['last_error_detail'],
                          {'s': 'error', 'code': -111,
-                          'message': 'otp v3 unavailable'})
+                          'message': 'otp v3 unavailable',
+                          'http_status': 400})
         self.assertTrue(st['circuit_open'])
         # The health payload never carries a secret.
         blob = json.dumps(st)
@@ -778,6 +783,114 @@ class SupervisorWiringTests(unittest.TestCase):
             self.assertEqual(sess.calls, [])
         finally:
             store.close()
+
+
+class MemoryTokenStore:
+    """In-memory stand-in for token_store.TokenStore (no encryption)."""
+
+    def __init__(self, token=None):
+        self.puts = []
+        self._token = dict(token) if token else None
+
+    def get_token(self):
+        return dict(self._token) if self._token else None
+
+    def put_token(self, token):
+        data = dict(token)
+        self.puts.append(data)
+        self._token = data
+        return data
+
+
+class TokenPersistTests(unittest.TestCase):
+    """A successful manager login must persist the token so the next
+    Render process can reuse a same-day store token without TOTP."""
+
+    def test_successful_totp_login_writes_access_and_refresh(self):
+        import token_store as ts
+        store = make_store()
+        self.addCleanup(store.close)
+        key = ts.generate_key()
+        toks = ts.TokenStore(store, enc_key=key)
+        mgr, sess, clock, sleep = make_manager(token_store=toks)
+        self.assertEqual(mgr.refresh(), 'AT-NEW')
+        raw = toks._kv_get(ts.TOKEN_KEY)
+        self.assertIsNotNone(raw)
+        self.assertNotIn('AT-NEW', raw)
+        self.assertNotIn('RT-NEW', raw)
+        got = toks.get_token()
+        self.assertEqual(got['access_token'], 'AT-NEW')
+        self.assertEqual(got['refresh_token'], 'RT-NEW')
+        issued = datetime.fromisoformat(got['issued_at'])
+        self.assertEqual(issued.date(), clock.now.date())
+
+    def test_successful_refresh_grant_writes_access_keeps_refresh(self):
+        mem = MemoryTokenStore({
+            'access_token': 'AT-OLD', 'refresh_token': 'RT-OLD',
+            'issued_at': datetime(2026, 11, 22, 8, 0, tzinfo=IST).isoformat()})
+        mgr, sess, clock, sleep = make_manager(
+            env_extra={'FYERS_REFRESH_TOKEN': 'RT-OLD'},
+            token_store=mem)
+        self.assertEqual(mgr.refresh(), 'AT-RT')
+        self.assertEqual(len(mem.puts), 1)
+        self.assertEqual(mem.puts[0]['access_token'], 'AT-RT')
+        # The grant does not return a new refresh token: keep the old one.
+        self.assertEqual(mem.puts[0]['refresh_token'], 'RT-OLD')
+
+    def test_fresh_process_uses_same_day_store_token_without_totp(self):
+        import token_store as ts
+        store = make_store()
+        self.addCleanup(store.close)
+        key = ts.generate_key()
+        toks = ts.TokenStore(store, enc_key=key)
+        mgr1, sess1, clock, sleep = make_manager(token_store=toks)
+        self.assertEqual(mgr1.refresh(), 'AT-NEW')
+        # A new manager in a new process: no env token, same store.
+        sess2 = FakeFyersSession(access_token='AT-SHOULD-NOT-LOGIN')
+        mgr2, sess2, clock, sleep = make_manager(
+            session=sess2, token_store=toks, clock=clock, nudge=False)
+        self.assertEqual(mgr2.get_access_token(), 'AT-NEW')
+        self.assertEqual(mgr2.status()['source'], 'store')
+        self.assertTrue(mgr2.status()['valid'])
+        self.assertEqual(sess2.calls, [])
+
+    def test_previous_day_store_token_is_ignored(self):
+        yesterday = datetime(2026, 11, 22, 8, 0, tzinfo=IST).isoformat()
+        mem = MemoryTokenStore({
+            'access_token': 'AT-YDAY', 'refresh_token': '',
+            'issued_at': yesterday})
+        mgr, sess, clock, sleep = make_manager(token_store=mem)
+        token = mgr.get_access_token()
+        self.assertEqual(token, 'AT-NEW')
+        self.assertNotEqual(token, 'AT-YDAY')
+        self.assertEqual(mgr.status()['source'], 'totp')
+        tails = [c['url'].rsplit('/', 1)[-1] for c in sess.calls]
+        self.assertIn('send_login_otp_v2', tails)
+
+    def test_send_otp_failed_detail_includes_http_status_no_secrets(self):
+        sess = FakeFyersSession(fail_both_otp=True)
+        with self.assertRaises(fa.FyersAuthError) as cm:
+            fa.refresh_token(dict(CREDS), session=sess)
+        self.assertEqual(str(cm.exception), 'send_otp_failed')
+        detail = cm.exception.detail
+        self.assertEqual(detail['http_status'], 400)
+        self.assertEqual(detail['code'], -111)
+        self.assertEqual(detail['s'], 'error')
+        blob = json.dumps(detail)
+        for secret in ('1234', 'JBSWY3DPEHPK3PXP', 'CLIENT1', 'SECRET1'):
+            self.assertNotIn(secret, blob)
+
+    def test_health_last_error_detail_includes_http_status(self):
+        mgr, sess, clock, sleep = make_manager(
+            session=FakeFyersSession(fail_both_otp=True))
+        self.assertIsNone(mgr.refresh())
+        st = mgr.status()
+        self.assertEqual(st['last_error_code'], 'send_otp_failed')
+        self.assertEqual(st['last_error_detail']['http_status'], 400)
+        self.assertEqual(st['last_error_detail']['code'], -111)
+        self.assertNotIn('1234', json.dumps(st))
+
+
 
 
 if __name__ == '__main__':

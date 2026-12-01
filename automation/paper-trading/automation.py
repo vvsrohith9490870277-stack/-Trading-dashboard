@@ -658,7 +658,7 @@ def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
       al.emit(e,db,'worker_check',duration_ms=round((time.monotonic()-start)*1000),poll_seconds=delay,missed_checks=max(0,int((time.monotonic()-start)//delay)-1),status=r.get('status'))
      except Exception as ex:
       reason=al.classified_error(ex);failures+=1;polls+=1
-      try:e.log('monitor_check',status='failed',error_code=reason,failures=failures)
+      try:e.log('monitor_check',status='failed',error_code=reason,failures=failures,error_detail=al.error_detail(ex))
       except Exception:pass
       al.emit(e,db,'worker_failure',outcome='failed',severity='ERROR',error_code=reason,error_detail=al.error_detail(ex),failures=failures)
       try:al.emit(e,db,'monitor_check',outcome='failed',severity='WARN',error_code=reason,error_detail=al.error_detail(ex),failures=failures,poll_seconds=delay)

@@ -86,13 +86,15 @@ def redact(text: str, secrets: list[str]) -> str:
     return s[:800]
 
 
-def _error_detail(data, secrets):
+def _error_detail(data, secrets, http_status=None):
     """Fyers's classified error detail from a parsed response body.
 
-    Returns {'s', 'code', 'message'} with the message redacted
-    against `secrets` and truncated to 160 chars. Reads top-level
-    keys first, then the nested 'data' dict. Returns None when `data`
-    is not a dict. Never carries a secret, token, PIN or credential.
+    Returns {'s', 'code', 'message', 'http_status'?} with the message
+    redacted against `secrets` and truncated to 160 chars. Reads
+    top-level keys first, then the nested 'data' dict. Returns None
+    when `data` is not a dict. Never carries a secret, token, PIN or
+    credential. `http_status` is the HTTP status of the response
+    that produced this body, when the caller has one.
     """
     if not isinstance(data, dict):
         return None
@@ -101,11 +103,14 @@ def _error_detail(data, secrets):
         inner = {}
     message = (data.get("message") or data.get("msg")
                or inner.get("message") or inner.get("msg") or "")
-    return {
+    out = {
         "s": data.get("s", inner.get("s")),
         "code": data.get("code", inner.get("code")),
         "message": redact(str(message), secrets)[:160],
     }
+    if http_status is not None:
+        out["http_status"] = http_status
+    return out
 
 
 def refresh_token(creds: dict[str, str], session=None, verbose: bool = False) -> dict[str, str]:
@@ -163,7 +168,8 @@ def refresh_token(creds: dict[str, str], session=None, verbose: bool = False) ->
         except Exception:
             say("send_otp non-json", redact(r.text, secrets))
             last_detail = {"s": None, "code": None,
-                           "message": "non_json_response"}
+                           "message": "non_json_response",
+                           "http_status": r.status_code}
             continue
         inner = data.get("data")
         if not isinstance(inner, dict):
@@ -171,7 +177,8 @@ def refresh_token(creds: dict[str, str], session=None, verbose: bool = False) ->
         request_key = data.get("request_key") or inner.get("request_key")
         if request_key:
             break
-        last_detail = _error_detail(data, secrets)
+        last_detail = _error_detail(data, secrets,
+                                    http_status=r.status_code)
     if not request_key:
         raise FyersAuthError("send_otp_failed", detail=last_detail)
 

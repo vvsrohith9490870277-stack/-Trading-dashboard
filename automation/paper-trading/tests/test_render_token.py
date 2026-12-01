@@ -241,6 +241,42 @@ class BudgetStoreTests(unittest.TestCase):
         self.assertEqual(snap['requests'], 25)  # 5 + restart_safety_requests 20
         self.assertEqual(snap['day'], '2026-11-19')
 
+
+    def test_restart_safety_latch_is_not_budget_exhausted_minute(self):
+        import engine as e
+        store = make_store()
+        clock_val = [datetime(2026, 11, 19, 10, 0, tzinfo=e.IST)]
+
+        def clock():
+            return clock_val[0]
+
+        b1, _ = self._budget(clock=clock, store=store)
+        for _ in range(5):
+            b1.record('quotes')
+        b1.flush()
+        # Cold start 60 s later: the 5 s restart-safety latch is armed.
+        clock_val[0] = datetime(2026, 11, 19, 10, 1, tzinfo=e.IST)
+        b2, _ = self._budget(clock=clock, store=store)
+        with self.assertRaises(RuntimeError) as cm:
+            b2.check('quotes')
+        self.assertEqual(str(cm.exception),
+                         'market_data_budget_restart_safety')
+        self.assertNotEqual(str(cm.exception),
+                            'market_data_budget_exhausted_minute')
+        # After the 5 s latch, a check is allowed (only 5 recent calls).
+        clock_val[0] = datetime(2026, 11, 19, 10, 1, 6, tzinfo=e.IST)
+        b2.check('quotes')
+        # A genuine per-minute cap still uses the existing label.
+        # Advance the clock so the per-second cap is not hit first.
+        for i in range(40):
+            clock_val[0] = datetime(2026, 11, 19, 10, 1, 6, tzinfo=e.IST) + timedelta(seconds=i)
+            b2.check('quotes')
+            b2.record('quotes')
+        with self.assertRaises(RuntimeError) as cm:
+            b2.check('quotes')
+        self.assertEqual(str(cm.exception),
+                         'market_data_budget_exhausted_minute')
+
     def test_budget_day_rollover_ist(self):
         import engine as e
         store = make_store()

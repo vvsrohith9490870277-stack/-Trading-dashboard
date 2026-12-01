@@ -269,8 +269,11 @@ class RequestBudget:
   full_until=state.get('minute_full_until')
   if full_until:
    try:
-    if t<datetime.fromisoformat(full_until):per_min=minute
-   except Exception:pass
+    latched=t<datetime.fromisoformat(full_until)
+   except Exception:
+    latched=False
+   if latched:
+    raise RuntimeError('market_data_budget_restart_safety')
   if per_sec>=second:raise RuntimeError('market_data_budget_exhausted_second')
   if per_min>=minute:raise RuntimeError('market_data_budget_exhausted_minute')
   if used>=day:raise RuntimeError('market_data_budget_exhausted_day')
@@ -351,6 +354,8 @@ class MarketData:
   self.env=load_env();circuit.write_text(js({'open':False,'at':now().isoformat()}));log('auth_refresh',success=True)
  def get(self,route,params):
   if _circuit_open():raise RuntimeError('auth_circuit_open_30min')
+  if not (self.env or {}).get('FYERS_ACCESS_TOKEN'):
+   err=RuntimeError('token_unavailable');err.detail='no FYERS_ACCESS_TOKEN in env or token store';raise err
   assert route in AUTH_ROUTES
   attempts=int(MD['max_attempts'])
   for attempt in range(attempts):

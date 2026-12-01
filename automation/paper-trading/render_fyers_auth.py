@@ -1,19 +1,24 @@
 """Fyers token auto-refresh for the Render service (brief 23 Nov 2026).
 
-The supervisor owns one FyersTokenManager. It keeps the access token in
-memory only: it never writes a token to disk, to .env, or to Turso. The
-engine's own on-demand refresh (MarketData.refresh) is unchanged and
-remains the safety net for a token that expires mid-session; it still
-writes the refreshed token to the encrypted token store, as before.
+The supervisor owns one FyersTokenManager. After a successful
+refresh-token grant or TOTP login it writes the access token (and
+the refresh token, when one is returned) to the existing Fernet-
+encrypted token store, so a later Render process can reuse a
+same-day token without another TOTP login. It never writes a token
+to disk or to .env, and it never logs a token value. A previous-day
+store token is ignored (Fyers access tokens do not survive the
+IST day). The engine's own on-demand refresh (MarketData.refresh)
+still writes to the same store, as before.
 
 How the token is obtained (in order):
   1. the in-memory cache, when the token was obtained today IST;
   2. FYERS_ACCESS_TOKEN from the environment (the hand-pasted token,
      kept for backward compatibility);
-  3. the refresh-token grant: POST validate-refresh-token with the
+  3. a same-day access token from the encrypted token store;
+  4. the refresh-token grant: POST validate-refresh-token with the
      stored FYERS_REFRESH_TOKEN and the PIN (the refresh token is
      valid 15 days, so this avoids a full login most days);
-  4. the full TOTP+PIN login via fyers_auth.refresh_token.
+  5. the full TOTP+PIN login via fyers_auth.refresh_token.
 
 A login is only ever attempted when render_trial.login_allowed says so
 (live mode, FYERS_AUTO_LOGIN=1, and the login secrets present); in
@@ -124,13 +129,17 @@ class FyersTokenManager:
     tests). `now_fn` returns the current aware IST datetime and
     `sleep_fn` sleeps (both injectable so tests never wait).
     `stored_refresh_token` is an optional callable returning the
-    refresh token held in the encrypted token store, or None; the
-    manager never writes to the store, it only reads that one value
-    through the callable, and a failure there fails closed to None.
+    refresh token held in the encrypted token store, or None; a
+    failure there fails closed to None. `token_store` is the
+    encrypted TokenStore used to persist a successful login and to
+    load a same-day access token; the manager never writes a token
+    anywhere else. Persist failures are swallowed so this process
+    can still use the in-memory token.
     """
 
     def __init__(self, env=None, mode='live', session_factory=None,
-                 now_fn=None, sleep_fn=None, stored_refresh_token=None):
+                 now_fn=None, sleep_fn=None, stored_refresh_token=None,
+                 token_store=None):
         import os
         self._env = dict(os.environ) if env is None else dict(env)
         self._mode = mode
@@ -138,6 +147,7 @@ class FyersTokenManager:
         self._now_fn = now_fn or (lambda: datetime.now(IST))
         self._sleep_fn = sleep_fn or time.sleep
         self._stored_refresh_token = stored_refresh_token
+        self._token_store = token_store
         self._lock = threading.Lock()
         self._token = None
         self._refresh_token = self._env.get('FYERS_REFRESH_TOKEN')
@@ -200,9 +210,10 @@ class FyersTokenManager:
         """The token for today's IST session, refreshing if needed.
 
         Returns the cached token when it was obtained today, else the
-        FYERS_ACCESS_TOKEN env value when set, else triggers one
-        on-demand refresh (throttled to one attempt per 10 minutes).
-        Returns None when no token is available; never raises.
+        FYERS_ACCESS_TOKEN env value when set, else a same-day token
+        from the encrypted store, else triggers one on-demand refresh
+        (throttled to one attempt per 10 minutes). Returns None when
+        no token is available; never raises.
         """
         now = self._now_fn()
         with self._lock:
@@ -215,6 +226,10 @@ class FyersTokenManager:
                 self._source = 'env'
                 self._obtained_at = now
                 return env_token
+            stored = self._same_day_store_token(now)
+            if stored:
+                self._accept_store_token(stored)
+                return self._token
         return self.refresh(kind='on_demand')
 
     def refresh(self, kind='scheduled'):
@@ -223,8 +238,8 @@ class FyersTokenManager:
         `kind` is 'scheduled' (startup / 08:30) or 'on_demand' (from
         get_access_token). Returns the access token, or None when no
         token could be obtained. Never raises, never logs a secret,
-        and never writes a token anywhere: the token stays in memory
-        only. Bounded: at most 3 attempts per rolling hour, a
+        and persists it to the encrypted token store when one was
+        provided. Bounded: at most 3 attempts per rolling hour, a
         30-minute circuit after an auth failure, and on-demand
         attempts at most once per 10 minutes.
         """
@@ -268,6 +283,12 @@ class FyersTokenManager:
                 refresh_token = self._stored_refresh_token()
             except Exception:
                 refresh_token = None
+        if not refresh_token and self._token_store is not None:
+            try:
+                stored = self._token_store.get_token() or {}
+                refresh_token = stored.get('refresh_token')
+            except Exception:
+                refresh_token = None
         if refresh_token:
             creds['FYERS_REFRESH_TOKEN'] = refresh_token
         error_code = None
@@ -294,6 +315,7 @@ class FyersTokenManager:
                 self._circuit_open_until = None
                 self._last_error_code = None
                 self._last_error_detail = None
+                self._persist_token(result)
                 return self._token
             self._last_error_code = error_code
             self._last_error_detail = error_detail
@@ -326,6 +348,64 @@ class FyersTokenManager:
         out = fa.refresh_token(creds, session=session)
         out['source'] = 'totp'
         return out
+
+    def _parse_issued_at(self, value):
+        if not value:
+            return None
+        try:
+            issued = datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            return None
+        if issued.tzinfo is None:
+            issued = issued.replace(tzinfo=IST)
+        return issued.astimezone(IST)
+
+    def _same_day_store_token(self, now):
+        """Access-token dict from the store when issued today IST."""
+        if self._token_store is None:
+            return None
+        try:
+            tok = self._token_store.get_token()
+        except Exception:
+            return None
+        if not tok or not tok.get('access_token'):
+            return None
+        issued = self._parse_issued_at(tok.get('issued_at'))
+        if issued is None or issued.date() != now.date():
+            return None
+        return tok
+
+    def _accept_store_token(self, tok):
+        self._token = tok['access_token']
+        self._source = 'store'
+        self._obtained_at = self._parse_issued_at(tok.get('issued_at')) or self._now_fn()
+        self._last_success_date = self._obtained_at.date()
+        if tok.get('refresh_token'):
+            self._refresh_token = tok['refresh_token']
+
+    def _persist_token(self, result):
+        """Write access (and refresh if returned) to the token store.
+
+        Merges with any existing store record so a refresh-token grant
+        that returns only a new access token does not drop the stored
+        refresh token. Failures are swallowed. Never logs a token.
+        Called with the manager lock held.
+        """
+        if self._token_store is None:
+            return
+        try:
+            try:
+                existing = self._token_store.get_token() or {}
+            except Exception:
+                existing = {}
+            data = dict(existing)
+            data['access_token'] = result['access_token']
+            if result.get('refresh_token'):
+                data['refresh_token'] = result['refresh_token']
+            data['issued_at'] = self._now_fn().isoformat()
+            self._token_store.put_token(data)
+        except Exception:
+            return
 
     def _wait_for_totp_window(self):
         """Wait until at least 5 s remain in the 30 s TOTP window, so
