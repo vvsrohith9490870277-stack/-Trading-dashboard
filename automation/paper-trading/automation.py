@@ -4,6 +4,7 @@ from datetime import datetime,date,timedelta,time as walltime
 from decimal import Decimal,ROUND_HALF_UP
 from pathlib import Path
 import audit as al
+import runtime_mode as rm
 import runtime_deps as rd
 import official_close as oc
 import capital as cap
@@ -372,15 +373,20 @@ def monitor_coverage(e,db,d):
  ss=e.session(d)
  if not ss:return None
  o=datetime.combine(d,ss[0],tzinfo=e.IST);c=datetime.combine(d,ss[1],tzinfo=e.IST)
- ts=[datetime.fromisoformat(x['at']) for x in db.query("SELECT at FROM paper_runs WHERE namespace=? AND kind='monitor' AND substr(at,1,10)=? ORDER BY at",(e.NS,str(d)))]
+ # Turso read budget: a range on paper_runs_ns_at_idx (namespace,at,id) instead of substr(at,1,10)=day (a full scan).
+ # Same rows: an ISO timestamp starts with its day, so substr(at,1,10)=d  <=>  d <= at < d+1.
+ ts=[datetime.fromisoformat(x['at']) for x in db.query("SELECT at FROM paper_runs WHERE namespace=? AND at>=? AND at<? AND kind='monitor' ORDER BY at",(e.NS,str(d),str(d+timedelta(days=1))))]
  pts=[o]+[x for x in ts if o<=x<=c]+[c];credit=float(e.CFG['worker_coverage_credit_seconds'])
  covered=sum(min((b-a).total_seconds(),credit) for a,b in zip(pts,pts[1:])) if ts else 0
  return {'checks':len(pts)-2,'coverage':round(covered/(c-o).total_seconds(),4)}
 OUTAGES_SCHEMA='CREATE TABLE IF NOT EXISTS paper_outages(namespace TEXT NOT NULL,session_day TEXT NOT NULL,kind TEXT NOT NULL,detected_at TEXT NOT NULL,detail_json TEXT NOT NULL,PRIMARY KEY(namespace,session_day,kind))'
+# Turso read budget: a past session whose outage check has run once is final (its monitor runs, scan batch and EOD
+# row cannot appear later, and outage rows are insert-once), so it is not re-read every 30 minutes for ten sessions.
+OUTAGE_CHECKS_SCHEMA='CREATE TABLE IF NOT EXISTS paper_outage_checks(namespace TEXT NOT NULL,session_day TEXT NOT NULL,checked_at TEXT NOT NULL,PRIMARY KEY(namespace,session_day))'
 def record_outages(e,db,lookback=None):
  """Durable day-missing / outage records for recent sessions: no monitoring, low coverage, missing scan, missing EOD.
  Insert-once per (session, kind); each new row also emits an audit event. Never backfills prices or fills."""
- db.batch([(OUTAGES_SCHEMA,())])
+ db.batch([(OUTAGES_SCHEMA,()),(OUTAGE_CHECKS_SCHEMA,())])
  t=e.now();lookback=lookback or int(e.CFG['outage_lookback_sessions']);days=_session_days_before(e,t.date(),lookback)
  ss=e.session(t.date())
  if ss and t.weekday()<5 and t.timetz().replace(tzinfo=None)>=e.COMPLETED_CUTOFF:days=[t.date()]+days
@@ -388,13 +394,16 @@ def record_outages(e,db,lookback=None):
  first=db.query('SELECT MIN(substr(scanned_at,1,10)) AS d FROM paper_scan_batches WHERE namespace=?',(e.NS,))
  golive=first[0]['d'] if first and first[0]['d'] else None
  days=[d for d in days if golive and str(d)>=golive]
+ past=[d for d in days if d<t.date()]
+ checked={r['session_day'] for r in db.query('SELECT session_day FROM paper_outage_checks WHERE namespace=? AND session_day>=? AND session_day<=?',(e.NS,str(min(past)),str(max(past))))} if past else set()
+ days=[d for d in days if str(d) not in checked]
  new=[]
  for d in days:
   findings=[];cov=monitor_coverage(e,db,d)
   if cov is not None:
    if cov['checks']==0:findings.append(('no_monitoring',cov))
    elif cov['coverage']<float(e.CFG['outage_min_monitor_coverage']):findings.append(('monitor_coverage_low',cov))
-  if not db.query('SELECT 1 FROM paper_scan_batches WHERE namespace=? AND substr(scanned_at,1,10)=? LIMIT 1',(e.NS,str(d))):findings.append(('scan_missing',{}))
+  if not db.query('SELECT 1 FROM paper_scan_batches WHERE namespace=? AND scanned_at>=? AND scanned_at<? LIMIT 1',(e.NS,str(d),str(d+timedelta(days=1)))):findings.append(('scan_missing',{}))
   if not db.query('SELECT 1 FROM paper_eod WHERE namespace=? AND day=? LIMIT 1',(e.NS,str(d))):findings.append(('eod_missing',{}))
   for kind,detail in findings:
    n=db.query('SELECT COUNT(*) AS n FROM paper_outages WHERE namespace=? AND session_day=? AND kind=?',(e.NS,str(d),kind))[0]['n']
@@ -402,6 +411,7 @@ def record_outages(e,db,lookback=None):
    db.batch([('INSERT OR IGNORE INTO paper_outages(namespace,session_day,kind,detected_at,detail_json) VALUES(?,?,?,?,?)',(e.NS,str(d),kind,t.isoformat(),e.js(detail)))])
    al.emit(e,db,'session_outage_recorded',outcome='failed',severity='ERROR',missed_session=str(d),reason=kind,**({'coverage':detail.get('coverage'),'checks':detail.get('checks')} if detail else {}))
    new.append({'session_day':str(d),'kind':kind,**detail})
+  if d<t.date():db.batch([('INSERT OR IGNORE INTO paper_outage_checks(namespace,session_day,checked_at) VALUES(?,?,?)',(e.NS,str(d),t.isoformat()))])
  return {'status':'ok','checked_sessions':[str(d) for d in days],'new_records':new}
 
 def eod(e,db):
@@ -561,6 +571,7 @@ def health(e,db):
  inst=_install_report(e)
  return {'paper_only':True,'automation_session_open':active(e,e.now()),'calendar_valid_through':e.CFG['calendar_valid_through'],'calendar_verified':e.session(e.now().date()) is not None,'heartbeat':r,'heartbeat_stale':bool(active(e,e.now()) and (not r or heartbeat_is_stale(e,r))),'scheduler_required':True,'poll_seconds':e.CFG['poll_seconds'],'calendar_review_warning':(date.fromisoformat(e.CFG['calendar_valid_through'])-e.now().date()).days<=14,'policy_review_warning':(date.fromisoformat(json.loads((e.ROOT/'charge_policy.json').read_text())['valid_through'])-e.now().date()).days<=14,'runtime_deps':{'ok':deps.get('ok'),'python_ok':deps.get('python_ok'),'node_ok':deps.get('node_ok'),'python_reason':deps.get('python_reason'),'node_reason':deps.get('node_reason'),'extra_ok':deps.get('extra_ok'),'extra_projects':deps.get('extra_projects')},'install':inst,'install_ok':bool(inst.get('ok'))}
 def preflight(e,db):
+ if rm.is_render() and os.environ.get('PAPER_SESSIOND_DISABLE')!='1':raise RuntimeError('sessiond_not_disabled_in_render')
  r=rd.ensure();info=rd.report_for_audit(r)
  al.emit(e,db,info['event'],python_ok=r.get('python_ok'),node_ok=r.get('node_ok'),restored=r.get('restored') or [],outcome='ok' if r.get('ok') else 'failed',severity='INFO' if r.get('ok') else 'ERROR')
  try:audit=al.ensure_daily_export(e,db,str(e.now().date()),force=False)
@@ -570,16 +581,22 @@ def preflight(e,db):
   reference=e.refresh_reference(db,day) if not ready.get('ready') else {'status':'already_loaded','surveillance_status':ready}
   reference={'trade_day':str(day),'surveillance_status':reference.get('surveillance_status'),'sources':{k:(v or {}).get('status') for k,v in (reference.get('sources') or {}).items()}}
  except Exception as ex:reference={'status':'unavailable','reason':safe_error(ex)}
- try:import sessiond as sd;daemon=sd.ensure(e)
- except Exception as ex:daemon={'status':'unavailable','reason':safe_error(ex)}
- inst=_install_report(e)
+ if rm.is_render():
+  # Render mode: the supervisor replaces sessiond, so preflight never starts
+  # it (PAPER_SESSIOND_DISABLE=1 is asserted above); the install path checks
+  # are skipped and only the Python/Node import check decides status.
+  daemon={'status':'disabled','started':False};inst={'ok':True,'skipped':'render_mode'}
+ else:
+  try:import sessiond as sd;daemon=sd.ensure(e)
+  except Exception as ex:daemon={'status':'unavailable','reason':safe_error(ex)}
+  inst=_install_report(e)
  status='ok' if r.get('ok') and inst.get('ok') else ('runtime_deps_restore_incomplete' if not r.get('ok') else 'install_incomplete')
  return {'paper_only':True,'status':status,'runtime_deps':r,'audit_export':audit,'reference_feeds':reference,'sessiond':daemon,'calendar_verified':e.session(e.now().date()) is not None,'at_IST':e.now().isoformat(),'install':inst,'install_ok':bool(inst.get('ok'))}
 
 def ensure_monitor(e,db,defer_stale_signal=False):
  if not active(e,e.now()):return {'status':'market_closed_or_calendar_unverified','started':False}
  reap_children()
- with (e.ROOT/'monitor.lock').open('a+') as lock:
+ with (rm.state_path(e.ROOT,'monitor.lock')).open('a+') as lock:
   replaced=None
   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
   except BlockingIOError:
@@ -596,7 +613,7 @@ def ensure_monitor(e,db,defer_stale_signal=False):
     except (OSError,ValueError,IndexError):pass
    if replaced is None:return {'status':'unhealthy_worker_needs_attention' if h['heartbeat_stale'] else 'already_running','started':False,**h}
   # Lock is an OS lease; a stale PID alone never causes process termination or prevents restart.
-  with (e.ROOT/'logs/monitor-worker.log').open('a') as out:
+  with (rm.state_path(e.ROOT,'logs/monitor-worker.log')).open('a') as out:
    p=subprocess.Popen([sys.executable,str(e.ROOT/'engine.py'),'worker'],stdin=subprocess.DEVNULL,stdout=out,stderr=out,start_new_session=True,cwd=e.ROOT,pass_fds=(lock.fileno(),),env={**os.environ,'PAPER_MONITOR_LOCK_FD':str(lock.fileno())})
   if callable(getattr(p,'poll',None)):_children.append(p)
   if replaced is not None:return {'status':'stale_owned_worker_replaced','started':True,'pid':p.pid,'replaced_pid':replaced,'singleton_enforced_by_child':True}
@@ -605,8 +622,8 @@ def ensure_monitor(e,db,defer_stale_signal=False):
 def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
  if not active(e,e.now()):return {'status':'closed','polls':0}
  fd=os.environ.get('PAPER_MONITOR_LOCK_FD')
- if fd and os.fstat(int(fd)).st_ino!=(e.ROOT/'monitor.lock').stat().st_ino:raise RuntimeError('invalid_inherited_monitor_lease')
- with (os.fdopen(int(fd),'a+') if fd else (e.ROOT/'monitor.lock').open('a+')) as lease:
+ if fd and os.fstat(int(fd)).st_ino!=(rm.state_path(e.ROOT,'monitor.lock')).stat().st_ino:raise RuntimeError('invalid_inherited_monitor_lease')
+ with (os.fdopen(int(fd),'a+') if fd else (rm.state_path(e.ROOT,'monitor.lock')).open('a+')) as lease:
   try:fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
   except BlockingIOError:return {'status':'already_running','polls':0}
   failures=0;polls=0;last_pnl=-1000;api=None;paused=False;factory=api_factory or e.MarketData
@@ -623,7 +640,7 @@ def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
   try:
    while active(e,e.now()) and (max_polls is None or polls<max_polls) and not state['stop']:
     start=time.monotonic();delay=e.CFG['poll_seconds'];full_cooloff=False;gen=watch.wakes if watch is not None else 0
-    with (e.ROOT/'engine.lock').open('a+') as lock:
+    with (rm.state_path(e.ROOT,'engine.lock')).open('a+') as lock:
      try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
      except BlockingIOError:
       heartbeat(e,db,'waiting_for_engine_lock');al.emit(e,db,'worker_waiting',reason='singleton_busy',poll_seconds=delay);nap(delay);continue
@@ -641,12 +658,12 @@ def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
       al.emit(e,db,'worker_check',duration_ms=round((time.monotonic()-start)*1000),poll_seconds=delay,missed_checks=max(0,int((time.monotonic()-start)//delay)-1),status=r.get('status'))
      except Exception as ex:
       reason=al.classified_error(ex);failures+=1;polls+=1
-      try:e.log('monitor_check',status='failed',error_code=reason,failures=failures)
+      try:e.log('monitor_check',status='failed',error_code=reason,failures=failures,error_detail=al.error_detail(ex))
       except Exception:pass
-      al.emit(e,db,'worker_failure',outcome='failed',severity='ERROR',error_code=reason,failures=failures)
-      try:al.emit(e,db,'monitor_check',outcome='failed',severity='WARN',error_code=reason,failures=failures,poll_seconds=delay)
+      al.emit(e,db,'worker_failure',outcome='failed',severity='ERROR',error_code=reason,error_detail=al.error_detail(ex),failures=failures)
+      try:al.emit(e,db,'monitor_check',outcome='failed',severity='WARN',error_code=reason,error_detail=al.error_detail(ex),failures=failures,poll_seconds=delay)
       except Exception:pass
-      heartbeat(e,db,'backoff',error=reason,failures=failures)
+      heartbeat(e,db,'backoff',error=reason,error_detail=al.error_detail(ex),failures=failures)
       if 'auth' in reason.lower() or 'token_refresh' in reason.lower():paused=True;heartbeat(e,db,'paused_auth',error=reason);return {'status':'paused_auth','polls':polls}
       backoff_max=int(e.CFG.get('worker_backoff_max_seconds',30))
       if 'rate_limit' in reason:
@@ -665,5 +682,10 @@ def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
    if watch is not None:watch.__exit__(None,None,None)
    if previous is not None and not state['stop']:signal.signal(signal.SIGTERM,previous)
    if not paused:heartbeat(e,db,'stopped',polls=polls,terminated=state['stop'],db_helper=db.helper_stats() if hasattr(db,'helper_stats') else None)
+   # Render mode: flush the Turso-backed Fyers budget write-behind so a
+   # SIGTERM / session end never loses the counters.
+   try:
+    if api is not None and hasattr(api,'budget'):api.budget.flush()
+   except Exception:pass
    if hasattr(db,'close_helper'):db.close_helper()
   return {'status':'terminated' if state['stop'] else 'session_finished','polls':polls}

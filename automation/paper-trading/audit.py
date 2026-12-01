@@ -3,20 +3,70 @@ import contextlib,contextvars,csv,fcntl,hashlib,json,math,os,re,time,uuid
 from datetime import datetime,timezone,date
 from pathlib import Path
 from zoneinfo import ZoneInfo
+import runtime_mode as rm
 IST=ZoneInfo('Asia/Kolkata');CTX=contextvars.ContextVar('paper_audit',default=None)
 SCHEMA="""CREATE TABLE IF NOT EXISTS paper_events(namespace TEXT NOT NULL,event_id TEXT NOT NULL,run_id TEXT NOT NULL,session_day TEXT NOT NULL,source_at TEXT NOT NULL,recorded_at TEXT NOT NULL,event_type TEXT NOT NULL,severity TEXT NOT NULL,outcome TEXT NOT NULL,strategy INTEGER,symbol TEXT,bar_date TEXT,signal_id TEXT,policy_version TEXT,input_policy_version TEXT,data_json TEXT NOT NULL,persisted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00','now')),PRIMARY KEY(namespace,event_id));CREATE INDEX IF NOT EXISTS paper_events_session ON paper_events(namespace,session_day,recorded_at,event_id);CREATE INDEX IF NOT EXISTS paper_events_run ON paper_events(namespace,run_id);"""
 COLUMNS='namespace,event_id,run_id,session_day,source_at,recorded_at,event_type,severity,outcome,strategy,symbol,bar_date,signal_id,policy_version,input_policy_version,data_json'.split(',')
-FIELDS=set('snapshot_written daily_gross_paise daily_net_accrued_paise batch_id symbols provider_absent_sessions provider_rejected_sessions invalid_rows_excluded data_refresh_status fill_id estimated_cost_paise charge_policy_version parent_run_id status reason reasons duration_ms request_started_at response_received_at quote_at price accepted age_seconds quantity side fills execution_path correlation_id fresh_quotes quotes symbols_count open_positions pending_signals poll_seconds guardian_seconds heartbeat_lag_seconds missed_checks started stopped scan_status target_completed_bar signals_queued latest_qualifiers universe_symbols original_audit_universe excluded_audit_symbols screen_only prefilter_counts PASS FAIL UNAVAILABLE data_usable beta_pass beta beta_pairs return63 return20 relative63 sma50 sma200 close volume_ratio volume_expansion excluded_rows unverified_recent_dates missing_recent_sessions coverage_from coverage_through full_warmup_retained earliest_stored_history outcome strategy symbol bar_date signal_id policy_version input_policy_version checks decisions rows count total stale missing trigger threshold high_water target_defined stop_defined failed failures error_code replayed_events pending_spool_files truncated complete gross_total_paise net_total_accrued_paise closing_valuation_complete daily_baseline_known ledger_reconciled session_started session_finished official_close official_close_source official_close_status official_close_reason previous_snapshot_as_of audit_export_status rebuilt python_ok node_ok restored held_sessions threshold_sessions entry_at'.split())
+FIELDS=set('snapshot_written daily_gross_paise daily_net_accrued_paise batch_id symbols provider_absent_sessions provider_rejected_sessions invalid_rows_excluded data_refresh_status fill_id estimated_cost_paise charge_policy_version parent_run_id status reason reasons duration_ms request_started_at response_received_at quote_at price accepted age_seconds quantity side fills execution_path correlation_id fresh_quotes quotes symbols_count http_status fyers_code ltp_count requests open_positions pending_signals poll_seconds guardian_seconds heartbeat_lag_seconds missed_checks started stopped scan_status target_completed_bar signals_queued latest_qualifiers universe_symbols original_audit_universe excluded_audit_symbols screen_only prefilter_counts PASS FAIL UNAVAILABLE data_usable beta_pass beta beta_pairs return63 return20 relative63 sma50 sma200 close volume_ratio volume_expansion excluded_rows unverified_recent_dates missing_recent_sessions coverage_from coverage_through full_warmup_retained earliest_stored_history outcome strategy symbol bar_date signal_id policy_version input_policy_version checks decisions rows count total stale missing trigger threshold high_water target_defined stop_defined failed failures error_code error_detail replayed_events pending_spool_files truncated complete gross_total_paise net_total_accrued_paise closing_valuation_complete daily_baseline_known ledger_reconciled session_started session_finished official_close official_close_source official_close_status official_close_reason previous_snapshot_as_of audit_export_status rebuilt python_ok node_ok restored held_sessions threshold_sessions entry_at'.split())
 CHECKS=set('entry_condition beta_at_least_1_2 close_above_sma50 sma50_above_sma200 return63_at_least_10pct relative63_at_least_5pp return20_positive close_above_prior20_high prior_red current_green close_above_supertrend close_above_sma200 rsi14_below40 ema20_above_ema50 prior_ema20_at_or_below_ema50 close_at_or_below_lower_band macd_above_signal prior_macd_at_or_below_signal within10pct_high252'.split())
-REASONS=CHECKS|set('fresh nonpositive_or_missing_price market_closed_or_unverified above_stop nonpositive_or_nonfinite_price invalid_or_missing_price ok idle closed market_closed_or_calendar_unverified not_verified_weekday_scan already_bootstrapped missing_stock_or_benchmark stale_stock_or_benchmark invalid_raw_OHLC raw_return_above_50pct_requires_corporate_action_review fewer_than_200_aligned_returns nonpositive_benchmark_variance nonfinite_beta incomplete_latest_200_session_stock_history unverified_stock_session_dates original_audit_exclusion:missing original_audit_exclusion:stale NOT_EVALUATED_PREFILTER original_audit_exclusion not_pending position_guard missing_or_failed_current_prefilter_proof position_identity_guard same_bar_reentry_guard not_yet_eligible expired_entry_signal UNAFFORDABLE_ZERO_SHARES SLEEVE_SLOT_FULL ISIN_CAP INSUFFICIENT_CASH ADV_FILTER_SKIP ADV_PARTICIPATION_CAP CIRCUIT_LOCKED SERIES_TRANSITION_BE_BZ ASM_GSM_RESTRICTION LOCK_UNKNOWN STATE_SCALING CORP_ACTION_MANUAL_REVIEW CASH_CREDITED KILL_PAUSE missing_quote nonpositive_price provider_quote_error missing_exchange_timestamp stale_or_future_quote quote_outside_verified_session accepted calendar_unverified session_ended bound_reached auth_backoff audit_unavailable singleton_busy lease_identity_mismatch no_target_defined below_stop observed_stop_crossing trail_gap trail_touch completed_daily_exit stale_held_exit paper_only pending filled blocked not_evaluated failed qualified rejected RuntimeError TimeoutError ConnectionError OSError ValueError PermissionError auth_circuit_open token_refresh_failed FYERS_QUOTES FYERS_DEPTH_LTT market_data_rate_limit market_data_transport_failed market_data_budget_exhausted market_data_budget_exhausted_second market_data_budget_exhausted_minute market_data_budget_exhausted_day market_data_budget_exhausted_reserve fyers_rate_limited fyers_budget_exhausted runtime_dependency_ok runtime_dependency_restored runtime_dependency_missing runtime_deps_restore_incomplete Turso_operation_failed official_close_applied official_close_unavailable official_close_incomplete official_close_available official_close_disabled NSE_BHAVCOPY_UDIFF audit_export_ok audit_export_rebuilt audit_export_unavailable project_lock_held adaptive_lock_held database_operation_failed SERVER_ERROR database_helper_write_unconfirmed SQL_INPUT_ERROR position_mark_stale'.split())
+REASONS=CHECKS|set('fresh nonpositive_or_missing_price market_closed_or_unverified above_stop nonpositive_or_nonfinite_price invalid_or_missing_price ok idle closed market_closed_or_calendar_unverified not_verified_weekday_scan already_bootstrapped missing_stock_or_benchmark stale_stock_or_benchmark invalid_raw_OHLC raw_return_above_50pct_requires_corporate_action_review fewer_than_200_aligned_returns nonpositive_benchmark_variance nonfinite_beta incomplete_latest_200_session_stock_history unverified_stock_session_dates original_audit_exclusion:missing original_audit_exclusion:stale NOT_EVALUATED_PREFILTER original_audit_exclusion not_pending position_guard missing_or_failed_current_prefilter_proof position_identity_guard same_bar_reentry_guard not_yet_eligible expired_entry_signal UNAFFORDABLE_ZERO_SHARES SLEEVE_SLOT_FULL ISIN_CAP INSUFFICIENT_CASH ADV_FILTER_SKIP ADV_PARTICIPATION_CAP CIRCUIT_LOCKED SERIES_TRANSITION_BE_BZ ASM_GSM_RESTRICTION LOCK_UNKNOWN STATE_SCALING CORP_ACTION_MANUAL_REVIEW CASH_CREDITED KILL_PAUSE missing_quote nonpositive_price provider_quote_error missing_exchange_timestamp stale_or_future_quote quote_outside_verified_session accepted calendar_unverified session_ended bound_reached auth_backoff audit_unavailable singleton_busy lease_identity_mismatch no_target_defined below_stop observed_stop_crossing trail_gap trail_touch completed_daily_exit paper_only pending filled blocked not_evaluated failed qualified rejected RuntimeError TimeoutError ConnectionError OSError ValueError PermissionError auth_circuit_open token_refresh_failed token_unavailable_no_login token_unavailable token_missing market_data_request_failed FYERS_QUOTES FYERS_DEPTH_LTT market_data_rate_limit market_data_transport_failed market_data_budget_exhausted market_data_budget_exhausted_second market_data_budget_exhausted_minute market_data_budget_restart_safety market_data_budget_exhausted_day market_data_budget_exhausted_reserve fyers_rate_limited fyers_budget_exhausted runtime_dependency_ok runtime_dependency_restored runtime_dependency_missing runtime_deps_restore_incomplete Turso_operation_failed official_close_applied official_close_unavailable official_close_incomplete official_close_available official_close_disabled NSE_BHAVCOPY_UDIFF audit_export_ok audit_export_rebuilt audit_export_unavailable project_lock_held adaptive_lock_held database_operation_failed SERVER_ERROR database_helper_write_unconfirmed SQL_INPUT_ERROR position_mark_stale stale_held_exit EMPTY_ORDER_BOOK POST_FILL_NOTIONAL_CAP MASTER_CAPITAL_CAP'.split())
 SECRET=re.compile(r'(?i)(bearer|password|secret|authorization|https?://|\beyJ[A-Za-z0-9_-]+\.|[/\\].*[/\\]|\b\d{6}\b)')
 def allowed_reason(s):
- s=str(s);return s in REASONS or bool(re.fullmatch(r'(?:SQLITE|TURSO|HTTP|HELPER)_[A-Za-z0-9_]{1,45}',s)) or bool(re.fullmatch(r'market_data_error_[A-Za-z0-9_]{1,45}',s)) or bool(re.fullmatch(r'auth_circuit_open_[A-Za-z0-9_]{1,20}',s))
+ s=str(s);return s in REASONS or bool(re.fullmatch(r'(?:SQLITE|TURSO|HTTP|HELPER)_[A-Za-z0-9_]{1,45}',s)) or bool(re.fullmatch(r'market_data_error_-?[A-Za-z0-9_]{1,45}',s)) or bool(re.fullmatch(r'auth_circuit_open_[A-Za-z0-9_]{1,20}',s))
 def classified_error(ex):
  s=str(ex)
  if allowed_reason(s):return s
  name=type(ex).__name__
  return name if allowed_reason(name) else (s if s and len(s)<90 and all(c.isalnum() or c=='_' for c in s) else name)
+def redact_error_detail(value):
+ """Redact secret values from an exception message, keeping the
+ diagnostic text (host, path, socket error). Unlike text(), this does
+ NOT blank the whole value for containing a URL path — a transport
+ error like '... url: /data/quotes' is the diagnosis, not a secret.
+ Replaces JWTs, bearer/authorization values, password/secret/token
+ key=value pairs and 6-digit codes (PIN/TOTP) with '[redacted]';
+ truncates to 160 chars. Never returns a token or key."""
+ s=str(value)
+ s=re.sub(r'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+','[redacted]',s)
+ s=re.sub(r'(?i)(bearer|authorization)(\s*[:=]\s*(?:bearer\s+)?)\S+',r'\1\2[redacted]',s)
+ s=re.sub(r'(?i)(password|secret|token|api[_-]?key)(\s*[:=]\s*)\S+',r'\1\2[redacted]',s)
+ s=re.sub(r'\b\d{6}\b','[redacted]',s)
+ return s[:160]
+def _format_error_detail(detail):
+ """String form of an error_detail value (string or classified dict)."""
+ if isinstance(detail,dict):
+  parts=[]
+  if detail.get('http_status') is not None:
+   parts.append('http=%s'%detail['http_status'])
+  if detail.get('s') is not None:
+   parts.append('s=%s'%detail['s'])
+  if detail.get('code') is not None:
+   parts.append('code=%s'%detail['code'])
+  if detail.get('message'):
+   parts.append(str(detail['message']))
+  return ' '.join(str(p) for p in parts) if parts else str(detail)
+ return detail
+def error_detail(ex):
+ """The real (redacted) message behind a classified error_code.
+
+ classified_error() returns only the type name ('RuntimeError') when
+ the message is not an allowlisted reason, so the real provider /
+ transport error is lost. This recovers it, in order: a 'detail'
+ attribute attached at the raise site (already redacted there), the
+ deepest chained cause's message, then str(ex). Returns None when
+ there is no message. The error_code taxonomy is unchanged."""
+ detail=getattr(ex,'detail',None)
+ if detail:
+  return redact_error_detail(_format_error_detail(detail))
+ cause=ex
+ seen=set()
+ while getattr(cause,'__cause__',None) is not None and id(cause) not in seen:
+  seen.add(id(cause));cause=cause.__cause__
+ if cause is not ex:
+  msg=str(cause)
+  if msg:return redact_error_detail(msg)
+ msg=str(ex)
+ return redact_error_detail(msg) if msg else None
 def text(value):
  value=str(value)
  if SECRET.search(value):return '[redacted]'
@@ -31,6 +81,10 @@ def clean(value,key='',depth=0):
  if isinstance(value,(int,float)):return value if math.isfinite(value) and abs(value)<=9007199254740991 else None
  if key in ('reason','reasons','error_code'):
   s=str(value);return s if allowed_reason(s) else 'unclassified_condition'
+ if key=='error_detail':
+  # The real message behind the error_code: redacted (never blanked
+  # wholesale — a transport error's URL path is the diagnosis).
+  return redact_error_detail(value)
  if key in ('quote_at','request_started_at','response_received_at'):
   try:return utc(value)
   except (ValueError,TypeError):return None
@@ -54,7 +108,7 @@ def event(e,kind,outcome='ok',severity='INFO',source_at=None,event_id=None,**dat
  return (e.NS,identity,rid,ctx.get('session_day',t.date().isoformat()),utc(source_at or t),utc(datetime.now(timezone.utc)),kind,severity,outcome if re.fullmatch('[A-Za-z0-9_:]{1,80}',str(outcome)) else 'unclassified',data.get('strategy') if data.get('strategy') in range(1,8) else None,clean(data.get('symbol'),'symbol'),str(data['bar_date']) if re.fullmatch(r'\d{4}-\d{2}-\d{2}',str(data.get('bar_date',''))) else None,data.get('signal_id') if re.fullmatch('[a-f0-9]{1,80}',str(data.get('signal_id',''))) else None,getattr(getattr(e,'pf',None),'POLICY',{}).get('version','beta_momentum_v1'),getattr(getattr(e,'si',None),'POLICY',{}).get('version','verified_live_inputs_v1'),raw)
 def statements(events):return [('INSERT OR IGNORE INTO paper_events('+','.join(COLUMNS)+') VALUES('+','.join('?' for _ in COLUMNS)+')',tuple(r)) for r in events]
 def spool_dir(e,db):
- suffix=hashlib.sha256((str(getattr(db,'test_database',None) or 'turso')+'|'+e.NS).encode()).hexdigest()[:16];p=e.ROOT/'logs'/'audit-spool'/suffix;p.mkdir(parents=True,exist_ok=True,mode=0o700);return p
+ suffix=hashlib.sha256((str(getattr(db,'test_database',None) or 'turso')+'|'+e.NS).encode()).hexdigest()[:16];p=rm.state_path(e.ROOT,'logs','audit-spool',suffix);p.mkdir(parents=True,exist_ok=True,mode=0o700);return p
 def spool(e,db,events):
  p=spool_dir(e,db)
  for i in range(0,len(events),20):
@@ -116,7 +170,7 @@ RUNTIME_ROOT=Path(__file__).resolve().parent
 def out_dir(e):
  """Export directory. Test namespaces running inside a real runtime tree write under out/test-exports/<ns>/ so a test
  run can never overwrite the production out/audit-<day>.jsonl files (Phase 2 item 8)."""
- out=Path(e.ROOT)/'out';ns=str(getattr(e,'NS','') or '')
+ out=rm.state_path(e.ROOT,'out');ns=str(getattr(e,'NS','') or '')
  if ns.startswith('test_') and Path(e.ROOT).resolve()==RUNTIME_ROOT:out=out/'test-exports'/ns
  out.mkdir(parents=True,exist_ok=True);return out
 def export(e,db,session,fmt='jsonl',max_events=200000):

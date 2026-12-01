@@ -11,6 +11,7 @@ import automation as au
 import prefilter as pf
 import session_inputs as si
 import audit as al
+import runtime_mode as rm
 import guardian as gd
 import history_repair as hr
 import capital as cap
@@ -21,13 +22,17 @@ import support_agent as sa
 import reference_feeds as rf
 import exit_selftest as xst
 import db_helper as dbh
-ROOT=Path(__file__).resolve().parent; LEGACY=Path('/workspace/sahil-fyers-turso'); IST=ZoneInfo('Asia/Kolkata'); CFG=json.loads((ROOT/'config.json').read_text()); PY=sys.executable
+ROOT=Path(__file__).resolve().parent; LEGACY=Path('/workspace/sahil-fyers-turso')  # box default; render mode never reads it
+IST=ZoneInfo('Asia/Kolkata'); CFG=json.loads((ROOT/'config.json').read_text()); PY=sys.executable
 RULES=json.loads((ROOT/'strategy_rules.json').read_text());ISINS={r['db_symbol']:r['ISIN Code'] for r in csv.DictReader((ROOT/'universe.csv').open())}
 RULE_HASH={str(k):hashlib.sha256(json.dumps(v,sort_keys=True,separators=(',',':')).encode()).hexdigest() for k,v in RULES.items() if str(k).isdigit()}
-for folder in ['logs','out','tests']:(ROOT/folder).mkdir(exist_ok=True)
+if rm.is_render():
+ for folder in ['logs','out']:(rm.state_dir(ROOT)/folder).mkdir(parents=True,exist_ok=True)
+else:
+ for folder in ['logs','out','tests']:(ROOT/folder).mkdir(exist_ok=True)
 if CFG.get('paper_only') is not True:raise SystemExit('PAPER_ONLY_MODE_REQUIRED')
 cap.assert_freeze()
-NS=CFG['namespace']; MD=CFG['market_data']; AUTH_ROUTES=dict(MD['routes'])
+NS=rm.resolve_namespace(CFG); MD=CFG['market_data']; AUTH_ROUTES=dict(MD['routes'])
 REGULAR_SESSION=tuple(dt_time.fromisoformat(x) for x in CFG['regular_session']); COMPLETED_CUTOFF=dt_time.fromisoformat(CFG['completed_bar_cutoff'])
 # Strategy 07 trail: the fraction is config, but it must equal the frozen rule text (".9*H" for 0.9), so a config edit cannot silently change the frozen formula.
 TRAIL=float(CFG['strategy_07_trail_fraction'])
@@ -37,9 +42,20 @@ if STOP_FILL!='intraday_cross_fixed_prior_close_level' or 'trail_touch' not in R
 def trail_level(high_water):return round(TRAIL*high_water,2)
 def now():return datetime.now(IST)
 def js(v):return json.dumps(v,default=str,allow_nan=False)
+LOG_ROTATE_BYTES=20*1024*1024
 def log(kind,**data):
  r={'at_IST':now().isoformat(),'namespace':NS,'kind':kind,**data}
- with (ROOT/('logs/tests.jsonl' if NS.startswith('test_') else 'logs/engine.jsonl')).open('a') as f:f.write(js(r)+'\n')
+ line=js(r)+'\n'
+ p=rm.state_path(ROOT,('logs/tests.jsonl' if NS.startswith('test_') else 'logs/engine.jsonl'))
+ p.parent.mkdir(parents=True,exist_ok=True)
+ if rm.is_render():
+  # Render mode: also mirror each JSON line to stdout (structured logs) and
+  # rotate the ephemeral file at 20 MB so the small disk never fills.
+  try:
+   if p.exists() and p.stat().st_size>=LOG_ROTATE_BYTES:p.replace(Path(str(p)+'.1'))
+  except OSError:pass
+  sys.stdout.write(line);sys.stdout.flush()
+ with p.open('a') as f:f.write(line)
  return r
 class DB:
  def __init__(self,test_database=None):self.test_database=test_database;self.helper=None
@@ -56,7 +72,10 @@ class DB:
   h=self.helper
   if h is not None:h.reset(reason)
  def call(self,a):
-  if self.helper is not None and a.get('action') in ('query','batch'):return self.helper.call(a)
+  # A tuples query bypasses the persistent helper: the helper protocol
+  # returns row objects only, and the scan (the only tuples caller)
+  # never enables the helper. The helper contract is unchanged.
+  if self.helper is not None and a.get('action') in ('query','batch') and not a.get('tuples'):return self.helper.call(a)
   return self._call_per_process(a)
  def _call_timeout(self):
   h=CFG.get('db_helper') or {}
@@ -70,7 +89,13 @@ class DB:
    except (ValueError,AttributeError):code='Turso_operation_failed'
    raise RuntimeError(code if len(code)<90 and all(c.isalnum() or c=='_' for c in code) else 'Turso_operation_failed')
   return json.loads(r.stdout)
- def query(self,sql,args=()):return self.call({'action':'query','sql':sql,'args':list(args)})
+ def query(self,sql,args=(),tuples=False):
+  """Query rows. With tuples=True the node helper returns
+  {'columns': [...], 'rows': [[...], ...]} instead of a list of dicts:
+  the scan reads history this way so a chunk's rows never become a
+  per-row dict list (render-deploy-03 Task 1)."""
+  if tuples:return self.call({'action':'query','sql':sql,'args':list(args),'tuples':True})
+  return self.call({'action':'query','sql':sql,'args':list(args)})
  def batch(self,statements):
   if statements:self.call({'action':'batch','statements':[{'sql':s,'args':list(a)} for s,a in statements]})
  def run(self,kind,run_status,**detail):self.batch([('INSERT INTO paper_runs(namespace,kind,at,status,details_json) VALUES(?,?,?,?,?)',(NS,kind,now().isoformat(),run_status,js(detail)))])
@@ -100,8 +125,46 @@ def reference_day(t):
  s=session(t.date())
  return t.date() if s and t.timetz().replace(tzinfo=None)<s[1] else next_session(t.date())
 def load_env():
+ if rm.is_render():
+  # Render mode: Fyers values come from process.env, plus the stored token
+  # from the Turso token store when FYERS_ACCESS_TOKEN is not seeded in env.
+  # The legacy .env file is never read.
+  env={k:v for k,v in ((k,os.environ.get(k)) for k in rm.FYERS_ENV_NAMES) if v is not None}
+  if 'FYERS_ACCESS_TOKEN' not in env:
+   try:
+    import token_store as ts
+    tok=ts.open_token_store().get_token()
+    if tok:
+     env['FYERS_ACCESS_TOKEN']=tok['access_token']
+     if tok.get('refresh_token'):env['FYERS_REFRESH_TOKEN']=tok['refresh_token']
+   except Exception:
+    pass  # fail closed: no stored token; the login gate decides
+  return env
  sys.path.insert(0,str(LEGACY));from fyers_auth import load_env as f
  return f(LEGACY/'.env')
+def auth_circuit_path():return rm.state_path(ROOT,'auth_circuit.json')
+def _circuit_open():
+ """True when the auth circuit is open (render: Turso kv; box: file)."""
+ if rm.is_render():
+  try:
+   import token_store as ts
+   c=ts.open_token_store().get_circuit()
+   return bool(c.get('open')) and bool(c.get('at')) and (now()-datetime.fromisoformat(c['at'])).total_seconds()<MD['auth_circuit_open_seconds']
+  except Exception:
+   return False
+ p=auth_circuit_path()
+ if not p.exists():return False
+ try:c=json.loads(p.read_text())
+ except Exception:return False
+ return bool(c.get('open')) and (now()-datetime.fromisoformat(c['at'])).total_seconds()<MD['auth_circuit_open_seconds']
+def _circuit_set(is_open):
+ if rm.is_render():
+  try:
+   import token_store as ts
+   ts.open_token_store().put_circuit(is_open,now().isoformat())
+  except Exception:pass
+ else:
+  auth_circuit_path().write_text(js({'open':bool(is_open),'at':now().isoformat()}))
 def last_trade_stamp(ltt):
  """Exchange last-traded epoch seconds -> IST ISO string; None (fail closed) when missing/invalid."""
  if isinstance(ltt,bool) or ltt is None:return None
@@ -126,16 +189,63 @@ def depth_quote(sym,d):
  return row
 
 class RequestBudget:
- """Shared IST-day Fyers Data API budget. Counts every HTTP attempt, including 429s."""
- def __init__(self,path=None,clock=None):
+ """Shared IST-day Fyers Data API budget. Counts every HTTP attempt, including 429s.
+
+ Box mode keeps the file backend (flock) exactly as before. In render mode
+ (token_store given) the counters live in Turso (_global/fyers_budget, or
+ fyers_budget_trial in trial mode): loaded once at start, written behind
+ every 5 s when changed and on flush() (SIGTERM). A cold start with stored
+ state older than 10 s adds restart_safety_requests=20 and treats the
+ per-minute window as full for 5 s. Trial mode enforces min(config, trial cap).
+ """
+ RESTART_SAFETY_REQUESTS=20
+ def __init__(self,path=None,clock=None,token_store=None,trial=None):
   self.path=Path(path or MD.get('budget_state_path') or 'fyers_request_budget.json')
-  if not self.path.is_absolute():self.path=ROOT/self.path
+  if not self.path.is_absolute():self.path=rm.state_dir(ROOT)/self.path
   self.clock=clock or now
+  self.token_store=token_store
+  self.trial=trial if trial is not None else (rm.is_render() and rm.render_mode()=='trial')
+  self._mem=None;self._last_flush=0.0;self._dirty=False
+  if token_store is not None:self._mem=self._load_store()
+ def _limits(self):
+  day=int(MD.get('budget_requests_per_day',4000));minute=int(MD.get('budget_requests_per_minute',40));second=int(MD.get('budget_requests_per_second',4));reserve=int(MD.get('budget_reserve_for_session_monitor',1500))
+  if self.trial:
+   import render_trial as rt
+   caps=rt.trial_caps()
+   day=min(day,caps['day']);minute=min(minute,caps['minute']);second=min(second,caps['second']);reserve=0
+  return day,minute,second,reserve
+ def _load_store(self):
+  empty={'day':self._day(self.clock()),'requests':0,'by_route':{},'times':[]}
+  try:state=self.token_store.get_budget(trial=self.trial)
+  except Exception:state=None
+  if not isinstance(state,dict):return dict(empty)
+  if state.get('day')!=empty['day']:return dict(empty)
+  state.setdefault('by_route',{});state.setdefault('times',[]);state.setdefault('requests',0)
+  try:age=(self.clock()-datetime.fromisoformat(state['updated_at'])).total_seconds() if state.get('updated_at') else 9999
+  except Exception:age=9999
+  if age>10:
+   state['requests']=int(state.get('requests') or 0)+self.RESTART_SAFETY_REQUESTS
+   state['minute_full_until']=(self.clock()+timedelta(seconds=5)).isoformat()
+   self._dirty=True
+  return state
+ def _save_store(self,state):
+  try:self.token_store.put_budget(state,trial=self.trial)
+  except Exception:pass
+  self._dirty=False
+ def flush(self):
+  """Write the in-memory counters to Turso now (SIGTERM path). File backend: no-op."""
+  if self.token_store is not None and self._mem is not None and self._dirty:
+   self._mem['updated_at']=self.clock().isoformat();self._save_store(self._mem);self._last_flush=time.monotonic()
  def snapshot(self):
-  state=self._load()
-  return {'day':state['day'],'requests':state['requests'],'by_route':state['by_route'],'per_minute':self._window(state,60),'per_second':self._window(state,1),'limits':{'per_second':int(MD.get('budget_requests_per_second',4)),'per_minute':int(MD.get('budget_requests_per_minute',40)),'per_day':int(MD.get('budget_requests_per_day',4000)),'reserve_for_session_monitor':int(MD.get('budget_reserve_for_session_monitor',1500))},'remaining_today':max(0,int(MD.get('budget_requests_per_day',4000))-state['requests'])}
+  state=self._load();day,minute,second,reserve=self._limits()
+  return {'day':state['day'],'requests':state['requests'],'by_route':state['by_route'],'per_minute':self._window(state,60),'per_second':self._window(state,1),'limits':{'per_second':second,'per_minute':minute,'per_day':day,'reserve_for_session_monitor':reserve},'remaining_today':max(0,day-state['requests'])}
  def _day(self,t):return t.astimezone(IST).date().isoformat()
  def _load(self):
+  if self.token_store is not None:
+   if self._mem is None:self._mem=self._load_store()
+   if self._mem.get('day')!=self._day(self.clock()):
+    self._mem={'day':self._day(self.clock()),'requests':0,'by_route':{},'times':[]};self._dirty=True
+   return self._mem
   empty={'day':self._day(self.clock()),'requests':0,'by_route':{},'times':[]}
   if not self.path.exists():return empty
   try:
@@ -148,17 +258,36 @@ class RequestBudget:
  def _window(self,state,seconds):
   t=self.clock();cut=t.timestamp()-seconds
   return sum(1 for x in state.get('times') or [] if x>cut)
- def check(self,route):
-  """Raise market_data_budget_exhausted before sending if this request would breach a cap."""
+ def check(self,route,purpose=None):
+  """Raise market_data_budget_exhausted before sending if this request would breach a cap.
+  The last budget_reserve_for_session_monitor requests of the day are kept for the live
+  session monitor (purpose='monitor', I20): every other caller and route (history, probes,
+  self-tests, depth outside the monitor) stops at day - reserve."""
   state=self._load();t=self.clock()
-  day=int(MD.get('budget_requests_per_day',4000));minute=int(MD.get('budget_requests_per_minute',40));second=int(MD.get('budget_requests_per_second',4))
-  reserve=int(MD.get('budget_reserve_for_session_monitor',1500))
+  day,minute,second,reserve=self._limits()
   used=int(state['requests']);per_min=self._window(state,60);per_sec=self._window(state,1)
+  full_until=state.get('minute_full_until')
+  if full_until:
+   try:
+    latched=t<datetime.fromisoformat(full_until)
+   except Exception:
+    latched=False
+   if latched:
+    raise RuntimeError('market_data_budget_restart_safety')
   if per_sec>=second:raise RuntimeError('market_data_budget_exhausted_second')
   if per_min>=minute:raise RuntimeError('market_data_budget_exhausted_minute')
   if used>=day:raise RuntimeError('market_data_budget_exhausted_day')
-  if route=='history' and used>=max(0,day-reserve):raise RuntimeError('market_data_budget_exhausted_reserve')
+  if purpose!='monitor' and used>=max(0,day-reserve):raise RuntimeError('market_data_budget_exhausted_reserve')
  def record(self,route):
+  if self.token_store is not None:
+   state=self._load();t=self.clock();day=self._day(t)
+   if state.get('day')!=day:state={'day':day,'requests':0,'by_route':{},'times':[]}
+   state['requests']=int(state.get('requests') or 0)+1
+   state.setdefault('by_route',{});state['by_route'][route]=int(state['by_route'].get(route) or 0)+1
+   times=[x for x in (state.get('times') or []) if x>t.timestamp()-120];times.append(t.timestamp());state['times']=times
+   state['updated_at']=t.isoformat();self._mem=state;self._dirty=True
+   if time.monotonic()-self._last_flush>=5:self.flush()
+   return state
   self.path.parent.mkdir(parents=True,exist_ok=True)
   with self.path.open('a+') as fh:
    fcntl.flock(fh,fcntl.LOCK_EX)
@@ -181,41 +310,69 @@ def quote_trade_stamp(v):
   if stamp:return stamp
  return None
 class MarketData:
- def __init__(self):self.env=load_env();self.refreshed=False;self.last=0;self.budget=RequestBudget()
+ def __init__(self):
+  self.env=load_env();self.refreshed=False;self.last=0
+  if rm.is_render():
+   # Render mode: budget counters live in Turso; fall back to the file
+   # backend (under state_dir) only if the store cannot be opened.
+   try:
+    import token_store as ts
+    self.budget=RequestBudget(token_store=ts.open_token_store())
+   except Exception:
+    self.budget=RequestBudget()
+  else:
+   self.budget=RequestBudget()
  def budget_snapshot(self):return self.budget.snapshot()
  def refresh(self):
   if self.refreshed:
-   (ROOT/'auth_circuit.json').write_text(js({'open':True,'at':now().isoformat()}));raise RuntimeError('auth_failed_after_single_refresh')
-  circuit=ROOT/'auth_circuit.json'
-  if circuit.exists():
-   c=json.loads(circuit.read_text())
-   if c.get('open') and (now()-datetime.fromisoformat(c['at'])).total_seconds()<MD['auth_circuit_open_seconds']:raise RuntimeError('auth_circuit_open_30min')
+   _circuit_set(True);raise RuntimeError('auth_failed_after_single_refresh')
+  if _circuit_open():raise RuntimeError('auth_circuit_open_30min')
+  if rm.is_render():
+   # No Fyers login in trial mode, ever: the gate refuses before any
+   # refresh attempt and without changing the circuit.
+   import render_trial as rt
+   if not rt.login_allowed(rm.render_mode(),os.environ):raise RuntimeError('token_unavailable_no_login')
   self.refreshed=True
+  if rm.is_render():
+   try:
+    import fyers_auth as fa
+    import token_store as ts
+    result=fa.refresh_token(self.env)
+    ts.open_token_store().put_token(result)
+   except Exception as ex:
+    _circuit_set(True);err=RuntimeError('token_refresh_failed');err.detail=al.error_detail(ex);raise err from None
+   self.env=load_env();_circuit_set(False);log('auth_refresh',success=True);return
+  circuit=auth_circuit_path()
   src=(LEGACY/'fyers_auth.py').read_text().replace('for url, payload in otp_urls:','for url, payload in otp_urls[:1]:').replace('for label, ident in (("b64", pin_b64), ("sha256", pin_sha), ("raw", pin)):', 'for label, ident in (("b64", pin_b64),):')
   ns={'__file__':str(LEGACY/'fyers_auth.py'),'__name__':'paper_authorized_refresh'};exec(compile(src,str(LEGACY/'fyers_auth.py'),'exec'),ns)
   try:
    with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):code=ns['main']()
-  except Exception:
-   circuit.write_text(js({'open':True,'at':now().isoformat()}));raise RuntimeError('token_refresh_failed') from None
+  except Exception as ex:
+   circuit.write_text(js({'open':True,'at':now().isoformat()}));err=RuntimeError('token_refresh_failed');err.detail=al.error_detail(ex);raise err from None
   if code:
    circuit.write_text(js({'open':True,'at':now().isoformat()}));raise RuntimeError('token_refresh_failed')
   self.env=load_env();circuit.write_text(js({'open':False,'at':now().isoformat()}));log('auth_refresh',success=True)
  def get(self,route,params):
-  circuit=ROOT/'auth_circuit.json'
-  if circuit.exists():
-   c=json.loads(circuit.read_text())
-   if c.get('open') and (now()-datetime.fromisoformat(c['at'])).total_seconds()<MD['auth_circuit_open_seconds']:raise RuntimeError('auth_circuit_open_30min')
+  if _circuit_open():raise RuntimeError('auth_circuit_open_30min')
+  if not (self.env or {}).get('FYERS_ACCESS_TOKEN'):
+   err=RuntimeError('token_unavailable');err.detail='no FYERS_ACCESS_TOKEN in env or token store';raise err
   assert route in AUTH_ROUTES
   attempts=int(MD['max_attempts'])
   for attempt in range(attempts):
    if not hasattr(self,'budget'):self.budget=RequestBudget()
-   self.budget.check(route)
+   self.budget.check(route,purpose=getattr(self,'budget_purpose',None))
    wait=MD['min_request_interval_seconds']-(time.monotonic()-self.last)
    if wait>0:time.sleep(wait)
    self.last=time.monotonic()
    try:r=requests.get(AUTH_ROUTES[route],params=params,headers={'Authorization':self.env['FYERS_APP_ID']+':'+self.env['FYERS_ACCESS_TOKEN']},timeout=MD['request_timeout_seconds']);d=r.json()
-   except Exception:
-    self.budget.record(route);raise RuntimeError('market_data_transport_failed') from None
+   except Exception as ex:
+    # The transport error is the diagnosis (connection refused,
+    # timeout, DNS, proxy 502...). Keep the allowlisted error_code
+    # ('market_data_transport_failed') but attach the real, redacted
+    # message so quote_batch_failed can record it — previously the
+    # `from None` re-raise discarded it and classified_error could
+    # only report the bare type name 'RuntimeError'.
+    self.budget.record(route);err=RuntimeError('market_data_transport_failed');err.detail=al.error_detail(ex);raise err from None
    self.budget.record(route)
    if r.status_code in (401,403) or d.get('code') in (-8,-15,-16,-17):
     self.refresh();continue
@@ -232,25 +389,36 @@ class MarketData:
   symbols=list(symbols);out={};batch_at=now();clock=time.monotonic();batch_id=al.run_id()+':quotes';observed=now()
   if MD.get('quotes_batch_first',True) and symbols:
    al.note('quote_batch_request',batch_id=batch_id,symbols=list(symbols),request_started_at=batch_at,symbols_count=len(symbols),source='FYERS_QUOTES')
-   try:
-    chunk=int(MD.get('quotes_max_symbols_per_request',50) or 50)
-    for i in range(0,len(symbols),chunk):
-     part=symbols[i:i+chunk]
+   # I20: each chunk is isolated. A failed chunk marks only its own symbols as provider
+   # errors (no price, so no fill and no mark) and the remaining chunks are still requested,
+   # so one bad batch cannot stop every exit in the poll. A systemic failure (auth, rate
+   # limit, budget) stops further requests this poll but keeps the chunks already answered.
+   # Only when no chunk was answered does the error propagate (worker backoff/auth pause).
+   chunk=int(MD.get('quotes_max_symbols_per_request',50) or 50);answered=0;first_error=None;failed=[]
+   for i in range(0,len(symbols),chunk):
+    part=symbols[i:i+chunk]
+    try:
      d=self.get('quotes',{'symbols':','.join('NSE:'+s for s in part)})
-     observed=now()
-     for x in (d.get('d') or []):
-      v=x.get('v') or {};stamp=quote_trade_stamp(v);q=quote_from_fyers(x,stamp=stamp)
-      if stamp is None:
-       if MD.get('quotes_freshness')=='exchange_ltt_or_session_observation' and is_open(observed) and positive_price(q.get('price')) is not None:
-        q['quote_at']=observed.isoformat();q['freshness']='session_observation'
-       else:
-        q['quote_at']=None
-      sym=q.get('symbol')
-      if sym:out[sym]=q
-   except RuntimeError as ex:
-    al.note('quote_batch_failed',outcome='failed',severity='ERROR',error_code=al.classified_error(ex),duration_ms=round((time.monotonic()-clock)*1000));raise
-   except Exception as ex:
-    al.note('quote_batch_failed',outcome='failed',severity='ERROR',error_code=al.classified_error(ex),duration_ms=round((time.monotonic()-clock)*1000));raise
+     observed=now();answered+=1
+    except Exception as ex:
+     code=al.classified_error(ex);first_error=first_error or ex;failed+=part
+     al.note('quote_batch_failed',outcome='failed',severity='ERROR',error_code=code,error_detail=al.error_detail(ex),duration_ms=round((time.monotonic()-clock)*1000),batch_id=batch_id,symbols=list(part),symbols_count=len(part),chunk_index=i//chunk)
+     for s in part:out[s]={'symbol':s,'price':None,'quote_at':None,'provider_status':'error','source':'FYERS_QUOTES','error_code':code}
+     if _systemic_quote_error(ex):
+      for s in symbols[i+chunk:]:out.setdefault(s,{'symbol':s,'price':None,'quote_at':None,'provider_status':'error','source':'FYERS_QUOTES','error_code':'not_requested_after_'+code});failed.append(s)
+      break
+     continue
+    for x in (d.get('d') or []):
+     v=x.get('v') or {};stamp=quote_trade_stamp(v);q=quote_from_fyers(x,stamp=stamp)
+     if stamp is None:
+      if MD.get('quotes_freshness')=='exchange_ltt_or_session_observation' and is_open(observed) and positive_price(q.get('price')) is not None:
+       q['quote_at']=observed.isoformat();q['freshness']='session_observation'
+      else:
+       q['quote_at']=None
+     sym=q.get('symbol')
+     if sym:out[sym]=q
+   if not answered and first_error is not None:raise first_error
+   if failed:al.note('quote_batch_partial',outcome='failed',severity='WARN',batch_id=batch_id,symbols=failed[:50],symbols_count=len(failed))
    al.note('quote_batch_response',batch_id=batch_id,request_started_at=batch_at,response_received_at=observed,duration_ms=round((time.monotonic()-clock)*1000),symbols_count=len(symbols),fyers_budget=(self.budget.snapshot() if hasattr(self,'budget') else None))
   depth_when=set(MD.get('depth_when') or [])
   need_depth=[]
@@ -268,15 +436,19 @@ class MarketData:
     except RuntimeError as ex:
      if str(ex).startswith('market_data_error_'):
       al.note('quote_symbol_failed',outcome='failed',severity='WARN',symbol=sym,error_code=str(ex));out[sym]={'symbol':sym,'price':None,'quote_at':None,'provider_status':'error','source':'FYERS_DEPTH_LTT'};continue
-     al.note('quote_batch_failed',outcome='failed',severity='ERROR',error_code=al.classified_error(ex),duration_ms=round((time.monotonic()-clock)*1000));raise
+     al.note('quote_batch_failed',outcome='failed',severity='ERROR',error_code=al.classified_error(ex),error_detail=al.error_detail(ex),duration_ms=round((time.monotonic()-clock)*1000));raise
     except Exception as ex:
-     al.note('quote_batch_failed',outcome='failed',severity='ERROR',error_code=al.classified_error(ex),duration_ms=round((time.monotonic()-clock)*1000));raise
+     al.note('quote_batch_failed',outcome='failed',severity='ERROR',error_code=al.classified_error(ex),error_detail=al.error_detail(ex),duration_ms=round((time.monotonic()-clock)*1000));raise
     dq=depth_quote(sym,d);base=out.get(sym) or {};base.update({k:dq[k] for k in dq if dq.get(k) is not None or k not in base});out[sym]=base
    al.note('quote_batch_response',batch_id=depth_id,request_started_at=depth_at,response_received_at=now(),duration_ms=round((time.monotonic()-clock)*1000),symbols_count=len(need_depth),fyers_budget=(self.budget.snapshot() if hasattr(self,'budget') else None))
   for sym in symbols:out.setdefault(sym,{'symbol':sym,'price':None,'quote_at':None,'provider_status':'missing','source':'FYERS_QUOTES'})
   return out
  def history(self,symbol,start,end):
   return self.get('history',{'symbol':'NSE:'+symbol,'resolution':'1D','date_format':'1','range_from':str(start),'range_to':str(end) }).get('candles') or []
+def _systemic_quote_error(ex):
+ """Errors that make every further request this poll pointless or harmful (I20)."""
+ s=str(ex)
+ return any(k in s for k in ('auth','token','rate_limit','budget_exhausted'))
 def positive_price(raw):
  try:v=float(raw)
  except (TypeError,ValueError):return None
@@ -412,6 +584,12 @@ def _fill(db,s,q,t):
  ok,why=valid_quote(q,t);reference,path=execution_reference(q,stop=bool(s.get('stop')),stop_level=s.get('stop_level'),pending_exit=bool(s.get('pending_exit')),at=t,side=s.get('side'));guard=market_guard(q,band_for(db,s['symbol'],t.date().isoformat()) if q else None)
  if not ok:
   decide(db,s,t,'SKIP',why,'quote_not_fillable',{'price':q.get('price') if q else None},path);return {'filled':False,'reason':why,'execution_path':path}
+ if book_price(q.get('bid'))==0 and book_price(q.get('ask'))==0:
+  # M6: bid AND ask both zero is an empty book: no counterparty on either side, so no paper fill
+  # (entry or exit). The signal stays pending and is retried on the next quote; nothing is assumed.
+  decide(db,s,t,'SKIP','EMPTY_ORDER_BOOK','bid_and_ask_both_zero_no_fill',{'price':q.get('price'),'bid':0,'ask':0},path)
+  log('order_skipped',strategy=s['strategy'],symbol=s['symbol'],signal_id=s.get('id'),cause='EMPTY_ORDER_BOOK',price=q.get('price'),quantity=0)
+  return {'filled':False,'reason':'EMPTY_ORDER_BOOK','quantity':0,'execution_path':path}
  if s['eligible_date']>t.date().isoformat():
   decide(db,s,t,'HOLD','not_yet_eligible','entry_waits_for_eligible_session',{},path);return {'filled':False,'reason':'not_yet_eligible','execution_path':path}
  if s['side']=='SELL':
@@ -441,7 +619,7 @@ def _fill(db,s,q,t):
    _surveillance_alert(db,t,ready)
    return {'filled':False,'reason':'SURVEILLANCE_DATA_MISSING','quantity':0,'execution_path':path}
  r=db.call({'action':'fill','namespace':NS,'signal':s,'quantity':quantity,'price':reference,'isin':ISINS.get(s['symbol']),'quote_at':q['quote_at'],'at':t.isoformat(),'audit_run_id':al.run_id(),'execution_path':path,'strategy_version':RULE_HASH.get(str(s['strategy'])),'circuit':guard['circuit'],'circuit_source':guard['circuit_source'],'series':guard['series'],'surveillance':guard['surveillance'],'lock_unknown':guard['lock_unknown']});log('paper_fill_attempt',strategy=s['strategy'],symbol=s['symbol'],result=r)
- if isinstance(r,dict) and r.get('reason') in ('SLEEVE_SLOT_FULL','ISIN_CAP','INSUFFICIENT_CASH','ADV_FILTER_SKIP','ADV_PARTICIPATION_CAP','CIRCUIT_LOCKED','SERIES_TRANSITION_BE_BZ','ASM_GSM_RESTRICTION','KILL_PAUSE'):
+ if isinstance(r,dict) and r.get('reason') in ('SLEEVE_SLOT_FULL','ISIN_CAP','INSUFFICIENT_CASH','ADV_FILTER_SKIP','ADV_PARTICIPATION_CAP','CIRCUIT_LOCKED','SERIES_TRANSITION_BE_BZ','ASM_GSM_RESTRICTION','KILL_PAUSE','POST_FILL_NOTIONAL_CAP','MASTER_CAPITAL_CAP'):
   log('order_skipped',strategy=s['strategy'],symbol=s['symbol'],signal_id=s['id'],cause=r['reason'],price=reference,open_positions=r.get('open_positions'),max_positions_per_sleeve=cap.POLICY['max_positions_per_sleeve'],max_strategies_per_isin=cap.POLICY['max_strategies_per_isin'],quantity=0)
  if isinstance(r,dict) and 'qty' in r:r['quantity']=r['qty']
  return r
@@ -589,11 +767,72 @@ def sync_history(db,api=None):
  report={'status':'partial' if stock.get('deferred') or stock.get('stopped') or benchmark_error else 'ok','target_completed_bar':str(target),'sync':stock,'benchmark_sync_error':benchmark_error,'history_repair':repair,'fyers_budget':budget,'universe_symbols':len(syms)}
  al.emit(e,db,'sync_completed',target_completed_bar=str(target),symbols_count=len(syms),job='sync-history',requests=stock.get('requests'),deferred=stock.get('deferred'),stopped=stock.get('stopped'),fyers_budget=budget)
  log('sync_history',**{k:report[k] for k in report if k!='history_repair'});db.run('sync-history',report['status'],**{k:v for k,v in report.items() if k!='history_repair'});return report
+_HISTORY_COLS=['symbol','trade_date','open','high','low','close','volume']
 def read_history(db,symbols,target):
+ """One chunk's history as a DataFrame (render-deploy-03 Task 1).
+
+ The caller streams symbols in RENDER_SCAN_CHUNK_SYMBOLS-sized chunks
+ and frees each chunk frame, so the full universe is never held at
+ once (the base version built one 1M-row dict list, ~854 MiB, and one
+ full frame). Rows come back as tuples, not dicts; the frame stays
+ float64 (never downcast). `symbols` is already the chunk; the
+ 25-symbol sub-chunking is kept so a single query never exceeds the
+ old shape."""
  rows=[]
  for i in range(0,len(symbols),25):
-  sy=symbols[i:i+25];rows+=db.query('SELECT symbol,trade_date,open,high,low,close,volume FROM daily_ohlcv WHERE symbol IN ('+','.join('?'*len(sy))+') AND trade_date<=? ORDER BY symbol,trade_date',sy+[str(target)])
- return pd.DataFrame(rows)
+  sy=symbols[i:i+25];rows+=db.query('SELECT symbol,trade_date,open,high,low,close,volume FROM daily_ohlcv WHERE symbol IN ('+','.join('?'*len(sy))+') AND trade_date<=? ORDER BY symbol,trade_date',sy+[str(target)],tuples=True)['rows']
+ return pd.DataFrame(rows,columns=_HISTORY_COLS)
+def _chunk_frame(raw, chunk_syms):
+ """A chunk's history restricted to the chunk's symbols (Task 1).
+
+ The DB-backed read_history already returns only the requested
+ symbols, so this is a no-op on the real path (byte-identical). It
+ makes the scan correct when the reader returns extra rows (a mock,
+ or a future reader change): without it, pass B would process every
+ symbol in the frame for every chunk and strategy_audit[sym] would
+ accumulate past the audit list bound (test_full751)."""
+ if not len(raw):
+  return raw
+ keep = set(chunk_syms)
+ return raw[raw['symbol'].isin(keep)]
+
+
+def _scan_chunk_symbols():
+ """Symbols per scan chunk (env RENDER_SCAN_CHUNK_SYMBOLS, default 10:
+ the largest size measured to keep the scan tree under 300 MiB)."""
+ try:return max(1,int(os.environ.get('RENDER_SCAN_CHUNK_SYMBOLS','10')))
+ except ValueError:return 10
+def _scan_batch_max():
+ """Max statements per db.batch call (env RENDER_SCAN_BATCH_MAX)."""
+ try:return max(1,int(os.environ.get('RENDER_SCAN_BATCH_MAX','200')))
+ except ValueError:return 200
+def _flush_stm(db,stm):
+ """Flush buffered scan statements in bounded batches (Task 1): each
+ db.batch call holds at most RENDER_SCAN_BATCH_MAX statements, in the
+ same order. The list is drained in place."""
+ n=_scan_batch_max()
+ while stm:db.batch(stm[:n]);del stm[:n]
+def _stm_append(db,stm,stmt):
+ """Append one scan statement, flushing as soon as the buffer reaches
+ the batch bound, so no single db.batch call ever exceeds it."""
+ stm.append(stmt)
+ if len(stm)>=_scan_batch_max():_flush_stm(db,stm)
+def _valid_history_mask(raw):
+ """The OHLC validity mask (identical computation to the base scan).
+ An empty chunk frame has object-dtype columns (no rows to infer
+ from), and np.isfinite rejects those, so it short-circuits to an
+ empty mask."""
+ if not len(raw):return pd.Series([],dtype=bool,index=raw.index)
+ return (raw[['open','high','low','close']]>0).all(axis=1)&np.isfinite(raw[['open','high','low','close']]).all(axis=1)&(raw.high>=raw[['open','close','low']].max(axis=1))&(raw.low<=raw[['open','close','high']].min(axis=1))
+def _merge_input_audit(total,chunk):
+ """Merge one chunk's filter_history audit into the running total so
+ the report's input_validation is identical to the single-frame
+ computation (counts sum; excluded_by_date merges per date)."""
+ if total is None:
+  out=dict(chunk);out['excluded_by_date']=dict(chunk['excluded_by_date']);return out
+ total['raw_rows']+=chunk['raw_rows'];total['live_rows']+=chunk['live_rows'];total['excluded_rows']+=chunk['excluded_rows'];total['legacy_before_coverage_rows_retained']+=chunk['legacy_before_coverage_rows_retained'];total['unverified_recent_symbols']+=chunk['unverified_recent_symbols']
+ for d,c in chunk['excluded_by_date'].items():total['excluded_by_date'][d]=total['excluded_by_date'].get(d,0)+c
+ return total
 # Stale-held exit (F18): a position held this many completed sessions with no
 # exit signal is exited and alerted. CHOICE, not a policy value: 252 sessions
 # is the longest horizon already in the repo (prefilter beta_intervals), so it
@@ -616,36 +855,64 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
   # Plan A6/A7 inputs (corporate actions, ASM/GSM, BE/BZ). Fail-soft: a feed outage is reported, never invented.
   try:reference_report=rf.refresh(sys.modules[__name__],db,reference_day(t))
   except Exception as ex:reference_report={'status':'failed','error':au.safe_error(ex)}
- raw=read_history(db,syms,target);assert len(raw)>0
- raw,input_details,input_audit=si.filter_history(raw,benchmark)
- gates={}
- for sym,g in raw.groupby('symbol'):
-  gates[sym]=pf.evaluate(g,benchmark,target);gates[sym]['earliest_stored_history']=str(g.trade_date.min());gates[sym]['input_policy']=input_details[sym]
-  if input_details[sym]['unverified_recent_dates']:gates[sym].update(status='UNAVAILABLE',reasons=['unverified_stock_session_dates'])
+ # Two passes over the universe in RENDER_SCAN_CHUNK_SYMBOLS-sized
+ # chunks (Task 1). Pass A builds the prefilter gates; pass B runs the
+ # strategy loop. Only one chunk frame, the gates dict (one small dict
+ # per symbol) and the audit-event list are held across chunks, so the
+ # scan tree stays under 300 MiB. The two passes preserve the base
+ # scan's statement and audit-event order exactly: all prefilter rows,
+ # then data-audit rows, then exclusions, then pending expiries, then
+ # the strategy rows, then the skipped rows, then the audit events,
+ # then the scan_batches row.
+ chunk=_scan_chunk_symbols()
+ gates={};input_audit=None;invalid_count=0;skipped_set=set();saw_rows=False
+ audit_events=[];stm=[];data_audit_stm=[]
+ for i in range(0,len(syms),chunk):
+  chunk_syms=syms[i:i+chunk]
+  raw_c=read_history(db,chunk_syms,target)
+  raw_c=_chunk_frame(raw_c,chunk_syms)
+  saw_rows=saw_rows or len(raw_c)>0
+  raw_c,details_c,audit_c=si.filter_history(raw_c,benchmark)
+  input_audit=_merge_input_audit(input_audit,audit_c)
+  valid_c=_valid_history_mask(raw_c)
+  invalid_count+=int((~valid_c).sum())
+  for x in raw_c[~valid_c].itertuples(index=False):data_audit_stm.append(('INSERT OR IGNORE INTO paper_data_audit(namespace,symbol,bar_date,reason,observed_at) VALUES(?,?,?,?,?)',(NS,x.symbol,x.trade_date,'nonpositive_nonfinite_or_inconsistent_OHLC',t.isoformat())))
+  clean_syms=set(raw_c.symbol) if len(raw_c) else set()
+  valid_syms=set(raw_c[valid_c].symbol) if len(raw_c) else set()
+  for s in chunk_syms:
+   if s not in clean_syms or s not in valid_syms:skipped_set.add(s)
+  for sym,g in raw_c.groupby('symbol'):
+   gate=pf.evaluate(g,benchmark,target);gate['earliest_stored_history']=str(g.trade_date.min());gate['input_policy']=details_c[sym]
+   if details_c[sym]['unverified_recent_dates']:gate.update(status='UNAVAILABLE',reasons=['unverified_stock_session_dates'])
+   gates[sym]=gate
+  del raw_c,details_c,audit_c,valid_c
+ assert saw_rows
+ input_audit['excluded_by_date']=dict(sorted(input_audit['excluded_by_date'].items()))
  if isinstance(benchmark,pd.DataFrame) and len(benchmark)>0:
   coverage=db.query("SELECT symbol,SUM(outcome='NO_PROVIDER_BAR') absent,SUM(outcome='PROVIDER_REJECTED_RANGE') rejected FROM paper_history_gap_checks WHERE namespace=? AND trade_date>=? AND trade_date<=? GROUP BY symbol",(NS,str(benchmark.iloc[-min(pf.POLICY['beta_intervals']+1,len(benchmark))].trade_date),str(target)))
   for evidence in coverage:
    if evidence['symbol'] in gates:gates[evidence['symbol']].update(provider_absent_sessions=evidence['absent'],provider_rejected_sessions=evidence['rejected'])
  for sym in syms:
   if sym not in gates:gates[sym]=pf.evaluate(pd.DataFrame(),benchmark,target)
- audit_events=[]
- for sym,r in gates.items():audit_events.append(al.event(sys.modules[__name__],'prefilter_decision',outcome=r['status'],symbol=sym,bar_date=str(target),**{k:v for k,v in r.items() if k not in ['status','symbol','bar_date']},excluded_rows=input_details.get(sym,{}).get('excluded_rows',0)))
- valid=(raw[['open','high','low','close']]>0).all(axis=1)&np.isfinite(raw[['open','high','low','close']]).all(axis=1)&(raw.high>=raw[['open','close','low']].max(axis=1))&(raw.low<=raw[['open','close','high']].min(axis=1))
- stm=[('INSERT INTO paper_prefilter_states(namespace,bar_date,symbol,policy_version,status,metrics_json,observed_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,symbol,policy_version) DO UPDATE SET status=excluded.status,metrics_json=excluded.metrics_json,observed_at=excluded.observed_at',(NS,str(target),sym,pf.POLICY['version'],r['status'],js(r),t.isoformat())) for sym,r in gates.items()]
- stm +=[('INSERT OR IGNORE INTO paper_data_audit(namespace,symbol,bar_date,reason,observed_at) VALUES(?,?,?,?,?)',(NS,x.symbol,x.trade_date,'nonpositive_nonfinite_or_inconsistent_OHLC',t.isoformat())) for x in raw[~valid].itertuples(index=False)]
+ skipped=[s for s in syms if s in skipped_set]
+ for sym,r in gates.items():audit_events.append(al.event(sys.modules[__name__],'prefilter_decision',outcome=r['status'],symbol=sym,bar_date=str(target),**{k:v for k,v in r.items() if k not in ['status','symbol','bar_date']},excluded_rows=r.get('input_policy',{}).get('excluded_rows',0)))
+ for sym,r in gates.items():_stm_append(db,stm,('INSERT INTO paper_prefilter_states(namespace,bar_date,symbol,policy_version,status,metrics_json,observed_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,symbol,policy_version) DO UPDATE SET status=excluded.status,metrics_json=excluded.metrics_json,observed_at=excluded.observed_at',(NS,str(target),sym,pf.POLICY['version'],r['status'],js(r),t.isoformat())))
+ _flush_stm(db,stm)
+ _flush_stm(db,data_audit_stm)
  exclusions=json.loads((ROOT/'prefilter_exclusions.json').read_text())
  for row in exclusions:
   r={'status':'UNAVAILABLE','reasons':[row['reason']],'audit_excluded':True,'policy_version':pf.POLICY['version']}
   audit_events.append(al.event(sys.modules[__name__],'prefilter_decision',outcome='UNAVAILABLE',symbol=row['symbol'],bar_date=str(target),reasons=r['reasons']))
   audit_events.append(al.event(sys.modules[__name__],'strategy_decisions',outcome='not_evaluated',symbol=row['symbol'],bar_date=str(target),decisions=[{'strategy':i,'outcome':'not_evaluated','reason':'original_audit_exclusion'} for i in range(1,8)]))
-  stm.append(('INSERT INTO paper_prefilter_states VALUES(?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,symbol,policy_version) DO UPDATE SET status=excluded.status,metrics_json=excluded.metrics_json,observed_at=excluded.observed_at',(NS,str(target),row['symbol'],pf.POLICY['version'],'UNAVAILABLE',js(r),t.isoformat())))
- raw=raw[valid].copy();wm={(r['strategy'],r['symbol']):r['bar_date'] for r in db.query('SELECT * FROM paper_watermarks WHERE namespace=?',(NS,))};pos={(p['strategy'],p['symbol']):p for p in positions};pending_rows=db.query("SELECT * FROM paper_signals WHERE namespace=? AND status='pending'",(NS,));pending=set()
+  _stm_append(db,stm,('INSERT INTO paper_prefilter_states VALUES(?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,symbol,policy_version) DO UPDATE SET status=excluded.status,metrics_json=excluded.metrics_json,observed_at=excluded.observed_at',(NS,str(target),row['symbol'],pf.POLICY['version'],'UNAVAILABLE',js(r),t.isoformat())))
+ _flush_stm(db,stm)
+ wm={(r['strategy'],r['symbol']):r['bar_date'] for r in db.query('SELECT * FROM paper_watermarks WHERE namespace=?',(NS,))};pos={(p['strategy'],p['symbol']):p for p in positions};pending_rows=db.query("SELECT * FROM paper_signals WHERE namespace=? AND status='pending'",(NS,));pending=set()
  for s in pending_rows:
-  if not snapshot_only and s['side']=='BUY' and s['eligible_date']<=str(target):stm.append(("UPDATE paper_signals SET status='expired' WHERE namespace=? AND id=?",(NS,s['id'])))
+  if not snapshot_only and s['side']=='BUY' and s['eligible_date']<=str(target):_stm_append(db,stm,("UPDATE paper_signals SET status='expired' WHERE namespace=? AND id=?",(NS,s['id'])))
   else:pending.add((s['strategy'],s['symbol'],s['side']))
+ _flush_stm(db,stm)
  # C1 shadow stops: pending shadow SELLs (paper_shadow_signals) so a second scan never queues a duplicate for the same position.
  shadow_pending={(r['strategy'],r['symbol'],'SELL') for r in db.query("SELECT strategy,symbol FROM paper_shadow_signals WHERE namespace=? AND status='pending'",(NS,))}
- strategy_audit={};qual=[];created=0;shadow_created=0;funnel={str(i):{'current_symbols':0,'individual_pass_counts':{},'sequential_pass_counts':{},'qualified':0} for i in range(1,8)};skipped=[sym for sym in syms if sym not in set(raw.symbol)]
  # Corporate actions recorded for this bar or earlier, grouped by symbol.
  # Indicator inputs are back-adjusted for them (F07) so a split or bonus
  # does not cause a false exit; the prefilter still sees raw prices and
@@ -653,93 +920,104 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  corp_actions_by_symbol={}
  for _a in db.query("SELECT symbol,ex_date,kind,ratio_num,ratio_den FROM paper_corporate_actions WHERE ex_date<=?",(str(target),)):
   corp_actions_by_symbol.setdefault(_a['symbol'],[]).append(dict(_a))
- for sym,g in raw.groupby('symbol'):
-  g=g.sort_values('trade_date').reset_index(drop=True)
-  if str(g.iloc[-1].trade_date)!=str(target):skipped.append(sym);continue
-  ga=ca.back_adjust_frame(g,corp_actions_by_symbol.get(sym,[]))
-  for strategy in range(1,8):
-   key=(strategy,sym);p=pos.get(key);gate=gates[sym];gatepass=gate['status']=='PASS'
-   if gatepass or p:f=indicator(strategy,ga)
-   else:f=g.assign(entry_condition=False,exit_condition=False)
-   x=f.iloc[-1];bar=str(x.trade_date)
-   if p:audit_events.append(al.event(sys.modules[__name__],'held_exit_evaluation',strategy=strategy,symbol=sym,bar_date=bar,trigger=bool(x.exit_condition),reason='completed_daily_exit',target_defined=False))
-   stage2=au.checklist(sys.modules[__name__],strategy,f) if gatepass else {'all_filters_satisfied':None,'checks':{},'reason':'NOT_EVALUATED_PREFILTER'}
-   checklist={**stage2,'prefilter':gate,'entry_evaluated':gatepass,'input_policy':input_details[sym]}
-   strategy_audit.setdefault(sym,[]).append({'strategy':strategy,'outcome':'qualified' if gatepass and bool(x.entry_condition) else 'rejected' if gatepass else 'not_evaluated','checks':stage2.get('checks',{}),'reason':'ok' if gatepass else 'NOT_EVALUATED_PREFILTER'})
-   stm.append(('INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,strategy,symbol) DO UPDATE SET qualified=excluded.qualified,checklist_json=excluded.checklist_json,plan_json=excluded.plan_json,scanned_at=excluded.scanned_at',(NS,bar,strategy,sym,int(gatepass and bool(x.entry_condition)),js(checklist),js(au.plan(sys.modules[__name__],strategy,x)),t.isoformat())))
-   # A re-run of the same bar refreshes the qualifier (above) but never reaches the signal block
-   # (watermark guard below), so a still-pending BUY's input proof would keep the first run's
-   # observed_at and the db.mjs gate would block the fill. Refresh the proof here, only while
-   # the signal is still pending and this scan re-confirmed it as qualified.
-   if gatepass and bool(x.entry_condition) and (strategy,sym,'BUY') in pending:stm.append(("INSERT INTO paper_entry_input_proofs VALUES(?,?,?,?,?) ON CONFLICT(namespace,signal_id) DO UPDATE SET observed_at=excluded.observed_at,policy_version=excluded.policy_version,bar_date=excluded.bar_date WHERE (SELECT status FROM paper_signals WHERE namespace=paper_entry_input_proofs.namespace AND id=paper_entry_input_proofs.signal_id)='pending'",(NS,stable_id(strategy,sym,bar,'BUY'),si.POLICY['version'],bar,t.isoformat())))
-   checks=stage2.get('checks',{});counts=funnel[str(strategy)];counts['current_symbols']+=int(gatepass);sofar=True
-   for name,passed in checks.items():
-    counts['individual_pass_counts'][name]=counts['individual_pass_counts'].get(name,0)+int(passed);sofar=sofar and passed;counts['sequential_pass_counts'][name]=counts['sequential_pass_counts'].get(name,0)+int(sofar)
-   counts['qualified']+=int(gatepass and bool(x.entry_condition))
-   if gatepass and x.entry_condition:qual.append({'strategy':strategy,'symbol':sym,'bar_date':bar,'held':bool(p),'close':float(x.close),'indicator_values_json':json.dumps(x.to_dict(),default=str)})
-   if snapshot_only:continue
-   previous=wm.get(key)
-   if bootstrap or previous is None:
-    stm.append(('INSERT INTO paper_watermarks(namespace,strategy,symbol,bar_date) VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,bar)));continue
-   if previous>=bar:continue
-   newbars=f[(f.trade_date>previous)&(f.trade_date>=datetime.fromisoformat(p['entry_at']).date().isoformat())] if p else f.iloc[0:0]
-   miss=missed_trail_touch(p,g,previous) if (p and strategy==7 and len(newbars)) else None
-   if miss:
-    audit_events.append(al.event(sys.modules[__name__],'missed_stop_touch',outcome='failed',severity='ERROR',**miss))
-    try:log('missed_stop_touch',**miss)
-    except Exception:pass
-   missed_exit=bool(newbars.exit_condition.any()) if len(newbars) else False
-   stale_exit=False;held_sessions=0
-   if p and p.get('entry_at') and not missed_exit:
-    entry_day=datetime.fromisoformat(p['entry_at']).date().isoformat()
-    held_sessions=int(((g.trade_date>=entry_day)&(g.trade_date<=bar)).sum())
-    stale_exit=held_sessions>=STALE_HELD_SESSIONS
-   # I19: a missed S7 trail touch must exit, not just alert. The monitor
-   # never polled between the touch and the close, so the live stop never
-   # fired; queue the SELL here (next session) instead of leaving the
-   # position open. The alert above is still written.
-   side='SELL' if p and (missed_exit or stale_exit or miss) else ('BUY' if gatepass and not p and bool(x.entry_condition) else None)
-   if side and (strategy,sym,side) not in pending:
-    sid=stable_id(strategy,sym,bar,side);eligible=str(next_session(target));stm.append(('INSERT OR IGNORE INTO paper_signals(namespace,id,strategy,symbol,bar_date,side,status,reason,created_at,eligible_date) VALUES(?,?,?,?,?,?,?,?,?,?)',(NS,sid,strategy,sym,bar,side,'pending','stale_held_exit:'+p['entry_at'] if stale_exit else ('missed_trail_touch' if miss else ('daily_exit:'+p['entry_at'] if side=='SELL' else 'daily_entry:'+pf.POLICY['version'])),t.isoformat(),eligible)));created+=1
-    audit_events.append(al.event(sys.modules[__name__],'paper_order_queued',strategy=strategy,symbol=sym,signal_id=sid,bar_date=bar,side=side,reason='stale_held_exit' if stale_exit else ('missed_trail_touch' if miss else ('completed_daily_exit' if side=='SELL' else 'qualified'))))
-    if stale_exit:
-     audit_events.append(al.event(sys.modules[__name__],'stale_held_position',outcome='stale',severity='WARNING',strategy=strategy,symbol=sym,bar_date=bar,signal_id=sid,held_sessions=held_sessions,entry_at=p['entry_at'],threshold_sessions=STALE_HELD_SESSIONS))
-    if side=='BUY':
-     stm.append(('INSERT OR IGNORE INTO paper_entry_gate_proofs VALUES(?,?,?,?,?)',(NS,sid,bar,sym,pf.POLICY['version'])))
-     stm.append(("INSERT INTO paper_entry_input_proofs VALUES(?,?,?,?,?) ON CONFLICT(namespace,signal_id) DO UPDATE SET observed_at=excluded.observed_at,policy_version=excluded.policy_version,bar_date=excluded.bar_date WHERE (SELECT status FROM paper_signals WHERE namespace=paper_entry_input_proofs.namespace AND id=paper_entry_input_proofs.signal_id)='pending'",(NS,sid,si.POLICY['version'],bar,t.isoformat())))
-   # C1 protective stop for S1-S6, shadow only: when a held position's daily
-   # close touches the stop (entry - 2xATR(14), capped at entry*0.90) and no
-   # live exit was queued for it, record a SELL in paper_shadow_signals for
-   # the next session. Live signals, fills and positions are never touched:
-   # the live exit above takes precedence when the indicator already fired,
-   # and the stop is never evaluated for S7 (it has its own 10% trail).
-   if p and strategy in ps.STOP_STRATEGIES and side is None and (strategy,sym,'SELL') not in shadow_pending:
-    entry_day=datetime.fromisoformat(p['entry_at']).date().isoformat()
-    atr14=ps.atr14_at_entry(ga,entry_day)
-    stop=ps.stop_level(p['entry_price'],atr14)
-    if stop is not None and len(newbars) and bool((newbars.close<=stop).any()):
-     touch_bar=str(newbars.loc[newbars.close<=stop,'trade_date'].iloc[-1])
-     ssid=stable_id('protective_stop',strategy,sym,touch_bar)
-     seligible=str(next_session(target))
-     stm.append(('INSERT OR IGNORE INTO paper_shadow_signals(namespace,id,strategy,symbol,bar_date,side,status,reason,stop_level,entry_price,entry_at,created_at,eligible_date) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(NS,ssid,strategy,sym,touch_bar,'SELL','pending','protective_stop:'+p['entry_at'],stop,float(p['entry_price']),p['entry_at'],t.isoformat(),seligible)))
-     audit_events.append(al.event(sys.modules[__name__],'shadow_stop_queued',strategy=strategy,symbol=sym,signal_id=ssid,bar_date=touch_bar,side='SELL',reason='below_stop',threshold=stop,entry_at=p['entry_at'],price=float(p['entry_price'])))
-     shadow_pending.add((strategy,sym,'SELL'));shadow_created+=1
-   if p and strategy==7:
-    # Only completed closes on/after the actual paper entry can raise the stop.
-    # Adjusted closes, consistent with the indicator frame and with the
-    # position state scaled by corporate_actions.apply on the ex-date.
-    since=ga[(ga.trade_date>=datetime.fromisoformat(p['entry_at']).date().isoformat())&(ga.trade_date<=bar)]
-    H=max(p['high_water'],float(since.close.max())) if len(since) else p['high_water'];stm.append(('UPDATE paper_positions SET high_water=MAX(high_water,?),updated_at=? WHERE namespace=? AND strategy=7 AND symbol=? AND qty>0',(H,t.isoformat(),NS,sym)))
-   stm.append(('UPDATE paper_watermarks SET bar_date=? WHERE namespace=? AND strategy=? AND symbol=?',(bar,NS,strategy,sym)))
+ strategy_audit={};qual=[];created=0;shadow_created=0;funnel={str(i):{'current_symbols':0,'individual_pass_counts':{},'sequential_pass_counts':{},'qualified':0} for i in range(1,8)}
+ for i in range(0,len(syms),chunk):
+  chunk_syms=syms[i:i+chunk]
+  raw_c=read_history(db,chunk_syms,target)
+  raw_c=_chunk_frame(raw_c,chunk_syms)
+  raw_c,details_c,_audit_c=si.filter_history(raw_c,benchmark)
+  valid_c=_valid_history_mask(raw_c)
+  raw_c=raw_c[valid_c].copy()
+  for sym,g in raw_c.groupby('symbol'):
+   g=g.sort_values('trade_date').reset_index(drop=True)
+   if str(g.iloc[-1].trade_date)!=str(target):skipped.append(sym);continue
+   ga=ca.back_adjust_frame(g,corp_actions_by_symbol.get(sym,[]))
+   for strategy in range(1,8):
+    key=(strategy,sym);p=pos.get(key);gate=gates[sym];gatepass=gate['status']=='PASS'
+    if gatepass or p:f=indicator(strategy,ga)
+    else:f=g.assign(entry_condition=False,exit_condition=False)
+    x=f.iloc[-1];bar=str(x.trade_date)
+    if p:audit_events.append(al.event(sys.modules[__name__],'held_exit_evaluation',strategy=strategy,symbol=sym,bar_date=bar,trigger=bool(x.exit_condition),reason='completed_daily_exit',target_defined=False))
+    stage2=au.checklist(sys.modules[__name__],strategy,f) if gatepass else {'all_filters_satisfied':None,'checks':{},'reason':'NOT_EVALUATED_PREFILTER'}
+    checklist={**stage2,'prefilter':gate,'entry_evaluated':gatepass,'input_policy':details_c[sym]}
+    strategy_audit.setdefault(sym,[]).append({'strategy':strategy,'outcome':'qualified' if gatepass and bool(x.entry_condition) else 'rejected' if gatepass else 'not_evaluated','checks':stage2.get('checks',{}),'reason':'ok' if gatepass else 'NOT_EVALUATED_PREFILTER'})
+    _stm_append(db,stm,('INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,strategy,symbol) DO UPDATE SET qualified=excluded.qualified,checklist_json=excluded.checklist_json,plan_json=excluded.plan_json,scanned_at=excluded.scanned_at',(NS,bar,strategy,sym,int(gatepass and bool(x.entry_condition)),js(checklist),js(au.plan(sys.modules[__name__],strategy,x)),t.isoformat())))
+    # A re-run of the same bar refreshes the qualifier (above) but never reaches the signal block
+    # (watermark guard below), so a still-pending BUY's input proof would keep the first run's
+    # observed_at and the db.mjs gate would block the fill. Refresh the proof here, only while
+    # the signal is still pending and this scan re-confirmed it as qualified.
+    if gatepass and bool(x.entry_condition) and (strategy,sym,'BUY') in pending:_stm_append(db,stm,("INSERT INTO paper_entry_input_proofs VALUES(?,?,?,?,?) ON CONFLICT(namespace,signal_id) DO UPDATE SET observed_at=excluded.observed_at,policy_version=excluded.policy_version,bar_date=excluded.bar_date WHERE (SELECT status FROM paper_signals WHERE namespace=paper_entry_input_proofs.namespace AND id=paper_entry_input_proofs.signal_id)='pending'",(NS,stable_id(strategy,sym,bar,'BUY'),si.POLICY['version'],bar,t.isoformat())))
+    checks=stage2.get('checks',{});counts=funnel[str(strategy)];counts['current_symbols']+=int(gatepass);sofar=True
+    for name,passed in checks.items():
+     counts['individual_pass_counts'][name]=counts['individual_pass_counts'].get(name,0)+int(passed);sofar=sofar and passed;counts['sequential_pass_counts'][name]=counts['sequential_pass_counts'].get(name,0)+int(sofar)
+    counts['qualified']+=int(gatepass and bool(x.entry_condition))
+    if gatepass and x.entry_condition:qual.append({'strategy':strategy,'symbol':sym,'bar_date':bar,'held':bool(p),'close':float(x.close),'indicator_values_json':json.dumps(x.to_dict(),default=str)})
+    if snapshot_only:continue
+    previous=wm.get(key)
+    if bootstrap or previous is None:
+     _stm_append(db,stm,('INSERT INTO paper_watermarks(namespace,strategy,symbol,bar_date) VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,bar)));continue
+    if previous>=bar:continue
+    newbars=f[(f.trade_date>previous)&(f.trade_date>=datetime.fromisoformat(p['entry_at']).date().isoformat())] if p else f.iloc[0:0]
+    miss=missed_trail_touch(p,g,previous) if (p and strategy==7 and len(newbars)) else None
+    if miss:
+     audit_events.append(al.event(sys.modules[__name__],'missed_stop_touch',outcome='failed',severity='ERROR',**miss))
+     try:log('missed_stop_touch',**miss)
+     except Exception:pass
+    missed_exit=bool(newbars.exit_condition.any()) if len(newbars) else False
+    stale_exit=False;held_sessions=0
+    if p and p.get('entry_at') and not missed_exit:
+     entry_day=datetime.fromisoformat(p['entry_at']).date().isoformat()
+     held_sessions=int(((g.trade_date>=entry_day)&(g.trade_date<=bar)).sum())
+     stale_exit=held_sessions>=STALE_HELD_SESSIONS
+    # I19: a missed S7 trail touch must exit, not just alert. The monitor
+    # never polled between the touch and the close, so the live stop never
+    # fired; queue the SELL here (next session) instead of leaving the
+    # position open. The alert above is still written.
+    side='SELL' if p and (missed_exit or stale_exit or miss) else ('BUY' if gatepass and not p and bool(x.entry_condition) else None)
+    if side and (strategy,sym,side) not in pending:
+     sid=stable_id(strategy,sym,bar,side);eligible=str(next_session(target));_stm_append(db,stm,('INSERT OR IGNORE INTO paper_signals(namespace,id,strategy,symbol,bar_date,side,status,reason,created_at,eligible_date) VALUES(?,?,?,?,?,?,?,?,?,?)',(NS,sid,strategy,sym,bar,side,'pending','stale_held_exit:'+p['entry_at'] if stale_exit else ('missed_trail_touch' if miss else ('daily_exit:'+p['entry_at'] if side=='SELL' else 'daily_entry:'+pf.POLICY['version'])),t.isoformat(),eligible)));created+=1
+     audit_events.append(al.event(sys.modules[__name__],'paper_order_queued',strategy=strategy,symbol=sym,signal_id=sid,bar_date=bar,side=side,reason='stale_held_exit' if stale_exit else ('missed_trail_touch' if miss else ('completed_daily_exit' if side=='SELL' else 'qualified'))))
+     if stale_exit:
+      audit_events.append(al.event(sys.modules[__name__],'stale_held_position',outcome='stale',severity='WARNING',strategy=strategy,symbol=sym,bar_date=bar,signal_id=sid,held_sessions=held_sessions,entry_at=p['entry_at'],threshold_sessions=STALE_HELD_SESSIONS))
+     if side=='BUY':
+      _stm_append(db,stm,('INSERT OR IGNORE INTO paper_entry_gate_proofs VALUES(?,?,?,?,?)',(NS,sid,bar,sym,pf.POLICY['version'])))
+      _stm_append(db,stm,("INSERT INTO paper_entry_input_proofs VALUES(?,?,?,?,?) ON CONFLICT(namespace,signal_id) DO UPDATE SET observed_at=excluded.observed_at,policy_version=excluded.policy_version,bar_date=excluded.bar_date WHERE (SELECT status FROM paper_signals WHERE namespace=paper_entry_input_proofs.namespace AND id=paper_entry_input_proofs.signal_id)='pending'",(NS,sid,si.POLICY['version'],bar,t.isoformat())))
+    # C1 protective stop for S1-S6, shadow only: when a held position's daily
+    # close touches the stop (entry - 2xATR(14), capped at entry*0.90) and no
+    # live exit was queued for it, record a SELL in paper_shadow_signals for
+    # the next session. Live signals, fills and positions are never touched:
+    # the live exit above takes precedence when the indicator already fired,
+    # and the stop is never evaluated for S7 (it has its own 10% trail).
+    if p and strategy in ps.STOP_STRATEGIES and side is None and (strategy,sym,'SELL') not in shadow_pending:
+     entry_day=datetime.fromisoformat(p['entry_at']).date().isoformat()
+     atr14=ps.atr14_at_entry(ga,entry_day)
+     stop=ps.stop_level(p['entry_price'],atr14)
+     if stop is not None and len(newbars) and bool((newbars.close<=stop).any()):
+      touch_bar=str(newbars.loc[newbars.close<=stop,'trade_date'].iloc[-1])
+      ssid=stable_id('protective_stop',strategy,sym,touch_bar)
+      seligible=str(next_session(target))
+      _stm_append(db,stm,('INSERT OR IGNORE INTO paper_shadow_signals(namespace,id,strategy,symbol,bar_date,side,status,reason,stop_level,entry_price,entry_at,created_at,eligible_date) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(NS,ssid,strategy,sym,touch_bar,'SELL','pending','protective_stop:'+p['entry_at'],stop,float(p['entry_price']),p['entry_at'],t.isoformat(),seligible)))
+      audit_events.append(al.event(sys.modules[__name__],'shadow_stop_queued',strategy=strategy,symbol=sym,signal_id=ssid,bar_date=touch_bar,side='SELL',reason='below_stop',threshold=stop,entry_at=p['entry_at'],price=float(p['entry_price'])))
+      shadow_pending.add((strategy,sym,'SELL'));shadow_created+=1
+    if p and strategy==7:
+     # Only completed closes on/after the actual paper entry can raise the stop.
+     # Adjusted closes, consistent with the indicator frame and with the
+     # position state scaled by corporate_actions.apply on the ex-date.
+     since=ga[(ga.trade_date>=datetime.fromisoformat(p['entry_at']).date().isoformat())&(ga.trade_date<=bar)]
+     H=max(p['high_water'],float(since.close.max())) if len(since) else p['high_water'];_stm_append(db,stm,('UPDATE paper_positions SET high_water=MAX(high_water,?),updated_at=? WHERE namespace=? AND strategy=7 AND symbol=? AND qty>0',(H,t.isoformat(),NS,sym)))
+    _stm_append(db,stm,('UPDATE paper_watermarks SET bar_date=? WHERE namespace=? AND strategy=? AND symbol=?',(bar,NS,strategy,sym)))
+  del raw_c,details_c,_audit_c,valid_c
+ _flush_stm(db,stm)
  for sym in sorted(set(skipped)):
   if not snapshot_only:
-   for strategy in range(1,8):stm.append(('INSERT INTO paper_watermarks VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,str(target))))
-  for strategy in range(1,8):stm.append(('INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,strategy,symbol) DO UPDATE SET qualified=0,checklist_json=excluded.checklist_json,scanned_at=excluded.scanned_at',(NS,str(target),strategy,sym,0,js({'data_current':False,'reason':'NOT_EVALUATED_PREFILTER','prefilter':gates[sym],'entry_evaluated':False,'all_filters_satisfied':None}),'{}',t.isoformat())))
+   for strategy in range(1,8):_stm_append(db,stm,('INSERT INTO paper_watermarks VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,str(target))))
+  for strategy in range(1,8):_stm_append(db,stm,('INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,strategy,symbol) DO UPDATE SET qualified=0,checklist_json=excluded.checklist_json,scanned_at=excluded.scanned_at',(NS,str(target),strategy,sym,0,js({'data_current':False,'reason':'NOT_EVALUATED_PREFILTER','prefilter':gates[sym],'entry_evaluated':False,'all_filters_satisfied':None}),'{}',t.isoformat())))
+ _flush_stm(db,stm)
  for sym,decisions in strategy_audit.items():audit_events.append(al.event(sys.modules[__name__],'strategy_decisions',symbol=sym,bar_date=str(target),decisions=decisions))
  for sym in sorted(set(skipped)):audit_events.append(al.event(sys.modules[__name__],'strategy_decisions',outcome='not_evaluated',symbol=sym,bar_date=str(target),decisions=[{'strategy':i,'outcome':'not_evaluated','reason':'stale_stock_or_benchmark'} for i in range(1,8)]))
- stm+=al.statements(audit_events)
- if not NS.startswith('test_'):pd.DataFrame(qual).to_csv(ROOT/'out/latest_qualifiers.csv',index=False)
- report={'input_validation':input_audit,'target_completed_bar':str(target),'bootstrap':bootstrap,'funnel':funnel,'universe_symbols':len(syms),'frozen_universe_symbols':len(universe()),'excluded_audit_symbols':len(exclusions),'original_audit_universe':len(universe())+len(exclusions),'signals_queued':created,'shadow_signals_queued':shadow_created,'latest_qualifiers':len(qual),'unavailable_current_symbols':skipped,'invalid_rows_excluded':int((~valid).sum()),'sync':sync_report,'no_backlog_fills':True,'screen_only':snapshot_only,'prefilter_policy':pf.POLICY,'prefilter_counts':{k:sum(r['status']==k for r in gates.values()) for k in ['PASS','FAIL','UNAVAILABLE']},'benchmark_sync_error':benchmark_error,'history_repair':repair_report,'reference_feeds':reference_report,'data_refresh_status':repair_report.get('status') if repair_report else 'not_requested'};stm.append(('INSERT INTO paper_scan_batches(namespace,bar_date,scanned_at,status,report_json) VALUES(?,?,?,?,?) ON CONFLICT(namespace,bar_date) DO UPDATE SET scanned_at=excluded.scanned_at,status=excluded.status,report_json=excluded.report_json',(NS,str(target),t.isoformat(),'partial' if skipped else 'ok',js(report))));db.batch(stm);db.run('scan','partial' if skipped else 'ok',**report);return report
+ _flush_stm(db,al.statements(audit_events))
+ if not NS.startswith('test_'):pd.DataFrame(qual).to_csv(rm.state_path(ROOT,'out/latest_qualifiers.csv'),index=False)
+ report={'input_validation':input_audit,'target_completed_bar':str(target),'bootstrap':bootstrap,'funnel':funnel,'universe_symbols':len(syms),'frozen_universe_symbols':len(universe()),'excluded_audit_symbols':len(exclusions),'original_audit_universe':len(universe())+len(exclusions),'signals_queued':created,'shadow_signals_queued':shadow_created,'latest_qualifiers':len(qual),'unavailable_current_symbols':skipped,'invalid_rows_excluded':invalid_count,'sync':sync_report,'no_backlog_fills':True,'screen_only':snapshot_only,'prefilter_policy':pf.POLICY,'prefilter_counts':{k:sum(r['status']==k for r in gates.values()) for k in ['PASS','FAIL','UNAVAILABLE']},'benchmark_sync_error':benchmark_error,'history_repair':repair_report,'reference_feeds':reference_report,'data_refresh_status':repair_report.get('status') if repair_report else 'not_requested'};_stm_append(db,stm,('INSERT INTO paper_scan_batches(namespace,bar_date,scanned_at,status,report_json) VALUES(?,?,?,?,?) ON CONFLICT(namespace,bar_date) DO UPDATE SET scanned_at=excluded.scanned_at,status=excluded.status,report_json=excluded.report_json',(NS,str(target),t.isoformat(),'partial' if skipped else 'ok',js(report))));_flush_stm(db,stm);db.run('scan','partial' if skipped else 'ok',**report);return report
 
 def missed_trail_touch(p,g,previous):
  """Alert only (never a fill, never backdated): a completed bar after `previous` touched the Strategy 07 trail level while the
@@ -751,13 +1029,19 @@ def missed_trail_touch(p,g,previous):
  return {'strategy':7,'symbol':p['symbol'],'bar_date':str(touched.iloc[-1].trade_date),'threshold':lvl,'high_water':p['high_water'],'price':float(touched.low.min()),'reason':'completed_bar_low_at_or_below_trail_with_position_open'}
 def scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  e=sys.modules[__name__];start=time.monotonic()
- with al.scope(e,db,'scan'):
-  al.emit(e,db,'scan_started',screen_only=snapshot_only)
-  try:r=_scan(db,api,do_sync,bootstrap,snapshot_only)
-  except Exception as ex:
-   al.emit(e,db,'scan_failed',outcome='failed',severity='ERROR',error_code=type(ex).__name__);raise
-  al.emit(e,db,'scan_completed',duration_ms=round((time.monotonic()-start)*1000),**r)
-  return r
+ try:
+  with al.scope(e,db,'scan'):
+   al.emit(e,db,'scan_started',screen_only=snapshot_only)
+   try:r=_scan(db,api,do_sync,bootstrap,snapshot_only)
+   except Exception as ex:
+    al.emit(e,db,'scan_failed',outcome='failed',severity='ERROR',error_code=type(ex).__name__);raise
+   al.emit(e,db,'scan_completed',duration_ms=round((time.monotonic()-start)*1000),**r)
+   return r
+ finally:
+  # The scan never enables the persistent helper (one node child at a
+  # time); close it if a caller did, so no helper is left open after
+  # the scan (render-deploy-03 Task 1).
+  db.close_helper()
 
 def entry_priority(day,s):
  if s.get('side')=='SELL':
@@ -800,12 +1084,20 @@ def _confirm_circuit_band(api,sym,q):
 def _monitor(db,api):
  t=now()
  if not au.active(sys.modules[__name__],t):r={'status':'market_closed_or_calendar_unverified','at_IST':t.isoformat(),'fills':0};db.run('monitor','closed',**r);return r
- positions=db.positions();signals=db.query("SELECT * FROM paper_signals WHERE namespace=? AND status='pending'",(NS,));symbols=sorted({p['symbol'] for p in positions}|{s['symbol'] for s in signals}|{r['symbol'] for r in db.query("SELECT DISTINCT symbol FROM paper_shadow_signals WHERE namespace=? AND status='pending' AND eligible_date<=?",(NS,t.date().isoformat()))})
+ positions=db.positions();signals=db.query("SELECT * FROM paper_signals WHERE namespace=? AND status='pending'",(NS,));shadow_syms={r['symbol'] for r in db.query("SELECT DISTINCT symbol FROM paper_shadow_signals WHERE namespace=? AND status='pending' AND eligible_date<=?",(NS,t.date().isoformat()))}
+ # I20: held positions (their exits and marks) are quoted first, then pending SELLs, shadow stops, and entries last,
+ # so the first quote chunks always carry the exits.
+ held=sorted({p['symbol'] for p in positions});sells=sorted({s['symbol'] for s in signals if s.get('side')=='SELL'}-set(held))
+ shadow=sorted(shadow_syms-set(held)-set(sells));buys=sorted({s['symbol'] for s in signals}-set(held)-set(sells)-set(shadow))
+ symbols=held+sells+shadow+buys
  if not symbols:
   pz.evaluate(sys.modules[__name__],db,t.date().isoformat())
   al.emit(sys.modules[__name__],db,'monitor_idle',open_positions=0,pending_signals=0,poll_seconds=CFG['poll_seconds'])
   return {'status':'idle','fills':0,'at_IST':t.isoformat()}
  request_started=now();request_clock=time.monotonic();al.emit(sys.modules[__name__],db,'quote_request',request_started_at=request_started, symbols_count=len(symbols),open_positions=len(positions),pending_signals=len(signals))
+ # The monitor may spend the session reserve of the Fyers day budget; nobody else may (I20).
+ try:api.budget_purpose='monitor'
+ except Exception:pass
  quotes=api.quotes(symbols);t=now();al.emit(sys.modules[__name__],db,'quote_response',request_started_at=request_started,response_received_at=t,duration_ms=round((time.monotonic()-request_clock)*1000),symbols_count=len(symbols))
  quote_rows=[]
  for sym,q in quotes.items():
@@ -949,7 +1241,7 @@ def migrate(db):
  pos=db.query('PRAGMA table_info(paper_positions)')
  if pos and not any(c.get('name')=='pending_exit' for c in pos):
   db.batch([('ALTER TABLE paper_positions ADD COLUMN pending_exit INTEGER NOT NULL DEFAULT 0',()),('ALTER TABLE paper_positions ADD COLUMN pending_exit_since TEXT',())])
-SUPERVISION_COMMANDS = ('worker', 'ensure-monitor', 'health', 'preflight', 'ensure-session', 'guardian', 'replay-audit', 'export-logs', 'support', 'sessiond', 'ensure-sessiond', 'record-outages')
+SUPERVISION_COMMANDS = ('worker', 'ensure-monitor', 'health', 'preflight', 'ensure-session', 'guardian', 'replay-audit', 'export-logs', 'support', 'sessiond', 'ensure-sessiond', 'record-outages', 'adaptive-eod', 'retention')
 READ_ONLY_COMMANDS = ('trades-today', 'status', 'positions', 'pnl', 'charges', 'finance', 'overlap', 'funnel')
 
 def _ensure_session(e,db):
@@ -964,23 +1256,161 @@ def uses_engine_lock(command):
     """Exclusive engine.lock is for mutating market/session work only. Read-only reports, reference-feeds (its own lock), and exit-selftest (its own lock and namespace) do not take it."""
     return command not in SUPERVISION_COMMANDS and command not in READ_ONLY_COMMANDS and command not in ('reference-feeds', 'exit-selftest')
 
+def _db():
+ """DB for CLI runs. PAPER_TEST_DATABASE (render/test hook only) points the
+ engine at a local SQLite file instead of Turso; it is honoured only when
+ PAPER_RUNTIME=render, so a stray value can never redirect the box engine.
+ Unset (or on the box) it behaves exactly as before."""
+ return DB(os.environ.get('PAPER_TEST_DATABASE')) if rm.is_render() else DB()
+
+# Commands that mutate state and must be refused when another runner is active.
+MUTATING_COMMANDS = ('worker', 'scan', 'bootstrap', 'eod', 'revalue-eod',
+                     'sync-history', 'monitor-once', 'repair-history',
+                     'weekly', 'sessiond', 'guardian', 'ensure-monitor',
+                     'ensure-session', 'ensure-sessiond', 'adaptive-eod',
+                     'retention')
+
+def runner_guard(command):
+ """Refuse a mutating command when another runner is active (Task 4).
+
+ Returns None when the command may run, or {'status':'runner_not_active'}
+ (plus 'reason' for the unreachable-store case). Read-only commands are
+ never blocked. The guard is enforced on Render always, and on the box only
+ when PAPER_RUNNER_ENFORCE=1. A box process fails open when the store is
+ unreachable; a Render process fails closed.
+ """
+ if command not in MUTATING_COMMANDS:
+  return None
+ enforce = rm.is_render() or os.environ.get('PAPER_RUNNER_ENFORCE') == '1'
+ if not enforce:
+  return None
+ try:
+  import render_lease as rl
+  import render_state as rs
+  store = rs.open_store_from_env()
+  flag = rl.get_active_runner(store, NS)
+  if flag == 'render' and not rm.is_render():
+   return {'status': 'runner_not_active'}
+  if flag != 'render' and rm.is_render():
+   return {'status': 'runner_not_active'}
+  lease = rl.get_lease(store, NS)
+  if lease and int(lease['expires_unix']) > store.server_time():
+   mine = os.environ.get('RENDER_OWNER_ID')
+   if not mine or lease['owner_id'] != mine:
+    return {'status': 'runner_not_active'}
+ except Exception as ex:
+  if rm.is_render():
+   return {'status': 'runner_not_active',
+           'reason': 'render_store_unreachable'}
+  try:
+   log('runner_guard_store_unreachable', error=type(ex).__name__)
+  except Exception:
+   pass
+ return None
+
+def adaptive_eod_cli(session_day=None):
+    """Run the adaptive EOD (live/adaptive_runner.py eod) as a subprocess.
+
+    The adaptive runner is not imported: it runs as its own process so its
+    run lock, market-hours refusal and memory caps apply, and a runner
+    crash cannot take down the engine. The session defaults to today
+    (IST). Returns (report_dict, exit_code): the runner's report, and 1
+    when the runner failed (non-zero exit or report status FAILED) so the
+    supervisor records the failure via exit_code. A SKIPPED report (Track
+    A EOD not reconciled by the deadline) is not a failure: exit 0.
+    """
+    day = session_day or now().date().isoformat()
+    # live/ is a sibling of automation/ (repo root and the Render
+    # image: the Dockerfile copies live/ to /app/live/ while engine.py
+    # lives at /app/automation/paper-trading/engine.py). ROOT is
+    # automation/paper-trading, so the runner is two levels up, not
+    # one: ROOT.parent / 'live' is automation/live, which does not
+    # exist — the 17:45 job spawned against a missing file and the
+    # failure was masked (see run_job: a nonzero child exit used to
+    # be recorded 'ok').
+    runner = ROOT.parent.parent / 'live' / 'adaptive_runner.py'
+    if not runner.is_file():
+        # Never spawn a missing runner: report FAILED naming the
+        # path, so a future path break is visible instead of
+        # silently counting as a run.
+        return ({'phase': 'eod', 'session_day': day, 'status': 'FAILED',
+                 'error': 'adaptive_runner_not_found',
+                 'runner': str(runner)}, 1)
+    # Inner timeout 1140 s: 60 s under the schedule's timeout_s (1200 s)
+    # for adaptive_eod, so a hung runner fails gracefully here (status
+    # FAILED / adaptive_eod_timeout) instead of being killed by the
+    # supervisor's outer timeout. Measured full job is ~244 s.
+    try:
+        p = subprocess.run([sys.executable, str(runner), 'eod',
+                            '--session', day],
+                           capture_output=True, text=True, timeout=1140)
+    except subprocess.TimeoutExpired:
+        return ({'phase': 'eod', 'session_day': day, 'status': 'FAILED',
+                 'error': 'adaptive_eod_timeout'}, 1)
+    except OSError as ex:
+        # The runner vanished (or cannot start) between the check
+        # above and the spawn: same FAILED report, never "ok".
+        return ({'phase': 'eod', 'session_day': day, 'status': 'FAILED',
+                 'error': 'adaptive_runner_spawn_failed',
+                 'runner': str(runner),
+                 'spawn_error': type(ex).__name__}, 1)
+    try:
+        report = json.loads(p.stdout)
+    except ValueError:
+        try:
+            report = json.loads(p.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            report = {'phase': 'eod', 'session_day': day, 'status': 'FAILED',
+                      'error': 'adaptive_runner_stdout_not_json',
+                      'exit_code': p.returncode,
+                      'stderr_tail': p.stderr.strip().splitlines()[-5:]}
+    status = str(report.get('status') or '')
+    code = 0 if (p.returncode == 0 and
+                 (status == 'OK' or status.startswith('SKIPPED'))) else 1
+    return (report, code)
+
+
 def main():
  parser=argparse.ArgumentParser(description='Paper-only Fyers-data/Turso-ledger engine; never broker orders.')
- parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod']);parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
+ parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
  if not 1<=args.max_history_requests<=1100 or not 1<=args.max_history_seconds<=1080:parser.error('historical repair budget outside safe bounds')
+ # retention --dry-run only reads, so the runner guard treats it as read-only.
+ guard = runner_guard('retention-dry-run' if args.command=='retention' and args.dry_run else args.command)
+ if guard is not None:
+  print(js(guard));sys.exit(3)
  if args.command in SUPERVISION_COMMANDS:
   # Supervision must remain reachable even while a worker/scan holds engine.lock.
   try:
-   db=DB();e=sys.modules[__name__]
+   db=_db();e=sys.modules[__name__]
    if args.command=='export-logs':
-    if not args.session or not 1<=args.max_events<=200000:raise ValueError('export_arguments')
-    print(js(al.export(e,db,args.session,args.format,args.max_events)))
+    # The Render audit_export job runs export-logs without --session: default to the latest completed session (calendar rule as repair-history).
+    session_day=args.session or completed_day(now()).isoformat()
+    if not 1<=args.max_events<=200000:raise ValueError('export_arguments')
+    print(js(al.export(e,db,session_day,args.format,args.max_events)))
    elif args.command=='replay-audit':
     if not 1<=args.max_files<=1000:raise ValueError('replay_arguments')
     print(js(al.replay(e,db,args.max_files)))
    elif args.command=='support':
     print(js(sa.run_cli(e,db,args.session)))
+   elif args.command=='retention':
+    # Item 8 (Turso read budget): weekly, after hours, paper_v2 only; archive before delete.
+    import retention as rt
+    with al.scope(e,db,args.command):print(js(rt.run_cli(e,db,dry_run=args.dry_run,ignore_weekly=args.ignore_weekly)))
+   elif args.command=='adaptive-eod':
+    report, code = adaptive_eod_cli(args.session)
+    print(js(report))
+    if code:
+     sys.exit(1)
    else:
+    if rm.is_render() and args.command in ('guardian', 'sessiond',
+                                           'ensure-session', 'ensure-sessiond'):
+     # Render mode: the supervisor replaces the box session daemon and
+     # guardian, so these box daemons must never start on Render. (They
+     # also open log/lock files under e.ROOT/'logs', which does not exist
+     # in a bare tree or a Render container.)
+     print(js({'paper_only': True, 'status': 'disabled',
+               'command': args.command, 'reason': 'render_mode'}))
+     return
     import sessiond as sd
     fn={'worker':au.worker,'ensure-monitor':au.ensure_monitor,'health':au.health,'preflight':au.preflight,'ensure-session':_ensure_session,'guardian':gd.run,'sessiond':sd.run,'ensure-sessiond':sd.ensure,'record-outages':au.record_outages}[args.command]
     with al.scope(e,db,args.command):print(js(fn(e,db)))
@@ -990,7 +1420,7 @@ def main():
  if not uses_engine_lock(args.command):
   # Read-only reports (and reference-feeds, which has its own lock) must not contend with the worker or the 08:45 scan.
   try:
-   db=DB();e=sys.modules[__name__]
+   db=_db();e=sys.modules[__name__]
    if args.command=='reference-feeds':
     with al.scope(e,db,args.command):
      out=refresh_reference(db,reference_day(now()));log('command_completed',command=args.command,namespace=NS);print(js(out))
@@ -1011,10 +1441,10 @@ def main():
   except Exception as ex:
    print(js({'status':'failed','error':au.safe_error(ex),'paper_only':True}));sys.exit(1)
   return
- with (ROOT/'engine.lock').open('a+') as lock:
+ with (rm.state_path(ROOT,'engine.lock')).open('a+') as lock:
   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-  except BlockingIOError:print(js({'status':'another_engine_command_running'}));return
-  db=DB()
+  except BlockingIOError:print(js({'status':'another_engine_command_running'}));sys.exit(75)
+  db=_db()
   audit_scope=al.scope(sys.modules[__name__],db,args.command) if args.command!='init' else contextlib.nullcontext()
   try:
    with audit_scope:
@@ -1030,7 +1460,7 @@ def main():
       status='fyers_rate_limited' if 'rate_limit' in reason else ('fyers_budget_exhausted' if 'budget' in reason else 'failed')
       out.update({'status':status,'error':reason,'token_refreshed':api.refreshed,'fyers_budget':api.budget_snapshot(),'lockout_or_rate_limit':status=='fyers_rate_limited'})
       db.run('probe',status,**out)
-    elif args.command=='repair-history':out=hr.repair(sys.modules[__name__],db,MarketData(),completed_day(now()),budget=args.max_history_requests,deadline_seconds=args.max_history_seconds,progress=str(ROOT/'out/history-repair-progress.json'))
+    elif args.command=='repair-history':out=hr.repair(sys.modules[__name__],db,MarketData(),completed_day(now()),budget=args.max_history_requests,deadline_seconds=args.max_history_seconds,progress=str(rm.state_path(ROOT,'out/history-repair-progress.json')))
     elif args.command in ['bootstrap','scan','screen-only']:out=scan(db,MarketData(),args.sync,args.command=='bootstrap',args.command=='screen-only')
     elif args.command=='sync-history':out=sync_history(db,MarketData())
     elif args.command=='monitor-once':
@@ -1039,8 +1469,9 @@ def main():
      else:out['snapshot_skipped_market_closed']=True
     elif args.command=='eod':out=au.eod(sys.modules[__name__],db)
     elif args.command=='revalue-eod':
-     if not args.session:raise ValueError('revalue_needs_session')
-     out=au.revalue_eod(sys.modules[__name__],db,args.session)
+     # The Render revalue job runs revalue-eod without --session: default to the latest completed session (as export-logs);
+     # revalue_eod's own guards (completed session, no ledger change after it, no complete snapshot) still apply.
+     out=au.revalue_eod(sys.modules[__name__],db,args.session or completed_day(now()).isoformat())
     elif args.command=='weekly':out=au.weekly(sys.modules[__name__],db)
     log('command_completed',command=args.command,namespace=NS)
     print(js(out))
