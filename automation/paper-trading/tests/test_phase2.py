@@ -191,6 +191,24 @@ class Revaluation(Base):
   self.db.batch([('UPDATE paper_fills SET filled_at=? WHERE namespace=?',(later.isoformat(),e.NS))])
   e.now=lambda:datetime(2026,11,10,19,0,tzinfo=e.IST)
   self.assertEqual(au.revalue_eod(e,self.db,'2026-11-09',fetch=lambda *a:{'status':'ok','closes':{}})['status'],'ledger_changed_after_day_unsupported')
+ def test_historical_revalue_uses_as_of_book_when_a_later_fill_exists(self):
+  self.buy()
+  later=datetime(2026,11,11,10,0,tzinfo=e.IST);e.now=lambda:later
+  q={'symbol':'TCS-EQ','price':100,'quote_at':later.isoformat(),'provider_status':'ok'}
+  r=e.fill(self.db,self.signal(symbol='TCS-EQ',strategy=1,eligible='2026-11-11'),q,later)
+  self.assertTrue(r['filled'], r)
+  e.now=lambda:datetime(2026,11,11,19,0,tzinfo=e.IST)
+  self.assertEqual(au.revalue_eod(e,self.db,'2026-11-09',fetch=lambda *a:{'status':'ok','closes':{}})['status'],'ledger_changed_after_day_unsupported')
+  seen=[]
+  def fetch(e_,d,syms):
+   seen.extend(syms);return {'status':'ok','closes':{s:105.0 for s in syms},'source':'nse_udiff_cm_bhavcopy:fixture','reason':'fixture'}
+  out=au.revalue_eod(e,self.db,'2026-11-09',fetch=fetch,historical=True)
+  self.assertEqual(out['status'],'written',out)
+  self.assertEqual(sorted(set(seen)),['RELIANCE-EQ'])
+  rep=json.loads(self.db.query('SELECT report_json FROM paper_eod WHERE namespace=? AND day=?',(e.NS,'2026-11-09'))[0]['report_json'])
+  self.assertTrue(rep['revaluation']);self.assertTrue(rep['closing_valuation_complete'])
+  self.assertEqual(sorted({x['symbol'] for x in rep['closing_mark_quality']}),['RELIANCE-EQ'])
+  self.assertTrue(all(x.get('near_close') for x in rep['closing_mark_quality']))
  def test_refuses_an_unfinished_session(self):
   e.now=lambda:T;self.assertEqual(au.revalue_eod(e,self.db,'2026-11-09')['status'],'session_not_completed')
 
