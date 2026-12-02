@@ -7,6 +7,7 @@ import audit as al
 import runtime_mode as rm
 import runtime_deps as rd
 import official_close as oc
+import untradeable as ut
 import capital as cap
 
 def cents(v):return int((Decimal(str(v))*100).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
@@ -249,6 +250,11 @@ def _closing_quality(r, close, t, near_seconds, official=False):
 def _eod(e,db):
  t=e.now();ss=e.session(t.date())
  if t.weekday()>=5 or not ss or t.timetz().replace(tzinfo=None)<e.COMPLETED_CUTOFF:return {'status':'not_verified_weekday_eod','snapshot_written':False}
+ # C6: count the completed session for every watched symbol (warning
+ # after 1 missing session, untradeable flag + alert after 2). A C6
+ # failure never breaks the EOD; it is recorded and retried next time.
+ try:ut_report=ut.evaluate_session(e,db,t.date(),t)
+ except Exception as ex:ut_report={'status':'unavailable','reason':safe_error(ex)}
  r=finance(e,db);prior=db.query('SELECT day,report_json FROM paper_eod WHERE namespace=? AND day<? ORDER BY day DESC LIMIT 1',(e.NS,str(t.date())))
  expected=str(e.completed_day(t.replace(hour=0,minute=0,second=0,microsecond=0)));before=db.query('SELECT COUNT(*) AS n FROM paper_fills WHERE namespace=? AND substr(filled_at,1,10)<?',(e.NS,str(t.date())))[0]['n']
  p=json.loads(prior[0]['report_json']) if prior else None
@@ -292,7 +298,7 @@ def _eod(e,db):
    r['previous_snapshot_path']=str(out/('eod-'+str(t.date())+'-prior-'+stamp+'.json'))
   except Exception:
    pass
- db.batch([('INSERT INTO paper_eod(namespace,day,as_of,report_json) VALUES(?,?,?,?) ON CONFLICT(namespace,day) DO UPDATE SET as_of=excluded.as_of,report_json=excluded.report_json',(e.NS,str(t.date()),t.isoformat(),e.js(r)))]);return r
+ db.batch([('INSERT INTO paper_eod(namespace,day,as_of,report_json) VALUES(?,?,?,?) ON CONFLICT(namespace,day) DO UPDATE SET as_of=excluded.as_of,report_json=excluded.report_json',(e.NS,str(t.date()),t.isoformat(),e.js({**r,'untradeable':ut_report})))]);return {**r,'untradeable':ut_report}
 
 def performance(e,db,r,day):
  """EOD/report metrics from the real ledger (paper_v1 only): closed-trade expectancy, drawdown on EOD snapshots,
