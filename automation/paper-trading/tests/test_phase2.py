@@ -211,6 +211,102 @@ class Revaluation(Base):
   self.assertTrue(all(x.get('near_close') for x in rep['closing_mark_quality']))
  def test_refuses_an_unfinished_session(self):
   e.now=lambda:T;self.assertEqual(au.revalue_eod(e,self.db,'2026-11-09')['status'],'session_not_completed')
+ def _seed_eod(self,day,complete=True,gross=100000,net=80000,as_of=None,**extra):
+  as_of=as_of or (day+'T16:10:00+05:30')
+  rep={'closing_valuation_complete':complete,'daily_baseline_known':bool(complete),
+       'gross_total_paise':gross,'net_total_accrued_paise':net,
+       'official_close':bool(complete),'official_close_source':'NSE_BHAVCOPY_UDIFF' if complete else None,
+       'official_close_status':'applied' if complete else 'not_needed','mark_basis':'official_close_revaluation' if complete else None}
+  rep.update(extra)
+  self.db.batch([('INSERT INTO paper_eod(namespace,day,as_of,report_json) VALUES(?,?,?,?)',(e.NS,day,as_of,json.dumps(rep)))])
+  return as_of,rep
+ def _other_ns_rows(self):
+  return self.db.query("SELECT namespace,day FROM paper_eod WHERE namespace IN ('paper_v2','paper_v1')")
+ def test_default_and_historical_alone_refuse_a_complete_snapshot(self):
+  self.buy();e.now=lambda:datetime(2026,11,11,19,0,tzinfo=e.IST)
+  as_of,rep=self._seed_eod('2026-11-09',complete=True,gross=1,net=1,daily_baseline_known=False)
+  fetch=lambda *a:{'status':'ok','closes':{'RELIANCE-EQ':105.0},'source':'NSE_BHAVCOPY_UDIFF','reason':'official_close_available'}
+  for kwargs in ({}, {'historical':True}):
+   out=au.revalue_eod(e,self.db,'2026-11-09',fetch=fetch,**kwargs)
+   self.assertEqual(out['status'],'complete_snapshot_exists',out)
+   self.assertFalse(out['written'])
+  row=self.db.query('SELECT as_of,report_json FROM paper_eod WHERE namespace=? AND day=?',(e.NS,'2026-11-09'))[0]
+  self.assertEqual(row['as_of'],as_of)
+  self.assertEqual(json.loads(row['report_json']),rep)
+  self.assertFalse(self._other_ns_rows())
+ def test_replace_complete_without_historical_is_rejected(self):
+  self.buy();e.now=lambda:datetime(2026,11,11,19,0,tzinfo=e.IST)
+  as_of,rep=self._seed_eod('2026-11-09',complete=True)
+  fetch=lambda *a:{'status':'ok','closes':{'RELIANCE-EQ':105.0},'source':'NSE_BHAVCOPY_UDIFF','reason':'official_close_available'}
+  out=au.revalue_eod(e,self.db,'2026-11-09',fetch=fetch,historical=False,replace_complete=True)
+  self.assertEqual(out['status'],'replace_complete_needs_historical',out)
+  self.assertFalse(out['written'])
+  row=self.db.query('SELECT as_of,report_json FROM paper_eod WHERE namespace=? AND day=?',(e.NS,'2026-11-09'))[0]
+  self.assertEqual(row['as_of'],as_of);self.assertEqual(json.loads(row['report_json']),rep)
+  self.assertFalse(self._other_ns_rows())
+ def test_replace_complete_refuses_missing_official_close(self):
+  self.buy();e.now=lambda:datetime(2026,11,11,19,0,tzinfo=e.IST)
+  self._seed_eod('2026-11-08',complete=True,gross=100000,net=80000)
+  as_of,rep=self._seed_eod('2026-11-09',complete=True,gross=1,net=1,daily_baseline_known=False)
+  out=au.revalue_eod(e,self.db,'2026-11-09',fetch=lambda *a:{'status':'unavailable','reason':'official_close_http_404'},historical=True,replace_complete=True)
+  self.assertEqual(out['status'],'official_close_unavailable',out)
+  self.assertFalse(out['written'])
+  row=self.db.query('SELECT as_of,report_json FROM paper_eod WHERE namespace=? AND day=?',(e.NS,'2026-11-09'))[0]
+  self.assertEqual(row['as_of'],as_of);self.assertEqual(json.loads(row['report_json']),rep)
+  self.assertFalse(self._other_ns_rows())
+ def test_replace_complete_replaces_preserves_prior_and_recomputes_daily(self):
+  self.buy();e.now=lambda:datetime(2026,11,11,19,0,tzinfo=e.IST)
+  self._seed_eod('2026-11-08',complete=True,gross=100000,net=80000)
+  as_of,rep=self._seed_eod('2026-11-09',complete=True,gross=1,net=1,daily_baseline_known=False,as_of='2026-11-09T16:13:01+05:30')
+  fetch=lambda e_,d,syms:{'status':'ok','closes':{s:105.0 for s in syms},'source':'NSE_BHAVCOPY_UDIFF','reason':'official_close_available'}
+  out=au.revalue_eod(e,self.db,'2026-11-09',fetch=fetch,historical=True,replace_complete=True)
+  self.assertEqual(out['status'],'written',out)
+  self.assertTrue(out['written']);self.assertTrue(out['replaced_snapshot']);self.assertTrue(out['baseline_known'])
+  self.assertEqual(out['baseline_day'],'2026-11-08')
+  self.assertEqual(out['daily_gross_paise'],out['gross_total_paise']-100000)
+  self.assertEqual(out['daily_net_accrued_paise'],out['net_total_accrued_paise']-80000)
+  path=Path(out['previous_snapshot_path'])
+  self.assertTrue(path.is_file());self.assertIn('test-exports',str(path))
+  self.assertEqual(json.loads(path.read_text()),rep)
+  row=self.db.query('SELECT as_of,report_json FROM paper_eod WHERE namespace=? AND day=?',(e.NS,'2026-11-09'))[0]
+  self.assertEqual(row['as_of'],e.now().isoformat())
+  new=json.loads(row['report_json'])
+  self.assertTrue(new['revaluation']);self.assertEqual(new['mark_basis'],'official_close_revaluation')
+  self.assertEqual(new['official_close_source'],'NSE_BHAVCOPY_UDIFF')
+  self.assertEqual(new['official_close_status'],'applied')
+  self.assertTrue(new['closing_valuation_complete']);self.assertTrue(new['daily_baseline_known'])
+  self.assertEqual(new['daily_baseline_day'],'2026-11-08')
+  self.assertEqual(new['daily_gross_paise'],out['daily_gross_paise'])
+  self.assertEqual(new['previous_snapshot_as_of'],as_of)
+  self.assertFalse(self._other_ns_rows())
+  path.unlink(missing_ok=True)
+ def test_dry_run_prints_before_after_and_writes_nothing(self):
+  self.buy();e.now=lambda:datetime(2026,11,11,19,0,tzinfo=e.IST)
+  self._seed_eod('2026-11-08',complete=True,gross=100000,net=80000)
+  as_of,rep=self._seed_eod('2026-11-09',complete=True,gross=1,net=1,daily_baseline_known=False,as_of='2026-11-09T16:13:01+05:30')
+  fetch=lambda e_,d,syms:{'status':'ok','closes':{s:105.0 for s in syms},'source':'NSE_BHAVCOPY_UDIFF','reason':'official_close_available'}
+  out=au.revalue_eod(e,self.db,'2026-11-09',fetch=fetch,historical=True,replace_complete=True,dry_run=True)
+  self.assertEqual(out['status'],'dry_run',out)
+  self.assertFalse(out['written']);self.assertTrue(out['would_write'])
+  self.assertEqual(out['day'],'2026-11-09')
+  self.assertEqual(out['before']['as_of'],as_of)
+  self.assertEqual(out['before']['gross_total_paise'],1)
+  self.assertEqual(out['before']['net_total_accrued_paise'],1)
+  self.assertFalse(out['before']['daily_baseline_known'])
+  self.assertEqual(out['after']['mark_basis'],'official_close_revaluation')
+  self.assertEqual(out['after']['official_close_source'],'NSE_BHAVCOPY_UDIFF')
+  self.assertTrue(out['after']['daily_baseline_known'])
+  self.assertEqual(out['after']['daily_baseline_day'],'2026-11-08')
+  self.assertEqual(out['after']['daily_gross_paise'],out['after']['gross_total_paise']-100000)
+  self.assertEqual(out['after']['daily_net_accrued_paise'],out['after']['net_total_accrued_paise']-80000)
+  self.assertIsNone(out.get('previous_snapshot_path'))
+  row=self.db.query('SELECT as_of,report_json FROM paper_eod WHERE namespace=? AND day=?',(e.NS,'2026-11-09'))[0]
+  self.assertEqual(row['as_of'],as_of);self.assertEqual(json.loads(row['report_json']),rep)
+  import audit as al
+  trail=al.out_dir(e)/('eod-2026-11-09-prior-'+as_of.replace(':','').replace('/','').replace(' ','')+'.json')
+  self.assertFalse(trail.exists())
+  self.assertFalse(self._other_ns_rows())
+
 
 class Performance(Base):
  def test_metrics_present_and_none_when_no_closed_trades(self):

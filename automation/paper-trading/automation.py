@@ -350,11 +350,15 @@ def _preserve_prior(e,day,existing):
  except FileExistsError:pass
  return str(trail)
 
-def revalue_eod(e,db,day,fetch=None,historical=False):
+def revalue_eod(e,db,day,fetch=None,historical=False,replace_complete=False,dry_run=False):
  """Re-value a past (or today's completed) session from the real NSE UDiFF CM bhavcopy close, clearly labelled.
  Refuses when the ledger changed after that day (fills, corporate-action scales or cash credits), when the official
- file is not published or misses a symbol, or when a complete near-close snapshot already exists. Never invents a close."""
+ file is not published or misses a symbol, or when a complete near-close snapshot already exists. Never invents a close.
+ replace_complete is valid only with historical: it may replace an already-complete snapshot when official closes
+ exist for every open symbol, preserving the prior snapshot. dry_run returns before/after figures and writes nothing.
+ The scheduled 18:00 revalue job does not pass these flags, so it still no-ops on a complete snapshot."""
  d=date.fromisoformat(str(day));t=e.now();ss=e.session(d)
+ if replace_complete and not historical:return {'status':'replace_complete_needs_historical','day':str(d),'written':False}
  if not ss or d.weekday()>=5:return {'status':'not_a_verified_session','day':str(d),'written':False}
  if d>t.date() or (d==t.date() and t.timetz().replace(tzinfo=None)<e.COMPLETED_CUTOFF):return {'status':'session_not_completed','day':str(d),'written':False}
  later=db.query('SELECT COUNT(*) AS n FROM paper_fills WHERE namespace=? AND substr(filled_at,1,10)>?',(e.NS,str(d)))[0]['n']
@@ -362,7 +366,7 @@ def revalue_eod(e,db,day,fetch=None,historical=False):
  credits=db.query('SELECT COUNT(*) AS n FROM paper_cash_credits WHERE namespace=? AND ex_date>?',(e.NS,str(d)))[0]['n']
  if (later or scales or credits) and not historical:return {'status':'ledger_changed_after_day_unsupported','day':str(d),'fills_after':later,'scales_after':scales,'credits_after':credits,'written':False}
  existing=db.query('SELECT as_of,report_json FROM paper_eod WHERE namespace=? AND day=?',(e.NS,str(d)))
- if existing and json.loads(existing[0]['report_json']).get('closing_valuation_complete'):return {'status':'complete_snapshot_exists','day':str(d),'written':False}
+ if existing and json.loads(existing[0]['report_json']).get('closing_valuation_complete') and not (historical and replace_complete):return {'status':'complete_snapshot_exists','day':str(d),'written':False}
  symbols=sorted({p['symbol'] for p in (_positions_as_of(db,e.NS,d) if historical else db.positions())})
  fetched=(fetch or oc.closes_for)(e,d,symbols)
  if fetched.get('status')!='ok' or not set(symbols)<=set(fetched.get('closes') or {}):return {'status':'official_close_unavailable','day':str(d),'reason':fetched.get('reason'),'missing':fetched.get('missing'),'written':False}
@@ -383,6 +387,12 @@ def revalue_eod(e,db,day,fetch=None,historical=False):
           revaluation_note='Written after the session from the NSE UDiFF CM bhavcopy closing price for every open symbol; positions and accrued charges are the ledger as of that day (no fills or corporate-action changes since). Not a live end-of-day snapshot.')
  try:r['performance']=performance(e,db,r,str(d))
  except Exception as ex:r['performance']={'status':'unavailable','reason':safe_error(ex)}
+ if dry_run:
+  before=None
+  if existing:
+   prev=json.loads(existing[0]['report_json']);before={'as_of':existing[0]['as_of'],'closing_valuation_complete':prev.get('closing_valuation_complete'),'daily_baseline_known':prev.get('daily_baseline_known'),'daily_baseline_day':prev.get('daily_baseline_day'),'daily_gross_paise':prev.get('daily_gross_paise'),'daily_net_accrued_paise':prev.get('daily_net_accrued_paise'),'gross_total_paise':prev.get('gross_total_paise'),'net_total_accrued_paise':prev.get('net_total_accrued_paise'),'official_close_status':prev.get('official_close_status'),'official_close_source':prev.get('official_close_source'),'official_close_reason':prev.get('official_close_reason'),'mark_basis':prev.get('mark_basis'),'revaluation':prev.get('revaluation')}
+  after={'as_of':t.isoformat(),'closing_valuation_complete':r.get('closing_valuation_complete'),'daily_baseline_known':known,'daily_baseline_day':r.get('daily_baseline_day'),'daily_gross_paise':r.get('daily_gross_paise'),'daily_net_accrued_paise':r.get('daily_net_accrued_paise'),'gross_total_paise':r.get('gross_total_paise'),'net_total_accrued_paise':r.get('net_total_accrued_paise'),'official_close_status':r.get('official_close_status'),'official_close_source':r.get('official_close_source'),'official_close_reason':r.get('official_close_reason'),'mark_basis':r.get('mark_basis'),'revaluation':r.get('revaluation')}
+  return {'status':'dry_run','written':False,'would_write':True,'day':str(d),'closing_valuation_complete':r['closing_valuation_complete'],'daily_gross_paise':r['daily_gross_paise'],'daily_net_accrued_paise':r['daily_net_accrued_paise'],'gross_total_paise':r.get('gross_total_paise'),'net_total_accrued_paise':r.get('net_total_accrued_paise'),'baseline_day':r['daily_baseline_day'],'baseline_known':known,'replaced_snapshot':bool(existing),'previous_snapshot_path':None,'before':before,'after':after}
  if existing:r['previous_snapshot_as_of']=existing[0]['as_of'];r['previous_snapshot_path']=_preserve_prior(e,d,existing[0])
  db.batch([('INSERT INTO paper_eod(namespace,day,as_of,report_json) VALUES(?,?,?,?) ON CONFLICT(namespace,day) DO UPDATE SET as_of=excluded.as_of,report_json=excluded.report_json',(e.NS,str(d),t.isoformat(),e.js(r)))])
  al.emit(e,db,'eod_revalued',day=str(d),source=fetched['source'],closing_valuation_complete=r['closing_valuation_complete'],daily_net_accrued_paise=r['daily_net_accrued_paise'],net_total_accrued_paise=r.get('net_total_accrued_paise'),replaced_snapshot=bool(existing))
