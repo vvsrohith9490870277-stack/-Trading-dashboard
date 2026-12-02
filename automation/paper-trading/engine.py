@@ -1392,7 +1392,7 @@ def adaptive_eod_cli(session_day=None):
 
 def main():
  parser=argparse.ArgumentParser(description='Paper-only Fyers-data/Turso-ledger engine; never broker orders.')
- parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
+ parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
  if not 1<=args.max_history_requests<=1100 or not 1<=args.max_history_seconds<=1080:parser.error('historical repair budget outside safe bounds')
  # retention --dry-run only reads, so the runner guard treats it as read-only.
  guard = runner_guard('retention-dry-run' if args.command=='retention' and args.dry_run else args.command)
@@ -1492,10 +1492,13 @@ def main():
      # The Render revalue job runs revalue-eod without --session: default to the latest completed session (as export-logs);
      # revalue_eod's own guards (completed session, no ledger change after it, no complete snapshot) still apply.
      # --historical is opt-in and requires --session: it values the book as of that day so a later fill does not block a past-session official-close backfill.
-     if args.historical and not args.session:
+     # --replace-complete is valid only with --historical and is never passed by the scheduled job.
+     if args.replace_complete and not args.historical:
+      out={'status':'replace_complete_needs_historical','written':False}
+     elif args.historical and not args.session:
       out={'status':'historical_revalue_needs_session','written':False}
      else:
-      out=au.revalue_eod(sys.modules[__name__],db,args.session or completed_day(now()).isoformat(),historical=args.historical)
+      out=au.revalue_eod(sys.modules[__name__],db,args.session or completed_day(now()).isoformat(),historical=args.historical,replace_complete=args.replace_complete,dry_run=args.dry_run)
     elif args.command=='weekly':out=au.weekly(sys.modules[__name__],db)
     log('command_completed',command=args.command,namespace=NS)
     print(js(out))
