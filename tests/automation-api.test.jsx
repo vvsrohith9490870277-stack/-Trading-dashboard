@@ -20,6 +20,20 @@ it('current scan pagination and missing historical symbol are honest database ro
 it('weekly sum uses daily changes, gaps unavailable and intraday not finalized',()=>{const c={calendar_valid_from:'2026-11-01',calendar_valid_through:'2026-12-31',holidays:['2026-11-10']},rows=[{day:'2026-11-09',daily_gross_paise:1000,daily_net_accrued_paise:800},{day:'2026-11-11',daily_gross_paise:500,daily_net_accrued_paise:400}];expect(weeklySummary(rows,'2026-11-11',c).net_paise).toBe(1200);expect(weeklySummary(rows.slice(1),'2026-11-11',c).net_paise).toBeNull();expect(weeklySummary(rows.slice(0,1),'2026-11-11',c,now).net_paise).toBe(800);});
 it('unsafe integer amounts fail closed instead of silently losing paise',()=>expect(()=>groupFinance([{strategy:1,cohort:'single',gross_paise:Number.MAX_SAFE_INTEGER+1}])).toThrow('PRECISION_UNAVAILABLE'));
 it('EOD coverage flags override misleading stored daily numbers and future sessions stay excluded',async()=>{for(const day of ['2026-11-09','2026-11-12'])await db.execute({sql:'INSERT INTO paper_eod VALUES(?,?,?,?)',args:[NS,day,day+'T16:10:00+05:30',JSON.stringify({gross_total_paise:1000,net_total_accrued_paise:800,daily_gross_paise:1000,daily_net_accrued_paise:800,closing_valuation_complete:false,daily_baseline_known:false})]});const r=await analytics();expect(r.eods).toHaveLength(1);expect(r.eods[0].day).toBe('2026-11-09');expect(r.eods[0].daily_net_accrued_paise).toBeNull();expect(r.weekly.net_paise).toBeNull();});
+it('incomplete EOD keeps daily changes null and surfaces official-close and baseline fields',async()=>{
+ await db.execute({sql:'INSERT INTO paper_eod VALUES(?,?,?,?)',args:[NS,'2026-11-09','2026-11-09T16:11:00+05:30',JSON.stringify({gross_total_paise:425358,net_total_accrued_paise:269396,daily_gross_paise:123,daily_net_accrued_paise:456,closing_valuation_complete:false,daily_baseline_known:false,official_close:false,official_close_status:'unavailable',official_close_reason:'official_close_http_404',daily_baseline_day:'2026-11-06'})]});
+ const r=await analytics();
+ expect(r.eods).toHaveLength(1);
+ expect(r.eods[0].daily_gross_paise).toBeNull();
+ expect(r.eods[0].daily_net_accrued_paise).toBeNull();
+ expect(r.eods[0].net_total_accrued_paise).toBe(269396);
+ expect(r.eods[0].official_close_status).toBe('unavailable');
+ expect(r.eods[0].official_close_reason).toBe('official_close_http_404');
+ expect(r.eods[0].daily_baseline_day).toBe('2026-11-06');
+ expect(r.eods[0].closing_valuation_complete).toBe(false);
+ expect(r.eods[0].daily_baseline_known).toBe(false);
+});
+
 it('only a matching active prefilter PASS exposes a qualified stock; failures and old versions never pass',async()=>{
  await db.execute({sql:'INSERT INTO paper_scan_batches VALUES(?,?,?,?,?)',args:[NS,'2026-11-09','2026-11-11T08:45:00+05:30','ok','{}']});await db.execute({sql:'INSERT INTO paper_qualifier_states VALUES(?,?,?,?,?,?,?,?)',args:[NS,'2026-11-09',1,'RELIANCE-EQ',1,'{"input_policy":{"version":"verified_live_inputs_v1"}}','{}','2026-11-11']});const read=()=>readDashboard(parseOptions({view:'qualifiers',strategy:'1'}),select,now);expect((await read()).total).toBe(0);
  await db.execute({sql:'INSERT INTO paper_prefilter_states VALUES(?,?,?,?,?,?,?)',args:[NS,'2026-11-09','RELIANCE-EQ','old_policy','PASS','{}','2026-11-11']});expect((await read()).total).toBe(0);
@@ -48,7 +62,7 @@ it('EOD revaluation and performance are exposed only as whitelisted, numeric-saf
  await db.execute({sql:'INSERT INTO paper_outages VALUES(?,?,?,?,?)',args:[NS,'2026-11-09','weird_kind','2026-11-09T16:30:00+05:30','{}']});
  await db.execute({sql:'INSERT INTO paper_outages VALUES(?,?,?,?,?)',args:[NS,'2026-11-10','eod_missing','2026-11-10T16:30:00+05:30','{"secret":"x","checks":5}']});
  const r=await analytics();expect(r.eods).toHaveLength(3);
- expect(r.eods[0]).toEqual({day:'2026-11-09',as_of:'2026-11-09T16:10:00+05:30',gross_total_paise:1000,net_total_accrued_paise:800,daily_gross_paise:1000,daily_net_accrued_paise:800,closing_valuation_complete:true,daily_baseline_known:true,revaluation:false,mark_basis:null,performance:null});
+ expect(r.eods[0]).toEqual({day:'2026-11-09',as_of:'2026-11-09T16:10:00+05:30',gross_total_paise:1000,net_total_accrued_paise:800,daily_gross_paise:1000,daily_net_accrued_paise:800,closing_valuation_complete:true,daily_baseline_known:true,revaluation:false,mark_basis:null,official_close_status:null,official_close_reason:null,daily_baseline_day:null,performance:null});
  expect(r.eods[1].revaluation).toBe(true);expect(r.eods[1].mark_basis).toBe('official_close_revaluation');
  expect(r.eods[1].performance).toEqual({status:'ok',expectancy:{closed_trades:0,expectancy_net_paise:null,expectancy_gross_paise:null},drawdown:{max_drawdown_net_paise:-468449,peak_day:'2026-11-09',trough_day:'2026-11-10',current_drawdown_net_paise:-468449},cost_to_gross:0.136,implementation_shortfall_bps_vs_signal_close:18.59,implementation_shortfall_bps_vs_session_open:3.2});
  expect(r.eods[2].performance).toEqual({status:'unavailable'});
