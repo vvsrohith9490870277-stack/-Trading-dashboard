@@ -100,12 +100,18 @@ class TokenStore:
             data = json.loads(raw)
         except ValueError:
             return {'open': False, 'at': None}
-        return {'open': bool(data.get('open')), 'at': data.get('at')}
+        out = {'open': bool(data.get('open')), 'at': data.get('at')}
+        if data.get('until'):
+            out['until'] = data.get('until')
+        return out
 
-    def put_circuit(self, is_open, at=None):
+    def put_circuit(self, is_open, at=None, until=None):
         at = at or datetime.now(IST).isoformat()
-        self._kv_put(CIRCUIT_KEY, json.dumps({'open': bool(is_open), 'at': at}), at)
-        return {'open': bool(is_open), 'at': at}
+        payload = {'open': bool(is_open), 'at': at}
+        if until:
+            payload['until'] = until
+        self._kv_put(CIRCUIT_KEY, json.dumps(payload), at)
+        return payload
 
     # -- budget --
     def get_budget(self, trial=False):

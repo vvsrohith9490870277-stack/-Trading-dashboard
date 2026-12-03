@@ -79,7 +79,7 @@ class FakeFyersSession:
                  fail_transport=False, access_token='AT-NEW',
                  refresh_token='RT-NEW', rt_access_token='AT-RT',
                  fail_v2_otp=False, fail_v2_non_json=False,
-                 fail_both_otp=False):
+                 fail_both_otp=False, fail_otp_429=False):
         self.calls = []
         self.headers = {}
         self.fail_step = fail_step
@@ -91,6 +91,7 @@ class FakeFyersSession:
         self.fail_v2_otp = fail_v2_otp
         self.fail_v2_non_json = fail_v2_non_json
         self.fail_both_otp = fail_both_otp
+        self.fail_otp_429 = fail_otp_429
 
     def post(self, url, json=None, timeout=None, **kw):
         self.calls.append({'url': url, 'json': json})
@@ -101,6 +102,9 @@ class FakeFyersSession:
             return FakeResp({'s': 'error', 'code': -1,
                              'message': 'boom'}, 400)
         if step == 'send_login_otp_v2':
+            if self.fail_otp_429:
+                return FakeResp({'s': 'error', 'code': -99,
+                                 'message': 'too many requests'}, 429)
             if self.fail_v2_non_json:
                 return FakeNonJsonResp()
             if self.fail_v2_otp or self.fail_both_otp:
@@ -108,6 +112,9 @@ class FakeFyersSession:
                                  'message': 'otp v2 unavailable'}, 400)
             return FakeResp({'request_key': 'rk1', 's': 'ok'})
         if step == 'send_login_otp_v3':
+            if self.fail_otp_429:
+                return FakeResp({'s': 'error', 'code': -99,
+                                 'message': 'too many requests'}, 429)
             if self.fail_both_otp:
                 return FakeResp({'s': 'error', 'code': -111,
                                  'message': 'otp v3 unavailable'}, 400)
@@ -790,7 +797,9 @@ class MemoryTokenStore:
 
     def __init__(self, token=None):
         self.puts = []
+        self.circuits = []
         self._token = dict(token) if token else None
+        self._circuit = {'open': False, 'at': None, 'until': None}
 
     def get_token(self):
         return dict(self._token) if self._token else None
@@ -799,6 +808,15 @@ class MemoryTokenStore:
         data = dict(token)
         self.puts.append(data)
         self._token = data
+        return data
+
+    def get_circuit(self):
+        return dict(self._circuit)
+
+    def put_circuit(self, is_open, at=None, until=None):
+        data = {'open': bool(is_open), 'at': at, 'until': until}
+        self.circuits.append(data)
+        self._circuit = data
         return data
 
 
@@ -890,6 +908,48 @@ class TokenPersistTests(unittest.TestCase):
         self.assertEqual(st['last_error_detail']['code'], -111)
         self.assertNotIn('1234', json.dumps(st))
 
+    def test_scheduled_refresh_reuses_same_day_store_token_without_login(self):
+        # Boot / 08:30 refresh used to skip the store and call send_otp
+        # (or validate-refresh-token) even when a same-day access token
+        # was already persisted — each Render hibernate wake burned an
+        # OTP attempt and hit HTTP 429. refresh() must reuse the store
+        # token the same way get_access_token already does.
+        today = datetime(2026, 11, 23, 7, 50, 55, tzinfo=IST).isoformat()
+        mem = MemoryTokenStore({
+            'access_token': 'AT-STORED', 'refresh_token': 'RT-STORED',
+            'issued_at': today})
+        sess = FakeFyersSession()
+        mgr, sess, clock, sleep = make_manager(
+            env_extra={'FYERS_REFRESH_TOKEN': 'RT-STORED'},
+            session=sess, token_store=mem)
+        self.assertEqual(mgr.refresh(kind='scheduled'), 'AT-STORED')
+        self.assertEqual(mgr.status()['source'], 'store')
+        self.assertTrue(mgr.status()['valid'])
+        self.assertEqual(sess.calls, [])
+
+    def test_send_otp_429_cooldown_survives_new_process(self):
+        # A send_otp HTTP 429 must persist the auth cooldown in the
+        # token store so a new process (Render sleep/wake) cannot
+        # immediately retry TOTP and trip the rate limit again.
+        mem = MemoryTokenStore()
+        sess1 = FakeFyersSession(fail_otp_429=True)
+        mgr1, sess1, clock, sleep = make_manager(
+            session=sess1, token_store=mem)
+        self.assertIsNone(mgr1.refresh(kind='scheduled'))
+        self.assertEqual(mgr1.status()['last_error_code'], 'send_otp_failed')
+        self.assertEqual(mgr1.status()['last_error_detail']['http_status'], 429)
+        self.assertTrue(mgr1.status()['circuit_open'])
+        self.assertTrue(mem.get_circuit()['open'])
+        self.assertIsNotNone(mem.get_circuit().get('until'))
+        # Fresh manager, same store, a few minutes later (in-memory
+        # circuit would have been lost; persisted cooldown must hold).
+        clock.advance(minutes=5)
+        sess2 = FakeFyersSession(fail_otp_429=True)
+        mgr2, sess2, clock, sleep = make_manager(
+            session=sess2, token_store=mem, clock=clock, nudge=False)
+        self.assertTrue(mgr2.status()['circuit_open'])
+        self.assertIsNone(mgr2.refresh(kind='scheduled'))
+        self.assertEqual(sess2.calls, [])
 
 
 
