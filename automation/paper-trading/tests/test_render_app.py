@@ -102,6 +102,8 @@ class HealthFieldsTests(unittest.TestCase):
         'fyers_auth',
         # Full daily schedule (brief 23 Nov 2026).
         'schedule',
+        # In-app self-keepalive (public /health pings).
+        'self_keepalive',
         # kept from the original snapshot:
         'status', 'active_runner', 'lease', 'jobs', 'uptime_seconds',
         'memory_mb',

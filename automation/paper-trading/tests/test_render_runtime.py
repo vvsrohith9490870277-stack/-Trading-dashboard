@@ -31,7 +31,7 @@ SCOPED_MODULES = [
     'engine.py', 'automation.py', 'audit.py', 'sessiond.py', 'guardian.py',
     'runtime_deps.py', 'reconciliation.py', 'runtime_mode.py', 'render_trial.py',
     'render_state.py', 'render_lease.py', 'render_schedule.py', 'render_jobs.py',
-    'render_app.py', 'render_health.py', 'render_ctl.py', 'token_store.py',
+    'render_app.py', 'render_health.py', 'render_keepalive.py', 'render_ctl.py', 'token_store.py',
 ]
 
 

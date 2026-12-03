@@ -632,7 +632,7 @@ def build_snapshot(mode, namespace, active_runner, lease_held, lease, worker,
                    last_job_peak_rss_mb=None, job_rss_cap_mb=None,
                    quote_probe=None, store_reads_total=None,
                    store_rows_read=None, support_monitor=None, support_agent=None,
-                   fyers_auth=None, schedule=None):
+                   fyers_auth=None, schedule=None, self_keepalive=None):
     """Build the /health payload (brief 01 Task 6.3).
 
     The first nine arguments are the original snapshot inputs and keep
@@ -794,6 +794,10 @@ def build_snapshot(mode, namespace, active_runner, lease_held, lease, worker,
         'git_sha': git_sha if git_sha is not None
                    else os.environ.get('RENDER_GIT_COMMIT'),
         'version': version if version is not None else VERSION,
+        # In-app self-keepalive (public /health pings). In-memory only.
+        'self_keepalive': self_keepalive if self_keepalive is not None
+                          else {'enabled': False, 'last_ok_at': None,
+                                'last_error': None},
     }
     if mode == 'trial':
         if trial_budget is None:

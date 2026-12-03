@@ -32,6 +32,7 @@ import render_state as rs
 import render_trial as rt
 import render_fyers_auth as rfa
 import render_full_schedule as rfs
+import render_keepalive as rk
 import runtime_mode as rm
 import support_monitor as sm
 import support_agent_render as sar
@@ -311,6 +312,7 @@ class Supervisor:
         # _agent_state below); snapshot() serves it from memory.
         self.support_agent_state = sar.default_state(
             enabled=sar.agent_enabled())
+        self.self_keepalive_state = rk.default_status()
         # Fyers token auto-refresh: one manager per supervisor
         # process. Successful logins are persisted to the encrypted
         # token store so a later process can reuse a same-day token;
@@ -1073,7 +1075,8 @@ class Supervisor:
                           if self.mode == 'trial' else None),
             box_conflict_check=(
                 fields.get('box_conflict_check')
-                if self.mode == 'trial' else None))
+                if self.mode == 'trial' else None),
+            self_keepalive=getattr(self, 'self_keepalive_state', None))
 
     def shutdown(self):
         self.stopping = True
@@ -1189,6 +1192,16 @@ def main(argv=None):
     sar.start_agent_thread(
         store, namespace, sup.config,
         _agent_state, lambda: sup.stopping)
+
+    # Self-keepalive: public HTTPS GET /health so the free-tier proxy
+    # counts inbound traffic. No-op without RENDER_EXTERNAL_URL or
+    # when RENDER_SELF_KEEPALIVE=0. Failures never stop the supervisor.
+    def _keepalive_state(state):
+        sup.self_keepalive_state = state
+
+    rk.start_keepalive_thread(
+        sup.config, lambda: sup.stopping,
+        state_fn=_keepalive_state)
 
     while not sup.stopping:
         try:
