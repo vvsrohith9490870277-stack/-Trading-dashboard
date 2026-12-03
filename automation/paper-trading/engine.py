@@ -881,6 +881,12 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  # then the scan_batches row.
  chunk=_scan_chunk_symbols()
  gates={};input_audit=None;invalid_count=0;skipped_set=set();saw_rows=False
+ # I23 rework (Grok review): symbols with any history rows, and the
+ # subset whose last bar is not the target bar. A symbol with no rows
+ # at all is skipped in every scan, healthy or not, so it carries no
+ # signal; the guard below measures the missing-target share among
+ # the symbols that actually have data.
+ with_data=set();missing_target=set()
  audit_events=[];stm=[];data_audit_stm=[]
  for i in range(0,len(syms),chunk):
   chunk_syms=syms[i:i+chunk]
@@ -893,6 +899,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
   invalid_count+=int((~valid_c).sum())
   for x in raw_c[~valid_c].itertuples(index=False):data_audit_stm.append(('INSERT OR IGNORE INTO paper_data_audit(namespace,symbol,bar_date,reason,observed_at) VALUES(?,?,?,?,?)',(NS,x.symbol,x.trade_date,'nonpositive_nonfinite_or_inconsistent_OHLC',t.isoformat())))
   clean_syms=set(raw_c.symbol) if len(raw_c) else set()
+  with_data|=clean_syms
   valid_syms=set(raw_c[valid_c].symbol) if len(raw_c) else set()
   for s in chunk_syms:
    if s not in clean_syms or s not in valid_syms:skipped_set.add(s)
@@ -945,7 +952,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
   raw_c=raw_c[valid_c].copy()
   for sym,g in raw_c.groupby('symbol'):
    g=g.sort_values('trade_date').reset_index(drop=True)
-   if str(g.iloc[-1].trade_date)!=str(target):skipped.append(sym);continue
+   if str(g.iloc[-1].trade_date)!=str(target):missing_target.add(sym);skipped.append(sym);continue
    ga=ca.back_adjust_frame(g,corp_actions_by_symbol.get(sym,[]))
    for strategy in range(1,8):
     key=(strategy,sym);p=pos.get(key);gate=gates[sym];gatepass=gate['status']=='PASS'
@@ -1023,8 +1030,31 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
     _stm_append(db,stm,('UPDATE paper_watermarks SET bar_date=? WHERE namespace=? AND strategy=? AND symbol=?',(bar,NS,strategy,sym)))
   del raw_c,details_c,_audit_c,valid_c
  _flush_stm(db,stm)
+ # Defence in depth (I23 rework, Grok review): when most of the
+ # symbols that have any history are missing the target bar — e.g. a
+ # scan after the 16:00 completed-bar cutoff, when today's bar is not
+ # loaded yet — the skipped symbols' watermarks must NOT move to the
+ # target: moving them would make the next scan see no new bars
+ # (previous >= bar) and queue nothing. The batch is already recorded
+ # 'partial' below; the ERROR event names the condition for the I22
+ # alert. At half or fewer missing, behaviour is unchanged (a few
+ # stale symbols still move their watermarks). S3: no usable data at
+ # all latches the same way — with no history rows surviving the
+ # input filter every symbol is skipped, so moving all watermarks
+ # would silently kill the next scan too. The event then counts the
+ # skipped symbols against the universe (rather than 0 of 0).
+ majority_missing_target=(len(with_data)==0 or
+                          len(missing_target)*2>len(with_data))
+ if majority_missing_target and not snapshot_only:
+  audit_events.append(al.event(sys.modules[__name__],
+                               'scan_partial_universe', outcome='failed',
+                               severity='ERROR',
+                               reason='majority_universe_skipped',
+                               symbols_count=len(missing_target) if with_data else len(skipped),
+                               universe_symbols=len(with_data) if with_data else len(syms),
+                               target_completed_bar=str(target)))
  for sym in sorted(set(skipped)):
-  if not snapshot_only:
+  if not snapshot_only and not majority_missing_target:
    for strategy in range(1,8):_stm_append(db,stm,('INSERT INTO paper_watermarks VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,str(target))))
   for strategy in range(1,8):_stm_append(db,stm,('INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,strategy,symbol) DO UPDATE SET qualified=0,checklist_json=excluded.checklist_json,scanned_at=excluded.scanned_at',(NS,str(target),strategy,sym,0,js({'data_current':False,'reason':'NOT_EVALUATED_PREFILTER','prefilter':gates[sym],'entry_evaluated':False,'all_filters_satisfied':None}),'{}',t.isoformat())))
  _flush_stm(db,stm)

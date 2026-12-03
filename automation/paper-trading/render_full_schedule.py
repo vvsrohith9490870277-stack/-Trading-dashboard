@@ -16,8 +16,10 @@ existing job runner (render_jobs.run_job, paper_job_runs).
   re-run after a restart.
 - Catch-up after a restart: the normal 30-minute window is too short
   for a restart mid-morning, so on top of due_jobs the scheduler also
-  runs a missed scan (if it is before 15:00) and a missed EOD (if it
-  is after 16:10), each exactly once per trade_date. Other jobs are
+  runs a missed scan (if it is before 15:30) and a missed EOD (if it
+  is after 16:10), each exactly once per trade_date. A scan retry runs
+  at most once per 15 minutes (I23 on Render), so a crash loop can
+  never fire a burst of attempts back to back. Other jobs are
   not caught up; they run at their next slot.
 - Single writer: jobs only run when this supervisor holds the Turso
   lease (the tick gates on it); a job that would run without the
@@ -41,11 +43,22 @@ from zoneinfo import ZoneInfo
 IST = ZoneInfo('Asia/Kolkata')
 
 # Catch-up deadlines (IST) for the jobs the scheduler catches up after
-# a restart. scan: run if missed and now is before 15:00. eod: run if
-# missed and now is at/after 16:10 (no upper bound today — EOD is the
-# day's close-out and must run whenever the service comes back).
-CATCH_UP_SCAN_BEFORE = dtime(15, 0)
+# a restart. scan: run if missed and now is before 15:30 (config
+# scan_retry_until — I23 rework, Grok review 2026-11-29; it used to
+# stop at the EOD 16:20, but after the 16:00 completed-bar cutoff a
+# scan targets today's bar, which is not loaded until sync_history
+# at 17:30, so every symbol is skipped and all watermarks move).
+# eod: run if missed and now is at/after 16:10 (no upper bound today
+# — EOD is the day's close-out and must run whenever the service
+# comes back).
+DEFAULT_CATCH_UP_SCAN_BEFORE = dtime(15, 30)
 CATCH_UP_EOD_AFTER = dtime(16, 10)
+
+# Minimum gap between two scan attempts (I23 on Render): retries are
+# spaced like sessiond's 900 s interval, so a crash loop can never
+# fire a burst of attempts back to back — even when the breaker
+# reopens, the next attempt still waits out the gap.
+SCAN_RETRY_MIN_SPACING = timedelta(minutes=15)
 
 # Jobs the scheduler catches up after a restart. Every other job runs
 # at its next slot only.
@@ -251,13 +264,71 @@ def completed_jobs_today(store, namespace, trade_date):
 
 # -- catch-up --------------------------------------------------------------
 
-def catch_up_due_jobs(schedule, now, completed, config):
+def _parse_hhmm(raw):
+    """An "HH:MM" value as a datetime.time, or None when it is missing
+    or unparsable. Shared by the deadline reader and the startup
+    validator so both agree on what counts as a time."""
+    try:
+        h, m = str(raw).split(':')
+        return dtime(int(h), int(m))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def scan_retry_deadline(config):
+    """The scan-retry deadline as an IST time: config scan_retry_until
+    ("15:30"), else 15:30. A missing or unparsable value fails closed
+    to 15:30 — never to the old EOD 16:20, which let a scan run after
+    the 16:00 completed-bar cutoff and move every watermark."""
+    parsed = _parse_hhmm((config or {}).get('scan_retry_until'))
+    return parsed if parsed is not None else DEFAULT_CATCH_UP_SCAN_BEFORE
+
+
+def validate_scan_retry_config(config):
+    """Startup check (I23 rework, Grok review): the scan-retry
+    deadline must be strictly before completed_bar_cutoff (16:00).
+    Raises ValueError with a clear message when scan_retry_until is
+    present but unparsable, or at/after the cutoff — the supervisor
+    refuses to start rather than ever offering a scan that targets
+    a bar that cannot be loaded yet. A missing key is fine: the
+    15:30 default applies. Returns the (deadline, cutoff) pair."""
+    config = config or {}
+    raw = config.get('scan_retry_until')
+    if raw is not None and _parse_hhmm(raw) is None:
+        raise ValueError(
+            'scan_retry_until %r is not an "HH:MM" time' % (raw,))
+    deadline = scan_retry_deadline(config)
+    cutoff = _parse_hhmm(config.get('completed_bar_cutoff'))
+    if cutoff is None:
+        cutoff = dtime(16, 0)
+    if deadline >= cutoff:
+        raise ValueError(
+            'scan_retry_until %s must be before completed_bar_cutoff'
+            ' %s: a scan at or after the cutoff targets today\'s bar,'
+            ' which is not loaded until sync_history' % (
+                deadline.strftime('%H:%M'),
+                cutoff.strftime('%H:%M')))
+    return deadline, cutoff
+
+
+def _catch_up_scan_before(config):
+    """The scan catch-up deadline as an IST time (see
+    scan_retry_deadline). Kept as the single call site inside
+    catch_up_due_jobs."""
+    return scan_retry_deadline(config)
+
+
+def catch_up_due_jobs(schedule, now, completed, config, last_attempt=None):
     """Jobs needing a startup catch-up run at `now`.
 
     `completed` is the set of job names already finished today.
     Only scan and eod are caught up, and only on trading days:
-    scan when its 08:45 slot has passed and it is before 15:00;
+    scan when its 08:45 slot has passed and it is before the retry
+    deadline (config scan_retry_until, 15:30);
     eod when its 16:10 slot has passed and it is at/after 16:10.
+    `last_attempt` maps job names to the aware datetime of their
+    last attempt start: a scan catch-up is due only when the last
+    attempt was at least 15 minutes ago, so retries never burst.
     Returns the jobs in schedule order. A job inside the normal
     30-minute due window is also returned here (the caller dedups),
     so a restart at 09:00 and a restart at 10:00 both run the scan.
@@ -265,6 +336,8 @@ def catch_up_due_jobs(schedule, now, completed, config):
     now = now.astimezone(IST)
     if not is_trading_day_config(now.date(), config):
         return []
+    deadline = _catch_up_scan_before(config)
+    last_attempt = last_attempt or {}
     due = []
     for job in schedule.get('jobs', []):
         name = job.get('name')
@@ -273,7 +346,15 @@ def catch_up_due_jobs(schedule, now, completed, config):
         slot = _slot_today(job, now.date())
         if slot is None or slot > now:
             continue
-        if name == 'scan' and now.time() < CATCH_UP_SCAN_BEFORE:
+        if name == 'scan':
+            if now.time() >= deadline:
+                continue
+            last = last_attempt.get('scan')
+            if last is not None:
+                if last.tzinfo is None:
+                    last = last.replace(tzinfo=timezone.utc)
+                if now - last.astimezone(IST) < SCAN_RETRY_MIN_SPACING:
+                    continue
             due.append(job)
         elif name == 'eod' and now.time() >= CATCH_UP_EOD_AFTER:
             due.append(job)

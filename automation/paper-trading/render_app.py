@@ -44,6 +44,18 @@ WORKER_STOP_TIMEOUT_SECONDS = 20
 # and refreshes the /health store fields at most once per tick. Was 5 s.
 SUPERVISOR_TICK_SECONDS = 60
 
+# Default scan-retry Fyers reserve (I23 on Render), used only when
+# config market_data.scan_retry_reserve_requests is missing: 856 =
+# (EOD 0 + sync_history 713) x 1.2, rounded up. Measured 2026-11-27
+# from the code: one Render scan uses 0 Fyers calls (engine.py scan
+# reads stored bars only), one EOD uses 0 (the official close is an
+# NSE bhavcopy download, not a Fyers call), one sync_history uses up
+# to 713 (692 universe symbols + 1 benchmark + 20 history-repair
+# budget). The reserve keeps EOD and sync_history runnable; the scan
+# retry itself costs no Fyers calls, so the reserve is a policy
+# guard for the evening jobs, not a cap the scan could breach.
+SCAN_RETRY_RESERVE_REQUESTS_DEFAULT = 856
+
 
 def repo_config_namespace():
     """The namespace from config.json (next to engine.py; never edited)."""
@@ -277,6 +289,11 @@ class Supervisor:
         self.mode = mode
         self.owner_id = owner_id
         self.config = repo_config()
+        # Startup check (I23 rework, Grok review): the scan-retry
+        # deadline must be before the completed-bar cutoff, or the
+        # supervisor refuses to start rather than ever offering a
+        # scan that targets a bar that cannot be loaded yet.
+        rfs.validate_scan_retry_config(self.config)
         self.lease = rl.Lease(store, namespace, owner_id)
         self.lease_held = False
         self.worker = None
@@ -634,11 +651,110 @@ class Supervisor:
         self._job_state_cache = cache
         return cache
 
+    def _scan_retry_budget(self):
+        """(remaining, reserve) for the scan-retry Fyers guard
+        (I23 on Render).
+
+        remaining is the Fyers day budget left (the per-day limit
+        less the used count from the health cache), or None when the
+        usage is unknown. reserve is the config reserve kept for EOD
+        and sync_history. Live mode uses the shared day budget;
+        trial mode uses the trial day cap and the trial counter.
+        Unknown usage fails open: the scan itself makes no Fyers
+        calls, so it cannot breach the budget — the reserve is a
+        policy guard for the evening jobs, not a cap the scan needs.
+        Since the I23 rework it is alert-only: a low budget writes
+        one ERROR scan_retry_budget_warning event and the retry
+        still runs. (M2: the warning has its own event type so it
+        cannot suppress a later scan_abandoned deadline event.)
+        """
+        md = self.config.get('market_data') or {}
+        reserve = md.get('scan_retry_reserve_requests',
+                         SCAN_RETRY_RESERVE_REQUESTS_DEFAULT)
+        try:
+            reserve = int(reserve)
+        except (TypeError, ValueError):
+            reserve = SCAN_RETRY_RESERVE_REQUESTS_DEFAULT
+        cache = getattr(self, '_health_cache', None) or {}
+        fields = cache.get('fields') or {}
+        if self.mode == 'trial':
+            used = fields.get('trial_budget_day_used')
+            limit = rt.trial_caps()['day']
+        else:
+            used = fields.get('fyers_budget_day_used')
+            limit = md.get('budget_requests_per_day', 4000)
+        if used is None:
+            return None, reserve
+        try:
+            return max(0, int(limit) - int(used)), reserve
+        except (TypeError, ValueError):
+            return None, reserve
+
+    def _maybe_emit_scan_deadline_abandoned(self, now, completed=None):
+        """Write one ERROR scan_abandoned event (reason
+        scan_deadline_reached) when the scan-retry deadline has
+        passed with no ok scan today (I23 rework, Grok review).
+
+        Never writes on a non-trading day, when an ok scan already
+        ran, or when this supervisor does not hold the lease (a
+        standby supervisor never writes for the day). The emit
+        itself is once-per-day: a second tick finds the event
+        already recorded. Never raises into the tick.
+
+        `completed` is the cached completed-jobs set for today
+        when the caller already holds it (from _job_state); when
+        None it is read here. Passing the cached set keeps idle
+        ticks from re-reading the job tables (read budget)."""
+        if not getattr(self, 'lease_held', False):
+            return
+        day = now.date()
+        try:
+            if not rfs.is_trading_day_config(day, self.config):
+                return
+            if now.time() < rfs.scan_retry_deadline(self.config):
+                return
+        except Exception:
+            return
+        if completed is None:
+            try:
+                completed = rfs.completed_jobs_today(
+                    self.store, self.namespace, day.isoformat())
+            except Exception:
+                return
+        if completed is None or 'scan' in completed:
+            return
+        import render_boot as rb
+        try:
+            rb.emit_scan_abandoned_audit(
+                self.store, self.namespace,
+                reason='scan_deadline_reached', day=day)
+        except Exception:
+            pass
+
     def _pick_due_jobs(self, sched, now, state):
         """The due jobs for `now` from a job state (the pre-cache
         _manage_jobs selection, unchanged)."""
         last = state['last']
         completed = state['completed']
+        # Last scan attempt (I23 on Render): retries are spaced at
+        # least 15 minutes apart. Best-effort: an unreadable store
+        # leaves the last attempt unknown, and the scan runs (it makes
+        # no Fyers calls itself, so it cannot breach the budget). The
+        # value comes from paper_job_runs, so spacing survives a
+        # supervisor restart (S2). Read it only when a scan could
+        # actually be offered (scan not completed ok today) — when
+        # the scan already ran ok, neither catch-up nor the normal
+        # due window can offer it again, so reading on every idle
+        # tick would re-read the job tables and defeat the 10-minute
+        # job-state cache (read budget).
+        last_scan_start = None
+        if 'scan' not in (completed or set()):
+            try:
+                last_scan_start = rj.last_job_start(
+                    self.store, self.namespace, 'scan',
+                    now.date().isoformat())
+            except Exception:
+                last_scan_start = None
         # Startup catch-up first (full schedule, brief 23 Nov 2026):
         # a missed scan (before 15:00) or a missed EOD (after 16:10)
         # after a restart is a trading job and outranks housekeeping.
@@ -652,7 +768,9 @@ class Supervisor:
         if completed is not None:
             try:
                 due = rfs.catch_up_due_jobs(
-                    sched, now, completed, self.config)
+                    sched, now, completed, self.config,
+                    last_attempt={'scan': last_scan_start}
+                    if last_scan_start is not None else None)
             except Exception:
                 due = []
         # A job whose breaker is open is not started again today.
@@ -683,6 +801,14 @@ class Supervisor:
         if any(j['name'] == 'adaptive_eod' for j in due):
             if 'sync_history' not in (completed or set()):
                 due = [j for j in due if j['name'] != 'adaptive_eod']
+        # Scan spacing (I23 on Render): a scan retry never starts
+        # within 15 minutes of the previous scan attempt, whichever
+        # path offered it — so a crash loop can never burst, even
+        # when the breaker reopens.
+        if any(j['name'] == 'scan' for j in due):
+            if last_scan_start is not None and \
+                    now - last_scan_start < timedelta(minutes=15):
+                due = [j for j in due if j['name'] != 'scan']
         return due
 
     def _manage_jobs(self, now=None):
@@ -695,7 +821,19 @@ class Supervisor:
             return
         state = self._job_state(now)
         if state is None:
+            # Job state unreadable: fall back to a direct read for
+            # the deadline check (as before), then return.
+            self._maybe_emit_scan_deadline_abandoned(now)
             return
+        # Scan-retry deadline (I23 rework, Grok review): once the
+        # retry deadline has passed with no ok scan today, write one
+        # ERROR scan_abandoned event for the day (ready for I22).
+        # Runs on every tick where no job is running — even when
+        # nothing is due — and only while this supervisor holds the
+        # lease. Uses the cached completed set so idle ticks do not
+        # re-read the job tables (read budget).
+        self._maybe_emit_scan_deadline_abandoned(
+            now, completed=state.get('completed'))
         due = self._pick_due_jobs(sched, now, state)
         if not due:
             return
@@ -720,10 +858,39 @@ class Supervisor:
             except Exception:
                 pass
             return
+        # Scan-retry Fyers reserve (I23 rework, Grok review):
+        # alert-only, after the lease check. A scan retry costs no
+        # Fyers calls, so a low remaining day budget never blocks
+        # it — the supervisor writes one ERROR
+        # scan_retry_budget_warning event for the day (ready for I22)
+        # and still runs the scan. The write is after the lease
+        # check: a standby supervisor never writes it. The first
+        # scan of the day is never gated either. (M2: the warning
+        # uses its own event type so it cannot suppress a later
+        # scan_abandoned / scan_deadline_reached event for the day.)
+        if job['name'] == 'scan':
+            last_scan_start = None
+            try:
+                last_scan_start = rj.last_job_start(
+                    self.store, self.namespace, 'scan',
+                    now.date().isoformat())
+            except Exception:
+                last_scan_start = None
+            if last_scan_start is not None:
+                remaining, reserve = self._scan_retry_budget()
+                if remaining is not None and remaining < reserve:
+                    import render_boot as rb
+                    try:
+                        rb.emit_scan_abandoned_audit(
+                            self.store, self.namespace, remaining, reserve,
+                            reason='fyers_budget_below_scan_retry_reserve',
+                            day=now.date(),
+                            event_type='scan_retry_budget_warning')
+                    except Exception:
+                        pass
         self._job_thread = threading.Thread(
             target=self._run_job_sync, args=(job, now), daemon=True)
         self._job_thread.start()
-
     # -- boot-time one-shot actions (Tasks 1-2) ----------------------
     def _run_probe_child(self):
         """Spawn the quote-probe child and return its run_job_streaming
