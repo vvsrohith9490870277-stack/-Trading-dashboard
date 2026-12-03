@@ -356,7 +356,7 @@ class MarketData:
    circuit.write_text(js({'open':True,'at':now().isoformat()}));raise RuntimeError('token_refresh_failed')
   self.env=load_env();circuit.write_text(js({'open':False,'at':now().isoformat()}));log('auth_refresh',success=True)
  def get(self,route,params):
-  has_token=bool((self.env or {}).get('FYERS_ACCESS_TOKEN'))
+  has_token=bool((getattr(self,'env',None) or {}).get('FYERS_ACCESS_TOKEN'))
   # An open auth circuit blocks a new login, not quote fetches that
   # already have a same-day access token.
   if _circuit_open() and not has_token:raise RuntimeError('auth_circuit_open_30min')
