@@ -150,6 +150,8 @@ def _circuit_open():
   try:
    import token_store as ts
    c=ts.open_token_store().get_circuit()
+   if c.get('until'):
+    return bool(c.get('open')) and now()<datetime.fromisoformat(c['until'])
    return bool(c.get('open')) and bool(c.get('at')) and (now()-datetime.fromisoformat(c['at'])).total_seconds()<MD['auth_circuit_open_seconds']
   except Exception:
    return False
@@ -354,8 +356,11 @@ class MarketData:
    circuit.write_text(js({'open':True,'at':now().isoformat()}));raise RuntimeError('token_refresh_failed')
   self.env=load_env();circuit.write_text(js({'open':False,'at':now().isoformat()}));log('auth_refresh',success=True)
  def get(self,route,params):
-  if _circuit_open():raise RuntimeError('auth_circuit_open_30min')
-  if not (self.env or {}).get('FYERS_ACCESS_TOKEN'):
+  has_token=bool((getattr(self,'env',None) or {}).get('FYERS_ACCESS_TOKEN'))
+  # An open auth circuit blocks a new login, not quote fetches that
+  # already have a same-day access token.
+  if _circuit_open() and not has_token:raise RuntimeError('auth_circuit_open_30min')
+  if not has_token:
    err=RuntimeError('token_unavailable');err.detail='no FYERS_ACCESS_TOKEN in env or token store';raise err
   assert route in AUTH_ROUTES
   attempts=int(MD['max_attempts'])
@@ -376,6 +381,7 @@ class MarketData:
     self.budget.record(route);err=RuntimeError('market_data_transport_failed');err.detail=al.error_detail(ex);raise err from None
    self.budget.record(route)
    if r.status_code in (401,403) or d.get('code') in (-8,-15,-16,-17):
+    if _circuit_open():raise RuntimeError('auth_circuit_open_30min')
     self.refresh();continue
    if r.status_code==429 or d.get('code')==-360:
     if attempt<attempts-1 and not MD.get('rate_limit_fail_fast',True):time.sleep(MD['rate_limit_backoff_seconds']);continue
