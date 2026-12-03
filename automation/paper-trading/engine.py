@@ -875,6 +875,12 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  # then the scan_batches row.
  chunk=_scan_chunk_symbols()
  gates={};input_audit=None;invalid_count=0;skipped_set=set();saw_rows=False
+ # I23 rework (Grok review): symbols with any history rows, and the
+ # subset whose last bar is not the target bar. A symbol with no rows
+ # at all is skipped in every scan, healthy or not, so it carries no
+ # signal; the guard below measures the missing-target share among
+ # the symbols that actually have data.
+ with_data=set();missing_target=set()
  audit_events=[];stm=[];data_audit_stm=[]
  for i in range(0,len(syms),chunk):
   chunk_syms=syms[i:i+chunk]
@@ -887,6 +893,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
   invalid_count+=int((~valid_c).sum())
   for x in raw_c[~valid_c].itertuples(index=False):data_audit_stm.append(('INSERT OR IGNORE INTO paper_data_audit(namespace,symbol,bar_date,reason,observed_at) VALUES(?,?,?,?,?)',(NS,x.symbol,x.trade_date,'nonpositive_nonfinite_or_inconsistent_OHLC',t.isoformat())))
   clean_syms=set(raw_c.symbol) if len(raw_c) else set()
+  with_data|=clean_syms
   valid_syms=set(raw_c[valid_c].symbol) if len(raw_c) else set()
   for s in chunk_syms:
    if s not in clean_syms or s not in valid_syms:skipped_set.add(s)
@@ -939,7 +946,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
   raw_c=raw_c[valid_c].copy()
   for sym,g in raw_c.groupby('symbol'):
    g=g.sort_values('trade_date').reset_index(drop=True)
-   if str(g.iloc[-1].trade_date)!=str(target):skipped.append(sym);continue
+   if str(g.iloc[-1].trade_date)!=str(target):missing_target.add(sym);skipped.append(sym);continue
    ga=ca.back_adjust_frame(g,corp_actions_by_symbol.get(sym,[]))
    for strategy in range(1,8):
     key=(strategy,sym);p=pos.get(key);gate=gates[sym];gatepass=gate['status']=='PASS'
@@ -1017,8 +1024,31 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
     _stm_append(db,stm,('UPDATE paper_watermarks SET bar_date=? WHERE namespace=? AND strategy=? AND symbol=?',(bar,NS,strategy,sym)))
   del raw_c,details_c,_audit_c,valid_c
  _flush_stm(db,stm)
+ # Defence in depth (I23 rework, Grok review): when most of the
+ # symbols that have any history are missing the target bar — e.g. a
+ # scan after the 16:00 completed-bar cutoff, when today's bar is not
+ # loaded yet — the skipped symbols' watermarks must NOT move to the
+ # target: moving them would make the next scan see no new bars
+ # (previous >= bar) and queue nothing. The batch is already recorded
+ # 'partial' below; the ERROR event names the condition for the I22
+ # alert. At half or fewer missing, behaviour is unchanged (a few
+ # stale symbols still move their watermarks). S3: no usable data at
+ # all latches the same way — with no history rows surviving the
+ # input filter every symbol is skipped, so moving all watermarks
+ # would silently kill the next scan too. The event then counts the
+ # skipped symbols against the universe (rather than 0 of 0).
+ majority_missing_target=(len(with_data)==0 or
+                          len(missing_target)*2>len(with_data))
+ if majority_missing_target and not snapshot_only:
+  audit_events.append(al.event(sys.modules[__name__],
+                               'scan_partial_universe', outcome='failed',
+                               severity='ERROR',
+                               reason='majority_universe_skipped',
+                               symbols_count=len(missing_target) if with_data else len(skipped),
+                               universe_symbols=len(with_data) if with_data else len(syms),
+                               target_completed_bar=str(target)))
  for sym in sorted(set(skipped)):
-  if not snapshot_only:
+  if not snapshot_only and not majority_missing_target:
    for strategy in range(1,8):_stm_append(db,stm,('INSERT INTO paper_watermarks VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,str(target))))
   for strategy in range(1,8):_stm_append(db,stm,('INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,strategy,symbol) DO UPDATE SET qualified=0,checklist_json=excluded.checklist_json,scanned_at=excluded.scanned_at',(NS,str(target),strategy,sym,0,js({'data_current':False,'reason':'NOT_EVALUATED_PREFILTER','prefilter':gates[sym],'entry_evaluated':False,'all_filters_satisfied':None}),'{}',t.isoformat())))
  _flush_stm(db,stm)
@@ -1392,7 +1422,7 @@ def adaptive_eod_cli(session_day=None):
 
 def main():
  parser=argparse.ArgumentParser(description='Paper-only Fyers-data/Turso-ledger engine; never broker orders.')
- parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
+ parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
  if not 1<=args.max_history_requests<=1100 or not 1<=args.max_history_seconds<=1080:parser.error('historical repair budget outside safe bounds')
  # retention --dry-run only reads, so the runner guard treats it as read-only.
  guard = runner_guard('retention-dry-run' if args.command=='retention' and args.dry_run else args.command)
@@ -1492,13 +1522,10 @@ def main():
      # The Render revalue job runs revalue-eod without --session: default to the latest completed session (as export-logs);
      # revalue_eod's own guards (completed session, no ledger change after it, no complete snapshot) still apply.
      # --historical is opt-in and requires --session: it values the book as of that day so a later fill does not block a past-session official-close backfill.
-     # --replace-complete is valid only with --historical and is never passed by the scheduled job.
-     if args.replace_complete and not args.historical:
-      out={'status':'replace_complete_needs_historical','written':False}
-     elif args.historical and not args.session:
+     if args.historical and not args.session:
       out={'status':'historical_revalue_needs_session','written':False}
      else:
-      out=au.revalue_eod(sys.modules[__name__],db,args.session or completed_day(now()).isoformat(),historical=args.historical,replace_complete=args.replace_complete,dry_run=args.dry_run)
+      out=au.revalue_eod(sys.modules[__name__],db,args.session or completed_day(now()).isoformat(),historical=args.historical)
     elif args.command=='weekly':out=au.weekly(sys.modules[__name__],db)
     log('command_completed',command=args.command,namespace=NS)
     print(js(out))
