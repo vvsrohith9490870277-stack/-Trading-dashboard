@@ -69,7 +69,7 @@ export function ResearchVsPaper({ids, history, overview, ledger}) {
       </tr>)}</tbody>
     </table></div>
     <ul className="ad-pvr-legend ad-ledger-note">
-      <li><b className="research">Research</b>: {history.asOf} export, every closed backtest trade, gross % per trade, costs excluded. Best/worst are the single largest and smallest closed trades; <b>*</b> = flagged data-sensitive in the export.</li>
+      <li><b className="research">Research</b>: {history.asOf} export, every closed backtest trade, gross % per trade, costs excluded, survivorship-biased (present-day universe). Best/worst are the single largest and smallest closed trades; <b>*</b> = flagged data-sensitive in the export.</li>
       <li><b className="paper">Paper closed</b>: each SELL fill paired with the latest earlier BUY of the same strategy and stock. Win = share with positive gross realized ₹. Mean/Best/Worst % = (exit − entry) ÷ entry, only where the exit quantity matches its entry. Realized ₹ is gross; “net” subtracts recorded entry and exit charges.</li>
       <li><b className="now">Open book</b>: unrealized ₹ = (last mark − entry) × qty, gross; net of charges = gross − recorded entry fees − engine exit-fee estimate. Charges paid = sum of recorded fee rows on all fills. Sleeve net = the capped ledger’s sleeve equity − sleeve capital. Open unrealized is never counted as a closed-trade mean.</li>
     </ul>
