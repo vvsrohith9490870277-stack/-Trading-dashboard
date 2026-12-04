@@ -1049,7 +1049,11 @@ class Supervisor:
                 return
             if not rsch.is_trading_day(now.date()):
                 return
-            if mgr.last_success_date() == now.date():
+            # last_success_date() is the token day (06:30-to-06:30
+            # IST) of the last success: skip only when this token
+            # day already has a token, never on calendar date alone
+            # (a 02:49 token is dead from 06:30 the same date).
+            if mgr.last_success_date() == rfa.fyers_token_day(now):
                 return
             mgr.refresh(kind='scheduled')
         except Exception:

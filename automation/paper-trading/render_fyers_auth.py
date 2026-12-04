@@ -28,6 +28,13 @@ backoff) and an auth failure opens a 30-minute circuit, so a bad
 secret can never hammer the login or lock the Fyers account. Every
 log line and exception text passes through the redactor, and the
 /health status never carries a token value.
+
+Fyers access tokens expire daily at 06:30 IST, so a token is valid
+only inside its 06:30-to-06:30 "token day": a datetime before 06:30
+belongs to the previous token day (see fyers_token_day). A token
+issued at 02:49 is dead from 06:30 even though it is the same IST
+calendar date; the manager must not reuse it, must not skip the
+08:30 refresh for it, and /health must not report it valid.
 """
 from __future__ import annotations
 
@@ -63,6 +70,26 @@ ON_DEMAND_MIN_INTERVAL_S = 600
 # A TOTP code is only used when at least this many seconds remain in
 # its 30-second window.
 TOTP_MIN_REMAINING_S = 5
+# Fyers access tokens expire daily at 06:30 IST. A token counts as
+# "today's" only if it was issued at or after the most recent 06:30.
+TOKEN_EXPIRY_AT = dtime(6, 30)
+
+
+def fyers_token_day(dt):
+    """The token day a datetime belongs to (06:30-to-06:30 IST).
+
+    A datetime before 06:30 IST belongs to the previous token day,
+    so a token issued at 02:49 is already on the previous token day
+    by 07:01 the same calendar date. `dt` must be timezone-aware
+    (IST); a naive datetime is read as IST.
+    """
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=IST)
+    dt = dt.astimezone(IST)
+    day = dt.date()
+    if dt.time() < TOKEN_EXPIRY_AT:
+        day = day - timedelta(days=1)
+    return day
 
 LOGIN_CREDS = ('FYERS_CLIENT_ID', 'FYERS_APP_ID', 'FYERS_SECRET_ID',
                'FYERS_PIN', 'FYERS_TOTP_SECRET')
@@ -241,7 +268,7 @@ class FyersTokenManager:
 
     def _cached_token(self, now):
         if (self._token and self._obtained_at is not None
-                and self._obtained_at.date() == now.date()):
+                and fyers_token_day(self._obtained_at) == fyers_token_day(now)):
             return self._token
         return None
 
@@ -357,7 +384,7 @@ class FyersTokenManager:
                 self._token = result['access_token']
                 self._source = result['source']
                 self._obtained_at = self._now_fn()
-                self._last_success_date = self._obtained_at.date()
+                self._last_success_date = fyers_token_day(self._obtained_at)
                 if result.get('refresh_token'):
                     self._refresh_token = result['refresh_token']
                 self._close_circuit()
@@ -414,7 +441,8 @@ class FyersTokenManager:
         return issued.astimezone(IST)
 
     def _same_day_store_token(self, now):
-        """Access-token dict from the store when issued today IST."""
+        """Access-token dict from the store when issued in the current
+        token day (06:30-to-06:30 IST)."""
         if self._token_store is None:
             return None
         try:
@@ -424,7 +452,7 @@ class FyersTokenManager:
         if not tok or not tok.get('access_token'):
             return None
         issued = self._parse_issued_at(tok.get('issued_at'))
-        if issued is None or issued.date() != now.date():
+        if issued is None or fyers_token_day(issued) != fyers_token_day(now):
             return None
         return tok
 
@@ -432,7 +460,7 @@ class FyersTokenManager:
         self._token = tok['access_token']
         self._source = 'store'
         self._obtained_at = self._parse_issued_at(tok.get('issued_at')) or self._now_fn()
-        self._last_success_date = self._obtained_at.date()
+        self._last_success_date = fyers_token_day(self._obtained_at)
         if tok.get('refresh_token'):
             self._refresh_token = tok['refresh_token']
 
@@ -474,7 +502,7 @@ class FyersTokenManager:
         with self._lock:
             valid = (self._token is not None
                      and self._obtained_at is not None
-                     and self._obtained_at.date() == now.date())
+                     and fyers_token_day(self._obtained_at) == fyers_token_day(now))
             if self._attempts_date != now.date():
                 attempts_today = 0
             else:
@@ -482,7 +510,7 @@ class FyersTokenManager:
             circuit_open = self._circuit_open(now)
             if not self._can_login():
                 next_refresh = None
-            elif self._last_success_date == now.date():
+            elif self._last_success_date == fyers_token_day(now):
                 nxt = datetime.combine(now.date() + timedelta(days=1),
                                        REFRESH_AT, tzinfo=IST)
                 next_refresh = nxt.isoformat()
