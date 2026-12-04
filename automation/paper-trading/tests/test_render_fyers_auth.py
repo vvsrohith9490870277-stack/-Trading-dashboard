@@ -652,6 +652,86 @@ class EngineOnDemandTests(unittest.TestCase):
             self.assertEqual(refreshed['n'], 1)
             self.assertEqual(calls['n'], 2)
 
+    def test_quotes_401_tries_refresh_grant_when_otp_circuit_open(self):
+        # A 401 on quotes must try the refresh-token grant even while
+        # the OTP-429 cooldown is open, and must never fall through
+        # to send_otp / fa.refresh_token (full TOTP).
+        import engine as e
+        import token_store as ts
+        from token_store import TokenStore
+        store = make_store()
+        key = ts.generate_key()
+        t0 = e.now()
+        until = (t0 + timedelta(hours=6)).isoformat()
+        toks = TokenStore(store, enc_key=key)
+        toks.put_token({'access_token': 'AT-OLD', 'refresh_token': 'RT-STORED',
+                        'issued_at': t0.isoformat()})
+        toks.put_circuit(True, t0.isoformat(), until=until)
+        env = {'PAPER_RUNTIME': 'render',
+               'PAPER_TEST_DATABASE': store.path,
+               'TOKEN_ENC_KEY': key, 'FYERS_APP_ID': 'APPID-100',
+               'FYERS_SECRET_ID': 'SECRET1', 'FYERS_PIN': '1234',
+               'FYERS_ACCESS_TOKEN': 'AT-OLD',
+               'FYERS_REFRESH_TOKEN': 'RT-STORED'}
+        with mock.patch.dict(os.environ, env, clear=False):
+            md = e.MarketData()
+            self.assertTrue(e._circuit_open())
+            calls = {'n': 0}
+
+            def fake_get(url, params=None, headers=None, timeout=None):
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    return FakeResp({'s': 'error', 'code': -8}, 401)
+                return FakeResp({'s': 'ok', 'd': [{'lp': 100.0}]}, 200)
+
+            grant = mock.Mock(return_value={'access_token': 'AT-NEW'})
+            with mock.patch.object(e.requests, 'get', side_effect=fake_get):
+                with mock.patch.object(rfa, 'refresh_via_refresh_token',
+                                       grant):
+                    with mock.patch.object(fa, 'refresh_token') as totp:
+                        out = md.get('quotes',
+                                     {'symbols': 'NSE:RELIANCE-EQ'})
+            self.assertEqual(out, {'s': 'ok', 'd': [{'lp': 100.0}]})
+            self.assertEqual(calls['n'], 2)
+            grant.assert_called_once()
+            totp.assert_not_called()
+            self.assertFalse(e._circuit_open())
+
+    def test_quotes_401_without_refresh_token_still_raises_when_circuit_open(self):
+        import engine as e
+        import token_store as ts
+        from token_store import TokenStore
+        store = make_store()
+        key = ts.generate_key()
+        t0 = e.now()
+        until = (t0 + timedelta(hours=6)).isoformat()
+        TokenStore(store, enc_key=key).put_circuit(
+            True, t0.isoformat(), until=until)
+        env = {'PAPER_RUNTIME': 'render',
+               'PAPER_TEST_DATABASE': store.path,
+               'TOKEN_ENC_KEY': key, 'FYERS_APP_ID': 'APPID-100',
+               'FYERS_ACCESS_TOKEN': 'AT-OLD'}
+        with mock.patch.dict(os.environ, env, clear=False):
+            md = e.MarketData()
+            self.assertTrue(e._circuit_open())
+
+            def fake_get(url, params=None, headers=None, timeout=None):
+                return FakeResp({'s': 'error', 'code': -8}, 401)
+
+            with mock.patch.object(e.requests, 'get', side_effect=fake_get):
+                with mock.patch.object(rfa, 'refresh_via_refresh_token') as grant:
+                    with mock.patch.object(fa, 'refresh_token') as totp:
+                        with self.assertRaises(RuntimeError) as cm:
+                            md.get('quotes',
+                                   {'symbols': 'NSE:RELIANCE-EQ'})
+            self.assertEqual(str(cm.exception), 'auth_circuit_open_30min')
+            grant.assert_not_called()
+            totp.assert_not_called()
+            self.assertTrue(e._circuit_open())
+            self.assertEqual(
+                TokenStore(store, enc_key=key).get_circuit().get('until'),
+                until)
+
 
 class SupervisorWiringTests(unittest.TestCase):
     def _sup(self, store, manager=None):
@@ -950,6 +1030,89 @@ class TokenPersistTests(unittest.TestCase):
         self.assertTrue(mgr2.status()['circuit_open'])
         self.assertIsNone(mgr2.refresh(kind='scheduled'))
         self.assertEqual(sess2.calls, [])
+
+    def test_cooldown_open_uses_refresh_grant_not_send_otp(self):
+        # After a send_otp HTTP 429 cooldown, a stored refresh token
+        # must still be usable via validate-refresh-token. send_otp
+        # must not be called; the full TOTP login stays blocked.
+        mem = MemoryTokenStore()
+        sess1 = FakeFyersSession(fail_otp_429=True)
+        mgr1, sess1, clock, sleep = make_manager(
+            session=sess1, token_store=mem)
+        self.assertIsNone(mgr1.refresh(kind='scheduled'))
+        self.assertTrue(mgr1.status()['circuit_open'])
+        until = mem.get_circuit().get('until')
+        self.assertIsNotNone(until)
+        mem.put_token({'refresh_token': 'RT-STORED',
+                       'issued_at': '2026-11-22T10:00:00+05:30'})
+        sess2 = FakeFyersSession()
+        mgr2, sess2, clock, sleep = make_manager(
+            session=sess2, token_store=mem, clock=clock, nudge=False,
+            env_extra={'FYERS_REFRESH_TOKEN': ''})
+        self.assertTrue(mgr2.status()['circuit_open'])
+        self.assertEqual(mgr2.refresh(kind='scheduled'), 'AT-RT')
+        tails = [c['url'].rsplit('/', 1)[-1] for c in sess2.calls]
+        self.assertEqual(tails, ['validate-refresh-token'])
+        self.assertEqual(sess2.calls[0]['json']['refresh_token'],
+                         'RT-STORED')
+        self.assertFalse(mgr2.status()['circuit_open'])
+        self.assertEqual(mgr2.status()['source'], 'refresh_token')
+
+    def test_cooldown_open_grant_failure_keeps_circuit_no_send_otp(self):
+        mem = MemoryTokenStore()
+        sess1 = FakeFyersSession(fail_otp_429=True)
+        mgr1, sess1, clock, sleep = make_manager(
+            session=sess1, token_store=mem)
+        self.assertIsNone(mgr1.refresh(kind='scheduled'))
+        until = mem.get_circuit().get('until')
+        self.assertIsNotNone(until)
+        mem.put_token({'refresh_token': 'RT-STORED',
+                       'issued_at': '2026-11-22T10:00:00+05:30'})
+        sess2 = FakeFyersSession(fail_refresh_token=True)
+        mgr2, sess2, clock, sleep = make_manager(
+            session=sess2, token_store=mem, clock=clock, nudge=False,
+            env_extra={'FYERS_REFRESH_TOKEN': ''})
+        self.assertTrue(mgr2.status()['circuit_open'])
+        self.assertIsNone(mgr2.refresh(kind='scheduled'))
+        tails = [c['url'].rsplit('/', 1)[-1] for c in sess2.calls]
+        self.assertEqual(tails, ['validate-refresh-token'])
+        self.assertTrue(mgr2.status()['circuit_open'])
+        self.assertEqual(mem.get_circuit().get('until'), until)
+
+    def test_cooldown_open_without_refresh_token_returns_none(self):
+        mem = MemoryTokenStore()
+        sess1 = FakeFyersSession(fail_otp_429=True)
+        mgr1, sess1, clock, sleep = make_manager(
+            session=sess1, token_store=mem)
+        self.assertIsNone(mgr1.refresh(kind='scheduled'))
+        until = mem.get_circuit().get('until')
+        sess2 = FakeFyersSession()
+        mgr2, sess2, clock, sleep = make_manager(
+            session=sess2, token_store=mem, clock=clock, nudge=False)
+        self.assertTrue(mgr2.status()['circuit_open'])
+        self.assertIsNone(mgr2.refresh(kind='scheduled'))
+        self.assertEqual(sess2.calls, [])
+        self.assertTrue(mgr2.status()['circuit_open'])
+        self.assertEqual(mem.get_circuit().get('until'), until)
+
+    def test_same_day_store_token_reuse_zero_http_during_cooldown(self):
+        clock = FakeClock(datetime(2026, 11, 23, 8, 0, 0, tzinfo=IST))
+        today = clock.now.isoformat()
+        until = (clock.now + timedelta(hours=6)).isoformat()
+        mem = MemoryTokenStore({
+            'access_token': 'AT-STORED', 'refresh_token': 'RT-STORED',
+            'issued_at': today})
+        mem.put_circuit(True, today, until=until)
+        sess = FakeFyersSession()
+        mgr, sess, clock, sleep = make_manager(
+            session=sess, token_store=mem, clock=clock, nudge=False)
+        self.assertTrue(mgr.status()['circuit_open'])
+        self.assertEqual(mgr.refresh(kind='scheduled'), 'AT-STORED')
+        self.assertEqual(mgr.status()['source'], 'store')
+        self.assertEqual(sess.calls, [])
+        # Reuse must not close or rewrite the cooldown.
+        self.assertTrue(mgr.status()['circuit_open'])
+        self.assertEqual(mem.get_circuit().get('until'), until)
 
 
 

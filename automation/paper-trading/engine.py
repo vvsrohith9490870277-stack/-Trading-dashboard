@@ -326,10 +326,52 @@ class MarketData:
   else:
    self.budget=RequestBudget()
  def budget_snapshot(self):return self.budget.snapshot()
+ def _refresh_grant_only(self):
+  """Refresh-token grant while the OTP circuit is open. Never send_otp.
+
+  Returns True after writing the new access token and closing the
+  circuit. Returns False (and leaves the store circuit untouched)
+  when no refresh token is available or the grant fails.
+  """
+  if not rm.is_render():
+   return False
+  env=getattr(self,'env',None) or {}
+  rt=env.get('FYERS_REFRESH_TOKEN')
+  if not rt:
+   try:
+    import token_store as ts
+    tok=ts.open_token_store().get_token() or {}
+    rt=tok.get('refresh_token')
+   except Exception:
+    rt=None
+  if not rt:
+   return False
+  try:
+   import render_fyers_auth as rfa
+   import token_store as ts
+   creds=dict(env);creds['FYERS_REFRESH_TOKEN']=rt
+   result=rfa.refresh_via_refresh_token(creds)
+   store=ts.open_token_store()
+   try:existing=store.get_token() or {}
+   except Exception:existing={}
+   data=dict(existing);data['access_token']=result['access_token']
+   if result.get('refresh_token'):data['refresh_token']=result['refresh_token']
+   elif rt:data['refresh_token']=rt
+   store.put_token(data)
+  except Exception:
+   return False
+  self.env=load_env();self.env['FYERS_ACCESS_TOKEN']=result['access_token']
+  if result.get('refresh_token'):self.env['FYERS_REFRESH_TOKEN']=result['refresh_token']
+  elif rt:self.env['FYERS_REFRESH_TOKEN']=rt
+  _circuit_set(False);log('auth_refresh',success=True);return True
  def refresh(self):
   if self.refreshed:
    _circuit_set(True);raise RuntimeError('auth_failed_after_single_refresh')
-  if _circuit_open():raise RuntimeError('auth_circuit_open_30min')
+  if _circuit_open():
+   # OTP-429 cooldown: try the refresh-token grant only, never TOTP.
+   if self._refresh_grant_only():
+    self.refreshed=True;return
+   raise RuntimeError('auth_circuit_open_30min')
   if rm.is_render():
    # No Fyers login in trial mode, ever: the gate refuses before any
    # refresh attempt and without changing the circuit.
@@ -381,7 +423,7 @@ class MarketData:
     self.budget.record(route);err=RuntimeError('market_data_transport_failed');err.detail=al.error_detail(ex);raise err from None
    self.budget.record(route)
    if r.status_code in (401,403) or d.get('code') in (-8,-15,-16,-17):
-    if _circuit_open():raise RuntimeError('auth_circuit_open_30min')
+    # refresh() is grant-only while the OTP circuit is open (never TOTP).
     self.refresh();continue
    if r.status_code==429 or d.get('code')==-360:
     if attempt<attempts-1 and not MD.get('rate_limit_fail_fast',True):time.sleep(MD['rate_limit_backoff_seconds']);continue
