@@ -220,6 +220,75 @@ class EngineIntegrationTests(unittest.TestCase):
             refresh_spy.assert_not_called()
             get_spy.assert_called_once()
 
+    def test_circuit_open_honours_six_hour_until(self):
+        # A store circuit with an explicit 6-hour `until` stays open
+        # even when `at` is already older than the 30-minute window.
+        import engine as e
+        _, store, key, env = self._engine_with_store(
+            token={'access_token': 'AT-STORED'})
+        t0 = e.now()
+        at = (t0 - timedelta(hours=1)).isoformat()
+        until = (t0 + timedelta(hours=5)).isoformat()
+        TokenStore(store, enc_key=key).put_circuit(True, at, until=until)
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertTrue(e._circuit_open())
+            with mock.patch.object(e, 'now', return_value=t0 + timedelta(hours=5, minutes=1)):
+                self.assertFalse(e._circuit_open())
+
+    def test_circuit_set_true_does_not_clobber_active_until(self):
+        # A later engine write (refresh failure / single-refresh latch)
+        # must not replace a still-active 6-hour OTP cooldown `until`
+        # with a 30-minute `at`-only record.
+        import engine as e
+        _, store, key, env = self._engine_with_store(
+            token={'access_token': 'AT-STORED'})
+        t0 = e.now()
+        until = (t0 + timedelta(hours=6)).isoformat()
+        TokenStore(store, enc_key=key).put_circuit(
+            True, t0.isoformat(), until=until)
+        with mock.patch.dict(os.environ, env, clear=False):
+            e._circuit_set(True)
+            got = TokenStore(store, enc_key=key).get_circuit()
+            self.assertTrue(got['open'])
+            self.assertEqual(got['until'], until)
+            later = t0 + timedelta(minutes=31)
+            with mock.patch.object(e, 'now', return_value=later):
+                self.assertTrue(e._circuit_open())
+
+    def test_circuit_set_false_clears_until(self):
+        import engine as e
+        _, store, key, env = self._engine_with_store(
+            token={'access_token': 'AT-STORED'})
+        t0 = e.now()
+        until = (t0 + timedelta(hours=6)).isoformat()
+        TokenStore(store, enc_key=key).put_circuit(
+            True, t0.isoformat(), until=until)
+        with mock.patch.dict(os.environ, env, clear=False):
+            e._circuit_set(False)
+            got = TokenStore(store, enc_key=key).get_circuit()
+            self.assertFalse(got['open'])
+            self.assertNotIn('until', got)
+            self.assertFalse(e._circuit_open())
+
+    def test_circuit_set_true_does_not_preserve_expired_until(self):
+        # An expired `until` must not be copied forward: otherwise
+        # `_circuit_open` would see now >= until and treat the new
+        # open circuit as already closed.
+        import engine as e
+        _, store, key, env = self._engine_with_store(
+            token={'access_token': 'AT-STORED'})
+        t0 = e.now()
+        expired = (t0 - timedelta(minutes=1)).isoformat()
+        TokenStore(store, enc_key=key).put_circuit(
+            True, (t0 - timedelta(hours=1)).isoformat(), until=expired)
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertFalse(e._circuit_open())
+            e._circuit_set(True)
+            got = TokenStore(store, enc_key=key).get_circuit()
+            self.assertTrue(got['open'])
+            self.assertNotIn('until', got)
+            self.assertTrue(e._circuit_open())
+
     def test_login_not_allowed_in_trial_no_refresh(self):
         import engine as e
         _, store, key, env = self._engine_with_store(token=None, env_extra={
