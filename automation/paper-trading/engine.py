@@ -19,6 +19,7 @@ import corporate_actions as ca
 import pauses as pz
 import protective_stops as ps
 import sector_cap as sc
+import untradeable as ut
 import support_agent as sa
 import reference_feeds as rf
 import exit_selftest as xst
@@ -150,6 +151,8 @@ def _circuit_open():
   try:
    import token_store as ts
    c=ts.open_token_store().get_circuit()
+   if c.get('until'):
+    return bool(c.get('open')) and now()<datetime.fromisoformat(c['until'])
    return bool(c.get('open')) and bool(c.get('at')) and (now()-datetime.fromisoformat(c['at'])).total_seconds()<MD['auth_circuit_open_seconds']
   except Exception:
    return False
@@ -354,8 +357,11 @@ class MarketData:
    circuit.write_text(js({'open':True,'at':now().isoformat()}));raise RuntimeError('token_refresh_failed')
   self.env=load_env();circuit.write_text(js({'open':False,'at':now().isoformat()}));log('auth_refresh',success=True)
  def get(self,route,params):
-  if _circuit_open():raise RuntimeError('auth_circuit_open_30min')
-  if not (self.env or {}).get('FYERS_ACCESS_TOKEN'):
+  has_token=bool((getattr(self,'env',None) or {}).get('FYERS_ACCESS_TOKEN'))
+  # An open auth circuit blocks a new login, not quote fetches that
+  # already have a same-day access token.
+  if _circuit_open() and not has_token:raise RuntimeError('auth_circuit_open_30min')
+  if not has_token:
    err=RuntimeError('token_unavailable');err.detail='no FYERS_ACCESS_TOKEN in env or token store';raise err
   assert route in AUTH_ROUTES
   attempts=int(MD['max_attempts'])
@@ -376,6 +382,7 @@ class MarketData:
     self.budget.record(route);err=RuntimeError('market_data_transport_failed');err.detail=al.error_detail(ex);raise err from None
    self.budget.record(route)
    if r.status_code in (401,403) or d.get('code') in (-8,-15,-16,-17):
+    if _circuit_open():raise RuntimeError('auth_circuit_open_30min')
     self.refresh();continue
    if r.status_code==429 or d.get('code')==-360:
     if attempt<attempts-1 and not MD.get('rate_limit_fail_fast',True):time.sleep(MD['rate_limit_backoff_seconds']);continue
@@ -582,6 +589,14 @@ def _surveillance_alert(db,t,ready):
  try:al.emit(sys.modules[__name__],db,'surveillance_data_missing',outcome='failed',severity='ERROR',reason=ready.get('reason'),unavailable=ready.get('unavailable'),trade_day=t.date().isoformat())
  except Exception:pass
 def _fill(db,s,q,t):
+ # C6: a stock flagged untradeable takes no new entries until it quotes
+ # cleanly again. A valid quote here clears the flag and the entry
+ # proceeds; without one the fill is skipped with the C6 reason. Exits
+ # are never blocked by the flag (a SELL still needs its own valid quote).
+ if s.get('side')=='BUY':
+  blocked=ut.blocked(sys.modules[__name__],db,s['symbol'],q,t)
+  if blocked:
+   decide(db,s,t,'SKIP',blocked,'untradeable_stock_blocks_new_entries',{'price':q.get('price') if q else None},'LTP_LEGACY');return {'filled':False,'reason':blocked,'execution_path':'LTP_LEGACY'}
  ok,why=valid_quote(q,t);reference,path=execution_reference(q,stop=bool(s.get('stop')),stop_level=s.get('stop_level'),pending_exit=bool(s.get('pending_exit')),at=t,side=s.get('side'));guard=market_guard(q,band_for(db,s['symbol'],t.date().isoformat()) if q else None)
  if not ok:
   decide(db,s,t,'SKIP',why,'quote_not_fillable',{'price':q.get('price') if q else None},path);return {'filled':False,'reason':why,'execution_path':path}
@@ -867,6 +882,12 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  # then the scan_batches row.
  chunk=_scan_chunk_symbols()
  gates={};input_audit=None;invalid_count=0;skipped_set=set();saw_rows=False
+ # I23 rework (Grok review): symbols with any history rows, and the
+ # subset whose last bar is not the target bar. A symbol with no rows
+ # at all is skipped in every scan, healthy or not, so it carries no
+ # signal; the guard below measures the missing-target share among
+ # the symbols that actually have data.
+ with_data=set();missing_target=set()
  audit_events=[];stm=[];data_audit_stm=[]
  for i in range(0,len(syms),chunk):
   chunk_syms=syms[i:i+chunk]
@@ -879,6 +900,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
   invalid_count+=int((~valid_c).sum())
   for x in raw_c[~valid_c].itertuples(index=False):data_audit_stm.append(('INSERT OR IGNORE INTO paper_data_audit(namespace,symbol,bar_date,reason,observed_at) VALUES(?,?,?,?,?)',(NS,x.symbol,x.trade_date,'nonpositive_nonfinite_or_inconsistent_OHLC',t.isoformat())))
   clean_syms=set(raw_c.symbol) if len(raw_c) else set()
+  with_data|=clean_syms
   valid_syms=set(raw_c[valid_c].symbol) if len(raw_c) else set()
   for s in chunk_syms:
    if s not in clean_syms or s not in valid_syms:skipped_set.add(s)
@@ -934,7 +956,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
   raw_c=raw_c[valid_c].copy()
   for sym,g in raw_c.groupby('symbol'):
    g=g.sort_values('trade_date').reset_index(drop=True)
-   if str(g.iloc[-1].trade_date)!=str(target):skipped.append(sym);continue
+   if str(g.iloc[-1].trade_date)!=str(target):missing_target.add(sym);skipped.append(sym);continue
    ga=ca.back_adjust_frame(g,corp_actions_by_symbol.get(sym,[]))
    for strategy in range(1,8):
     key=(strategy,sym);p=pos.get(key);gate=gates[sym];gatepass=gate['status']=='PASS'
@@ -1029,8 +1051,31 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
     _stm_append(db,stm,('UPDATE paper_watermarks SET bar_date=? WHERE namespace=? AND strategy=? AND symbol=?',(bar,NS,strategy,sym)))
   del raw_c,details_c,_audit_c,valid_c
  _flush_stm(db,stm)
+ # Defence in depth (I23 rework, Grok review): when most of the
+ # symbols that have any history are missing the target bar — e.g. a
+ # scan after the 16:00 completed-bar cutoff, when today's bar is not
+ # loaded yet — the skipped symbols' watermarks must NOT move to the
+ # target: moving them would make the next scan see no new bars
+ # (previous >= bar) and queue nothing. The batch is already recorded
+ # 'partial' below; the ERROR event names the condition for the I22
+ # alert. At half or fewer missing, behaviour is unchanged (a few
+ # stale symbols still move their watermarks). S3: no usable data at
+ # all latches the same way — with no history rows surviving the
+ # input filter every symbol is skipped, so moving all watermarks
+ # would silently kill the next scan too. The event then counts the
+ # skipped symbols against the universe (rather than 0 of 0).
+ majority_missing_target=(len(with_data)==0 or
+                          len(missing_target)*2>len(with_data))
+ if majority_missing_target and not snapshot_only:
+  audit_events.append(al.event(sys.modules[__name__],
+                               'scan_partial_universe', outcome='failed',
+                               severity='ERROR',
+                               reason='majority_universe_skipped',
+                               symbols_count=len(missing_target) if with_data else len(skipped),
+                               universe_symbols=len(with_data) if with_data else len(syms),
+                               target_completed_bar=str(target)))
  for sym in sorted(set(skipped)):
-  if not snapshot_only:
+  if not snapshot_only and not majority_missing_target:
    for strategy in range(1,8):_stm_append(db,stm,('INSERT INTO paper_watermarks VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,str(target))))
   for strategy in range(1,8):_stm_append(db,stm,('INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,strategy,symbol) DO UPDATE SET qualified=0,checklist_json=excluded.checklist_json,scanned_at=excluded.scanned_at',(NS,str(target),strategy,sym,0,js({'data_current':False,'reason':'NOT_EVALUATED_PREFILTER','prefilter':gates[sym],'entry_evaluated':False,'all_filters_satisfied':None}),'{}',t.isoformat())))
  _flush_stm(db,stm)
@@ -1125,6 +1170,13 @@ def _monitor(db,api):
   ok,why=valid_quote(q,t);quote_rows.append({'symbol':sym,'price':q.get('price'),'quote_at':q.get('quote_at'),'accepted':ok,'reason':why,'request_started_at':request_started,'response_received_at':t})
  for i in range(0,len(quote_rows),50):al.emit(sys.modules[__name__],db,'quote_checks',rows=quote_rows[i:i+50],count=len(quote_rows[i:i+50]))
  audit_quotes(db,quotes,t)
+ # C6: a flagged stock that quotes cleanly again is tradeable again, so
+ # clear its flag before the fill loop runs. A refresh failure never
+ # breaks the monitor; the flag simply stays until the next poll or EOD.
+ try:ut.refresh(sys.modules[__name__],db,quotes,t)
+ except Exception as ex:
+  try:log('untradeable_refresh_failed',error=type(ex).__name__)
+  except Exception:pass
  opens={sym:q['open'] for sym,q in quotes.items() if isinstance(q,dict) and isinstance(q.get('open'),(int,float)) and not isinstance(q.get('open'),bool) and q['open']>0}
  ca.apply(sys.modules[__name__],db,t.date().isoformat(),opens)
  pz.evaluate(sys.modules[__name__],db,t.date().isoformat())
@@ -1262,6 +1314,10 @@ def migrate(db):
  pos=db.query('PRAGMA table_info(paper_positions)')
  if pos and not any(c.get('name')=='pending_exit' for c in pos):
   db.batch([('ALTER TABLE paper_positions ADD COLUMN pending_exit INTEGER NOT NULL DEFAULT 0',()),('ALTER TABLE paper_positions ADD COLUMN pending_exit_since TEXT',())])
+ # C6: the untradeable-flags table. Render's migrate path runs at
+ # startup, so a deployed C6 gets its table even before any
+ # untradeable.ensure() call in that process. Idempotent.
+ db.batch([(ut.SCHEMA,())])
 SUPERVISION_COMMANDS = ('worker', 'ensure-monitor', 'health', 'preflight', 'ensure-session', 'guardian', 'replay-audit', 'export-logs', 'support', 'sessiond', 'ensure-sessiond', 'record-outages', 'adaptive-eod', 'retention')
 READ_ONLY_COMMANDS = ('trades-today', 'status', 'positions', 'pnl', 'charges', 'finance', 'overlap', 'funnel')
 
@@ -1393,7 +1449,7 @@ def adaptive_eod_cli(session_day=None):
 
 def main():
  parser=argparse.ArgumentParser(description='Paper-only Fyers-data/Turso-ledger engine; never broker orders.')
- parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
+ parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
  if not 1<=args.max_history_requests<=1100 or not 1<=args.max_history_seconds<=1080:parser.error('historical repair budget outside safe bounds')
  # retention --dry-run only reads, so the runner guard treats it as read-only.
  guard = runner_guard('retention-dry-run' if args.command=='retention' and args.dry_run else args.command)
@@ -1492,7 +1548,14 @@ def main():
     elif args.command=='revalue-eod':
      # The Render revalue job runs revalue-eod without --session: default to the latest completed session (as export-logs);
      # revalue_eod's own guards (completed session, no ledger change after it, no complete snapshot) still apply.
-     out=au.revalue_eod(sys.modules[__name__],db,args.session or completed_day(now()).isoformat())
+     # --historical is opt-in and requires --session: it values the book as of that day so a later fill does not block a past-session official-close backfill.
+     # --replace-complete is valid only with --historical and is never passed by the scheduled job.
+     if args.replace_complete and not args.historical:
+      out={'status':'replace_complete_needs_historical','written':False}
+     elif args.historical and not args.session:
+      out={'status':'historical_revalue_needs_session','written':False}
+     else:
+      out=au.revalue_eod(sys.modules[__name__],db,args.session or completed_day(now()).isoformat(),historical=args.historical,replace_complete=args.replace_complete,dry_run=args.dry_run)
     elif args.command=='weekly':out=au.weekly(sys.modules[__name__],db)
     log('command_completed',command=args.command,namespace=NS)
     print(js(out))

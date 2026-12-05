@@ -45,6 +45,13 @@ CREATE TABLE IF NOT EXISTS paper_shadow_costs(namespace TEXT NOT NULL,signal_id 
 -- C1 protective stop for S1-S6 (shadow only): stop exits queued by engine._scan land here, never in paper_signals. The live fill loop never reads this table. The shadow fill in engine._monitor fills them at the next open and records the close in paper_shadow_costs / paper_shadow_positions / paper_closed_trades (book='shadow').
 CREATE TABLE IF NOT EXISTS paper_shadow_signals(namespace TEXT NOT NULL,id TEXT NOT NULL,strategy INTEGER NOT NULL,symbol TEXT NOT NULL,bar_date TEXT NOT NULL,side TEXT NOT NULL CHECK(side IN('BUY','SELL')),status TEXT NOT NULL,reason TEXT NOT NULL,stop_level REAL NOT NULL CHECK(stop_level>0),entry_price REAL NOT NULL CHECK(entry_price>0),entry_at TEXT NOT NULL,created_at TEXT NOT NULL,eligible_date TEXT NOT NULL,PRIMARY KEY(namespace,id));
 CREATE INDEX IF NOT EXISTS paper_shadow_signals_pending_idx ON paper_shadow_signals(namespace,status);
+-- C6 untradeable stock (Grok Decision 2, approved by VVS 2026-11-26): a stock
+-- with no accepted quote for 1 session warns, after 2 sessions it is flagged
+-- 'untradeable' and blocks new entries until it quotes cleanly again. The
+-- mark stays frozen at the last real price (the monitor never overwrites a
+-- mark without a valid quote). One row per symbol while flagged, absence
+-- means tradeable.
+CREATE TABLE IF NOT EXISTS paper_untradeable_flags(namespace TEXT NOT NULL,symbol TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN('warning','untradeable')),missing_sessions INTEGER NOT NULL,first_missing_session TEXT NOT NULL,last_missing_session TEXT NOT NULL,last_evaluated_session TEXT NOT NULL,last_real_price REAL,flagged_at TEXT,cleared_at TEXT,PRIMARY KEY(namespace,symbol));
 CREATE TABLE IF NOT EXISTS paper_sector_cap_skips(namespace TEXT NOT NULL,signal_id TEXT NOT NULL,strategy INTEGER NOT NULL,symbol TEXT NOT NULL,sector TEXT NOT NULL,bar_date TEXT NOT NULL,reason TEXT NOT NULL,sector_positions INTEGER NOT NULL,sector_deployed_paise INTEGER NOT NULL,total_deployed_paise INTEGER NOT NULL,new_notional_paise INTEGER NOT NULL,cap_detail TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(namespace,signal_id));
 CREATE TABLE IF NOT EXISTS paper_price_bands(symbol TEXT NOT NULL,trade_date TEXT NOT NULL,upper_price REAL,lower_price REAL,series TEXT,surveillance TEXT,fo_eligible INTEGER NOT NULL DEFAULT 0,source TEXT NOT NULL,PRIMARY KEY(symbol,trade_date));
 CREATE TABLE IF NOT EXISTS paper_upper_circuit_blocks(namespace TEXT NOT NULL,signal_id TEXT NOT NULL,trade_date TEXT NOT NULL,recorded_at TEXT NOT NULL,PRIMARY KEY(namespace,signal_id,trade_date));

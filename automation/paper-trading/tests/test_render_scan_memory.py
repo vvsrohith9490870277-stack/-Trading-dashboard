@@ -123,6 +123,93 @@ def _dump_audit_multiset(db, ns, session_day):
     return sorted(out)
 
 
+# The sector-cap overlay (Decision 6) adds two keys to the scan report:
+# 'sector_cap_skipped' and 'sector_cap_policy'. The golden fixture is
+# ~6 MB and cannot be pushed through the push tool (HTTP 413: request
+# body too large), so the fixture stays on the main version, which
+# predates those keys. The golden comparison therefore strips them
+# from both sides — the fresh scan output and the fixture (in case it
+# was ever re-recorded with them) — so the comparison stays
+# self-consistent either way. The keys themselves are covered by
+# tests/test_sector_cap.py, so no coverage is lost.
+SECTOR_CAP_REPORT_KEYS = ('sector_cap_skipped', 'sector_cap_policy')
+# paper_scan_batches columns: (namespace, bar_date, scanned_at, status,
+# report_json) — see schema.sql.
+_SCAN_BATCHES_REPORT_JSON_IDX = 4
+# paper_events row (EVENT_COLS order) field indices.
+_EVENT_TYPE_IDX = EVENT_COLS.index('event_type')
+_EVENT_DATA_JSON_IDX = EVENT_COLS.index('data_json')
+
+
+def _strip_sector_cap_report_keys(report):
+    """Copy of a scan report dict without the sector-cap keys."""
+    r = dict(report)
+    for k in SECTOR_CAP_REPORT_KEYS:
+        r.pop(k, None)
+    return r
+
+
+def _strip_sector_cap_keys_from_tables(tables):
+    """Copy of a golden tables dict with the sector-cap keys stripped
+    from the report_json string in paper_scan_batches rows. The
+    report_json is serialised by engine.js() (json.dumps with
+    default=str, allow_nan=False, default separators, insertion
+    order), so re-serialising with the same settings after dropping
+    the keys reproduces the pre-sector-cap string exactly."""
+    out = {}
+    for name, rows in tables.items():
+        if name != 'paper_scan_batches':
+            out[name] = rows
+            continue
+        new_rows = []
+        for row in rows:
+            row = list(row)
+            rj = _strip_sector_cap_report_keys(
+                json.loads(row[_SCAN_BATCHES_REPORT_JSON_IDX]))
+            row[_SCAN_BATCHES_REPORT_JSON_IDX] = json.dumps(
+                rj, default=str, allow_nan=False)
+            new_rows.append(row)
+        out[name] = new_rows
+    return out
+
+
+def _strip_sector_cap_keys_from_multiset(multi):
+    """Copy of a golden audit multiset with the sector-cap keys
+    stripped from the scan_completed event payload. Each entry is a
+    JSON string of a paper_events row (EVENT_COLS order); the payload
+    is the data_json field, itself a JSON string that the multiset
+    dump canonicalises with sort_keys=True and separators=(',', ':'),
+    so re-serialising with the same settings reproduces the
+    pre-sector-cap string exactly."""
+    out = []
+    for entry in multi:
+        row = json.loads(entry)
+        if row[_EVENT_TYPE_IDX] == 'scan_completed':
+            payload = _strip_sector_cap_report_keys(
+                json.loads(row[_EVENT_DATA_JSON_IDX]))
+            row[_EVENT_DATA_JSON_IDX] = json.dumps(
+                payload, sort_keys=True, separators=(',', ':'))
+            entry = json.dumps(row, default=str)
+        out.append(entry)
+    return out
+
+
+def _strip_sector_cap_keys_from_golden(golden):
+    """Copy of a golden output dict with the sector-cap report keys
+    stripped from the report, the paper_scan_batches report_json
+    strings, and the scan_completed audit-event payloads. The
+    audit_events_stm_order list is returned unchanged: scope events
+    (including scan_completed) are spooled, not batched, so they
+    never appear in it."""
+    return {
+        'report': _strip_sector_cap_report_keys(golden['report']),
+        'tables': _strip_sector_cap_keys_from_tables(golden['tables']),
+        'audit_events_stm_order': golden['audit_events_stm_order'],
+        'audit_events_all': _strip_sector_cap_keys_from_multiset(
+            golden['audit_events_all']),
+    }
+
+
 class _BatchSpy:
     """Wrap db.batch: record every call's statements (for the golden's
     audit-event order and the batches-bounded test)."""
@@ -161,6 +248,39 @@ class _BatchSpy:
                 for i, row in enumerate(seq)]
 
 
+def _craft_qual_rows(sym, sessions, bench, strong_from):
+    """The crafted qualifying symbol's bars: returns = 1.5x benchmark
+    + drift, so beta ~1.5 and the momentum checks pass. `strong_from`
+    is the first session index with the stronger drift (the last 25
+    sessions of the fixture the rows were crafted for). It is a
+    parameter, not len(sessions) - 25, so extending the fixture by
+    one session replays the same rows for the first 300 sessions and
+    only the new session's bar is new (I23 rework: the next-morning
+    scan after a 16:05 run needs the 2026-11-20 bar)."""
+    import random as _random
+    rng = _random.Random(rmf.SEED + 4242)
+    price = 100.0
+    rows = []
+    for j, day in enumerate(sessions):
+        bret = bench[j] / bench[j - 1] - 1 if j else 0.0
+        if j >= strong_from:
+            # Last 25 sessions: a stronger drift so the 20-day
+            # return is robustly positive (the benchmark's own
+            # 20-day return is negative on this seed; a plain
+            # 1.5x + 0.2%/day drift leaves return20 at -0.07%).
+            r = 1.5 * bret + 0.008 + rng.gauss(0, 0.003)
+        else:
+            r = 1.5 * bret + 0.002 + rng.gauss(0, 0.006)
+        o = price * (1 + rng.gauss(0, 0.003))
+        c = max(0.01, o * (1 + r))
+        h = max(o, c) * 1.003
+        l = min(o, c) * 0.997
+        rows.append((sym, day, round(o, 2), round(h, 2), round(l, 2),
+                     round(c, 2), 200000, round(c * 200000, 2)))
+        price = c
+    return rows
+
+
 def build_golden_db(path):
     """Small deterministic fixture: 30 universe symbols x 300 sessions,
     one crafted qualifying symbol, one held strategy-7 position, one
@@ -180,27 +300,8 @@ def build_golden_db(path):
         bench = [r[0] for r in con.execute(
             'SELECT close FROM index_ohlcv ORDER BY trade_date')]
         assert len(bench) == len(sessions)
-        import random as _random
-        rng = _random.Random(rmf.SEED + 4242)
-        price = 100.0
-        rows = []
-        for j, day in enumerate(sessions):
-            bret = bench[j] / bench[j - 1] - 1 if j else 0.0
-            if j >= len(sessions) - 25:
-                # Last 25 sessions: a stronger drift so the 20-day
-                # return is robustly positive (the benchmark's own
-                # 20-day return is negative on this seed; a plain
-                # 1.5x + 0.2%/day drift leaves return20 at -0.07%).
-                r = 1.5 * bret + 0.008 + rng.gauss(0, 0.003)
-            else:
-                r = 1.5 * bret + 0.002 + rng.gauss(0, 0.006)
-            o = price * (1 + rng.gauss(0, 0.003))
-            c = max(0.01, o * (1 + r))
-            h = max(o, c) * 1.003
-            l = min(o, c) * 0.997
-            rows.append((qual, day, round(o, 2), round(h, 2), round(l, 2),
-                         round(c, 2), 200000, round(c * 200000, 2)))
-            price = c
+        rows = _craft_qual_rows(qual, sessions, bench,
+                                len(sessions) - 25)
         con.execute('DELETE FROM daily_ohlcv WHERE symbol=?', (qual,))
         con.executemany(
             'INSERT INTO daily_ohlcv(symbol,trade_date,open,high,low,'
@@ -255,6 +356,74 @@ def run_scan_golden(db):
     audit_seq = spy.audit_sequence()
     multi = _dump_audit_multiset(db, NS, T.date().isoformat())
     return report, tables, audit_seq, multi
+
+
+def _add_next_session_bars(db_path, ns):
+    """Simulate the 17:30 sync_history after a 16:05 scan: add the
+    2026-11-20 bars (one more session) to a 300-session golden DB.
+
+    The 29 ordinary symbols and the benchmark come from a throwaway
+    301-call build: gen_bars is prefix-identical, so the new bar is
+    the exact continuation of the fixture's price path. The qual
+    symbol's bar is crafted by replaying its loop with the same
+    strong-drift threshold, so its first 301 rows are unchanged and
+    only the new bar is new. (session_list returns about n+1 entries:
+    the Muhurat special session 2026-11-08 is appended to the weekday
+    walk, so the fixture's 300-call list has 301 entries and the
+    301-call list has 302 — and the first 301 of the 302-list are
+    exactly the fixture's sessions.) Returns the new session's date.
+    """
+    sessions302 = rmf.session_list('2026-11-20', 301)
+    sessions300 = rmf.session_list(TARGET, 300)
+    assert sessions302[:len(sessions300)] == sessions300, (
+        '302-session list does not extend the fixture sessions')
+    assert sessions302[-1] == '2026-11-20'
+    tmp = HERE / ('test_rendermem_ext_%s.sqlite' % uuid.uuid4().hex)
+    try:
+        syms = rmf.universe_symbols(30)
+        rmf.build_db(str(tmp), syms, 301, '2026-11-20', rmf.SEED, ns)
+        con = sqlite3.connect(str(tmp))
+        try:
+            bench302 = [r[0] for r in con.execute(
+                'SELECT close FROM index_ohlcv ORDER BY trade_date')]
+            assert len(bench302) == len(sessions302)
+            # SELECT * is table order (trade_date, symbol, ...).
+            rows302 = con.execute(
+                'SELECT * FROM daily_ohlcv WHERE trade_date=?',
+                ('2026-11-20',)).fetchall()
+            idx302 = con.execute(
+                'SELECT * FROM index_ohlcv WHERE trade_date=?',
+                ('2026-11-20',)).fetchall()
+        finally:
+            con.close()
+    finally:
+        tmp.unlink(missing_ok=True)
+        for suffix in ('-wal', '-shm', '-journal'):
+            Path(str(tmp) + suffix).unlink(missing_ok=True)
+    qual302 = _craft_qual_rows(
+        syms[0], sessions302, bench302,
+        len(sessions300) - 25)[len(sessions300)]
+    con = sqlite3.connect(str(db_path))
+    try:
+        for row in rows302:
+            if row[1] == syms[0]:
+                continue  # the qual bar is crafted below, not copied
+            con.execute(
+                'INSERT INTO daily_ohlcv VALUES(?,?,?,?,?,?,?,?,?,?)',
+                row)
+        con.execute(
+            'INSERT INTO daily_ohlcv(symbol,trade_date,open,high,low,'
+            'close,volume,turnover,source,loaded_at) '
+            'VALUES(?,?,?,?,?,?,?,?,\'RENDER_MEM_FIXTURE\','
+            '\'2026-11-20T00:00:00+05:30\')', qual302)
+        for row in idx302:
+            con.execute(
+                'INSERT INTO index_ohlcv VALUES(?,?,?,?,?,?,?,?,?,?)',
+                row)
+        con.commit()
+    finally:
+        con.close()
+    return '2026-11-20'
 
 
 class ChunkFrameTests(unittest.TestCase):
@@ -314,6 +483,9 @@ class ScanGolden(unittest.TestCase):
                'audit_events_stm_order': audit_seq,
                'audit_events_all': multi}
         if os.environ.get('RENDER_RECORD_GOLDEN') == '1':
+            # Records the full output, sector-cap keys included; the
+            # comparison below strips them from both sides, so a
+            # re-recorded fixture still compares clean.
             GOLDEN.parent.mkdir(parents=True, exist_ok=True)
             GOLDEN.write_text(json.dumps(got, sort_keys=True,
                                          separators=(',', ':')))
@@ -324,6 +496,8 @@ class ScanGolden(unittest.TestCase):
             return
         self.assertTrue(GOLDEN.exists(), 'golden file missing: %s' % GOLDEN)
         want = json.loads(GOLDEN.read_text())
+        got = _strip_sector_cap_keys_from_golden(got)
+        want = _strip_sector_cap_keys_from_golden(want)
         self.assertEqual(got['report'], want['report'], 'report differs')
         self.assertEqual(got['tables'], want['tables'], 'tables differ')
         self.assertEqual(got['audit_events_stm_order'],
@@ -331,6 +505,241 @@ class ScanGolden(unittest.TestCase):
                          'audit event order differs')
         self.assertEqual(got['audit_events_all'], want['audit_events_all'],
                          'audit event contents differ')
+
+
+class ScanAfterCutoff(unittest.TestCase):
+    """I23 rework (Grok review): a scan after the 16:00 completed-bar
+    cutoff must not move watermarks, and the next morning's scan must
+    still queue its signal. Runs on the 300-session golden fixture:
+    at 16:05 on 2026-11-20 the target bar (2026-11-20) is not loaded
+    yet, so every symbol with history misses it."""
+
+    def _watermarks(self, db):
+        rows = db.query(
+            'SELECT symbol, bar_date FROM paper_watermarks WHERE '
+            'namespace=?', (NS,))
+        return {r['symbol']: r['bar_date'] for r in rows}
+
+    def _cleanup(self, path):
+        path.unlink(missing_ok=True)
+        for suffix in ('-wal', '-shm', '-journal'):
+            Path(str(path) + suffix).unlink(missing_ok=True)
+
+    def test_scan_at_1605_moves_no_watermarks(self):
+        # The 16:05 regression: at 16:05 the scan targets 2026-11-20
+        # but the bars end 2026-11-19, so all 30 symbols with history
+        # miss the target. Watermarks must stay at 2026-11-18, the
+        # batch is 'partial', and one ERROR scan_partial_universe
+        # event names the condition. (Before the rework every
+        # watermark moved to 2026-11-20 and the next morning queued
+        # nothing.)
+        old_ns, old_now = e.NS, e.now
+        e.NS, e.now = NS, lambda: datetime(2026, 11, 20, 16, 5,
+                                           tzinfo=e.IST)
+        path = HERE / ('test_rendermem_1605_%s.sqlite'
+                       % uuid.uuid4().hex)
+        try:
+            build_golden_db(path)
+            db = e.DB(str(path))
+            try:
+                before = self._watermarks(db)
+                self.assertEqual(len(before), 30)
+                self.assertTrue(
+                    all(v == '2026-11-18' for v in before.values()),
+                    'fixture watermarks not at 2026-11-18')
+                report = e.scan(db, DummyApi())
+                self.assertEqual(report['signals_queued'], 0)
+                self.assertEqual(report['target_completed_bar'],
+                                 '2026-11-20')
+                self.assertEqual(self._watermarks(db), before,
+                                 'watermarks moved on a 16:05 scan')
+                batches = db.query(
+                    'SELECT * FROM paper_scan_batches WHERE namespace=?',
+                    (NS,))
+                self.assertEqual(len(batches), 1)
+                self.assertEqual(batches[0]['status'], 'partial')
+                events = db.query(
+                    'SELECT * FROM paper_events WHERE namespace=? AND '
+                    'event_type=?', (NS, 'scan_partial_universe'))
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]['severity'], 'ERROR')
+                data = json.loads(events[0]['data_json'])
+                self.assertEqual(data['reason'],
+                                 'majority_universe_skipped')
+                self.assertEqual(data['symbols_count'], 30)
+                self.assertEqual(data['universe_symbols'], 30)
+                self.assertEqual(data['target_completed_bar'], '2026-11-20')
+            finally:
+                db.close_helper()
+        finally:
+            e.NS, e.now = old_ns, old_now
+            self._cleanup(path)
+
+    def test_scan_next_morning_after_1605_still_signals(self):
+        # Golden fixture: the 16:05 scan queues nothing and moves no
+        # watermarks; after the 17:30 sync loads the 2026-11-20 bars,
+        # the next trading morning's scan still queues the one
+        # signal, and the batch row is upserted with the new report
+        # (its status stays 'partial': the 662 symbols with no bars
+        # are skipped on every scan). (2026-11-20
+        # is a Friday, so the next trading morning is Monday
+        # 2026-11-23 — Saturday 11-21 is not a session and the scan
+        # refuses it outright.)
+        old_ns, old_now = e.NS, e.now
+        path = HERE / ('test_rendermem_next_%s.sqlite'
+                       % uuid.uuid4().hex)
+        try:
+            build_golden_db(path)
+            db = e.DB(str(path))
+            try:
+                e.NS, e.now = NS, lambda: datetime(
+                    2026, 11, 20, 16, 5, tzinfo=e.IST)
+                report1605 = e.scan(db, DummyApi())
+                self.assertEqual(report1605['signals_queued'], 0)
+                _add_next_session_bars(path, NS)
+                e.now = lambda: datetime(2026, 11, 23, 8, 45,
+                                         tzinfo=e.IST)
+                report = e.scan(db, DummyApi())
+                self.assertEqual(report['signals_queued'], 1,
+                                 'next morning queued %d, want 1'
+                                 % report['signals_queued'])
+                self.assertEqual(report['target_completed_bar'],
+                                 '2026-11-20')
+                after = self._watermarks(db)
+                # 692: the morning scan moves every symbol's watermark
+                # to the target, including the 662 with no bars at all
+                # (the 16:05 guard only stops the move when most
+                # symbols WITH history miss the target bar).
+                self.assertEqual(len(after), 692)
+                self.assertTrue(
+                    all(v == '2026-11-20' for v in after.values()),
+                    'watermarks not at 2026-11-20 after the morning scan')
+                signals = db.query(
+                    'SELECT * FROM paper_signals WHERE namespace=?',
+                    (NS,))
+                self.assertEqual(len(signals), 1)
+                batches = db.query(
+                    'SELECT * FROM paper_scan_batches WHERE namespace=?',
+                    (NS,))
+                self.assertEqual(len(batches), 1,
+                                 'two batch rows for 2026-11-20')
+                self.assertEqual(batches[0]['status'], 'partial')
+            finally:
+                db.close_helper()
+        finally:
+            e.NS, e.now = old_ns, old_now
+            self._cleanup(path)
+
+    def test_scan_under_half_skipped_moves_watermarks(self):
+        # Under half missing, behaviour is unchanged: only 2 of 30
+        # symbols miss the target bar, so their watermarks still move
+        # to the target, the batch is still 'partial', and no
+        # scan_partial_universe event is raised. The qual symbol
+        # still queues its 1 signal.
+        old_ns, old_now = e.NS, e.now
+        e.NS, e.now = NS, lambda: T
+        path = HERE / ('test_rendermem_under_%s.sqlite'
+                       % uuid.uuid4().hex)
+        try:
+            build_golden_db(path)
+            syms = rmf.universe_symbols(30)
+            con = sqlite3.connect(str(path))
+            try:
+                con.execute(
+                    'DELETE FROM daily_ohlcv WHERE symbol IN (?, ?)'
+                    ' AND trade_date=?',
+                    (syms[3], syms[4], '2026-11-19'))
+                con.commit()
+            finally:
+                con.close()
+            db = e.DB(str(path))
+            try:
+                report = e.scan(db, DummyApi())
+                self.assertEqual(report['signals_queued'], 1)
+                after = self._watermarks(db)
+                self.assertEqual(after[syms[3]], '2026-11-19')
+                self.assertEqual(after[syms[4]], '2026-11-19')
+                batches = db.query(
+                    'SELECT * FROM paper_scan_batches WHERE namespace=?',
+                    (NS,))
+                self.assertEqual(len(batches), 1)
+                self.assertEqual(batches[0]['status'], 'partial')
+                events = db.query(
+                    'SELECT * FROM paper_events WHERE namespace=? AND '
+                    'event_type=?', (NS, 'scan_partial_universe'))
+                self.assertEqual(len(events), 0)
+            finally:
+                db.close_helper()
+        finally:
+            e.NS, e.now = old_ns, old_now
+            self._cleanup(path)
+
+    def test_scan_with_no_usable_data_moves_no_watermarks(self):
+        # S3 (Grok review): a scan whose history rows all fall on
+        # closed dates has no usable data (with_data is empty) — the
+        # watermark latch must treat it like majority-missing, or
+        # every skipped symbol's watermark would move to the target
+        # and the next scan would queue nothing. Build the golden
+        # DB, replace every daily_ohlcv row with one closed-date row
+        # per symbol (2026-11-10, a policy closed date), then scan
+        # at 10:00: watermarks stay at 2026-11-18, the batch is
+        # 'partial', and one ERROR scan_partial_universe event names
+        # the condition (counting the 692 skipped symbols against
+        # the 692-symbol universe).
+        old_ns, old_now = e.NS, e.now
+        e.NS, e.now = NS, lambda: T
+        path = HERE / ('test_rendermem_nodata_%s.sqlite'
+                       % uuid.uuid4().hex)
+        try:
+            build_golden_db(path)
+            syms = rmf.universe_symbols(30)
+            con = sqlite3.connect(str(path))
+            try:
+                con.execute('DELETE FROM daily_ohlcv')
+                con.executemany(
+                    'INSERT INTO daily_ohlcv(symbol,trade_date,open,'
+                    'high,low,close,volume,turnover,source,loaded_at) '
+                    'VALUES(?,?,100,100,100,100,1000,100000,'
+                    '\'RENDER_MEM_FIXTURE\','
+                    '\'2026-11-20T00:00:00+05:30\')',
+                    [(s, '2026-11-10') for s in syms])
+                con.commit()
+            finally:
+                con.close()
+            db = e.DB(str(path))
+            try:
+                before = self._watermarks(db)
+                self.assertEqual(len(before), 30)
+                self.assertTrue(
+                    all(v == '2026-11-18' for v in before.values()),
+                    'fixture watermarks not at 2026-11-18')
+                report = e.scan(db, DummyApi())
+                self.assertEqual(report['signals_queued'], 0)
+                self.assertEqual(report['target_completed_bar'],
+                                 '2026-11-19')
+                self.assertEqual(self._watermarks(db), before,
+                                 'watermarks moved on a no-data scan')
+                batches = db.query(
+                    'SELECT * FROM paper_scan_batches WHERE namespace=?',
+                    (NS,))
+                self.assertEqual(len(batches), 1)
+                self.assertEqual(batches[0]['status'], 'partial')
+                events = db.query(
+                    'SELECT * FROM paper_events WHERE namespace=? AND '
+                    'event_type=?', (NS, 'scan_partial_universe'))
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]['severity'], 'ERROR')
+                data = json.loads(events[0]['data_json'])
+                self.assertEqual(data['reason'],
+                                 'majority_universe_skipped')
+                self.assertEqual(data['symbols_count'], 692)
+                self.assertEqual(data['universe_symbols'], 692)
+                self.assertEqual(data['target_completed_bar'], '2026-11-19')
+            finally:
+                db.close_helper()
+        finally:
+            e.NS, e.now = old_ns, old_now
+            self._cleanup(path)
 
 
 class ScanMemory(unittest.TestCase):
@@ -455,7 +864,71 @@ class RerunIdempotent(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     e.scan(db, DummyApi())
                 db.batch = orig
-                report, tables, audit_seq, _multi = run_scan_golden(db)
+                report, tables, audit_seq, multi = run_scan_golden(db)
+            finally:
+                db.close_helper()
+        finally:
+            e.NS, e.now = old_ns, old_now
+            path.unlink(missing_ok=True)
+            for suffix in ('-wal', '-shm', '-journal'):
+                Path(str(path) + suffix).unlink(missing_ok=True)
+        got = _strip_sector_cap_keys_from_golden({
+            'report': report, 'tables': tables,
+            'audit_events_stm_order': audit_seq,
+            'audit_events_all': multi})
+        want = _strip_sector_cap_keys_from_golden(
+            json.loads(GOLDEN.read_text()))
+        self.assertEqual(got['report'], want['report'], 'report differs')
+        self.assertEqual(got['tables'], want['tables'], 'tables differ')
+        self.assertEqual(got['audit_events_stm_order'],
+                         want['audit_events_stm_order'],
+                         'audit event order differs')
+
+    def test_scan_rerun_after_signals_written_idempotent(self):
+        # I23 on Render (rework): let the FIRST batch that writes a
+        # signal commit, then abort on the next batch — the crash
+        # lands mid-scan, after the signals really exist in the DB.
+        # Re-run, and the day still has exactly one
+        # paper_scan_batches row and the same signal ids — no
+        # duplicate batch, no duplicate signals. The re-run report
+        # is asserted except signals_queued, which is legitimately
+        # 0 not 1 (the already-queued signal is skipped via the
+        # pending set), a pre-existing reporting quirk out of scope.
+        old_ns, old_now = e.NS, e.now
+        e.NS, e.now = NS, lambda: T
+        path = HERE / ('test_rendermem_rerun2_%s.sqlite' % uuid.uuid4().hex)
+        try:
+            build_golden_db(path)
+            db = e.DB(str(path))
+            try:
+                orig = db.batch
+
+                def aborting(stm):
+                    # I23 rework: let the signals batch COMMIT, then
+                    # abort on the very next batch, so the signals
+                    # really are in the DB when the crash lands. The
+                    # old abort fired BEFORE the signals batch, so
+                    # the crash-after-signals case was never tested.
+                    if aborting.done:
+                        return orig(stm)
+                    if any('INTO paper_signals' in sql for sql, _ in stm):
+                        res = orig(stm)
+                        aborting.armed = True
+                        return res
+                    if aborting.armed:
+                        aborting.done = True
+                        raise RuntimeError(
+                            'simulated_kill_after_signals')
+                    return orig(stm)
+
+                aborting.armed = False
+                aborting.done = False
+
+                db.batch = aborting
+                with self.assertRaises(RuntimeError):
+                    e.scan(db, DummyApi())
+                db.batch = orig
+                _report, tables, audit_seq, _multi = run_scan_golden(db)
             finally:
                 db.close_helper()
         finally:
@@ -464,10 +937,62 @@ class RerunIdempotent(unittest.TestCase):
             for suffix in ('-wal', '-shm', '-journal'):
                 Path(str(path) + suffix).unlink(missing_ok=True)
         want = json.loads(GOLDEN.read_text())
-        self.assertEqual(report, want['report'], 'report differs')
-        self.assertEqual(tables, want['tables'], 'tables differ')
-        self.assertEqual(audit_seq, want['audit_events_stm_order'],
-                         'audit event order differs')
+        batches = tables['paper_scan_batches']
+        self.assertEqual(len(batches), 1,
+                         're-run wrote a second scan batch row')
+        self.assertEqual(tables['paper_signals'],
+                         want['tables']['paper_signals'],
+                         'signals differ after re-run (duplicates?)')
+        # The re-run report legitimately differs: the already-queued
+        # signal is skipped (signals_queued 0, not 1), so the batch
+        # row's report_json differs too. Every other table must match
+        # the golden exactly, and the batch report must match except
+        # for signals_queued.
+        self.assertEqual(
+            {k: v for k, v in tables.items()
+             if k != 'paper_scan_batches'},
+            {k: v for k, v in want['tables'].items()
+             if k != 'paper_scan_batches'},
+            'tables differ')
+        self.assertEqual(batches[0][1], '2026-11-19')
+        self.assertEqual(batches[0][3], 'partial')
+        batch_report = json.loads(batches[0][4])
+        self.assertEqual(batch_report['signals_queued'], 0)
+        self.assertEqual(
+            _strip_sector_cap_report_keys(
+                {k: v for k, v in batch_report.items()
+                 if k != 'signals_queued'}),
+            _strip_sector_cap_report_keys(
+                {k: v for k, v in want['report'].items()
+                 if k != 'signals_queued'}),
+            'batch report differs beyond signals_queued')
+        # The audit sequence differs by exactly the one
+        # paper_order_queued event the re-run does not emit (the
+        # signal already exists); everything else must match. The
+        # event ids are position ordinals, so they are re-numbered
+        # after filtering — otherwise every event after the missing
+        # one shifts by one and the comparison fails on ids alone.
+        got_orders = [row for row in audit_seq
+                      if row[6] == 'paper_order_queued']
+        want_orders = [row for row in want['audit_events_stm_order']
+                       if row[6] == 'paper_order_queued']
+        self.assertEqual(len(got_orders), 0)
+        self.assertEqual(len(want_orders), 1)
+
+        def _renumber(seq):
+            out = []
+            for i, row in enumerate(seq):
+                row = list(row)
+                row[1] = 'E%d' % i
+                out.append(row)
+            return out
+
+        self.assertEqual(
+            _renumber([row for row in audit_seq
+                       if row[6] != 'paper_order_queued']),
+            _renumber([row for row in want['audit_events_stm_order']
+                       if row[6] != 'paper_order_queued']),
+            'audit event order differs')
 
 
 class SingleNode(unittest.TestCase):
