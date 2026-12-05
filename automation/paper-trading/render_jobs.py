@@ -170,6 +170,39 @@ def _next_attempt(store, namespace, job, session_day):
     return int(rows[0]['m']) + 1 if rows else 1
 
 
+def last_job_outcome(store, namespace, job, session_day):
+    """(status, attempt, last-start datetime) of this job's latest
+    attempt today, or None when it never started.
+
+    The scheduler uses it to space sync_history retries and cap
+    them (sync-partial brief Task 3): a 'partial'/'retry' sync is
+    retried at most once, at least 15 minutes after its last start.
+    Never raises: a missing row or an unparseable list means None,
+    not a made-up outcome."""
+    try:
+        row = _job_row(store, namespace, job, session_day)
+        if not row:
+            return None
+        try:
+            data = json.loads(row.get('result_json') or '{}')
+        except Exception:
+            data = {}
+        starts = [s for s in (data.get('starts') or [])
+                  if isinstance(s, (int, float))]
+        last_start = None
+        if starts:
+            from datetime import timezone
+            from zoneinfo import ZoneInfo
+            last_start = datetime.fromtimestamp(
+                max(starts), tz=timezone.utc).astimezone(
+                    ZoneInfo('Asia/Kolkata'))
+        return {'status': row.get('status'),
+                'attempt': int(row.get('attempt') or 0),
+                'last_start': last_start}
+    except Exception:
+        return None
+
+
 def run_job(store, namespace, job, session_day, owner_id, runner):
     """Run `job` once via `runner(job)` and record the attempt.
 
@@ -186,9 +219,18 @@ def run_job(store, namespace, job, session_day, owner_id, runner):
     (the child failed, e.g. the engine's adaptive-eod command
     exited 1), the attempt is recorded 'failed' with that exit code
     — not 'ok' — for the same reason. A result without an exit_code
-    (older runners) keeps the previous behaviour. The runner's
-    returned dict is never modified; the stored result_json merges
-    in this attempt's start (the breaker count).
+    (older runners) keeps the previous behaviour. When the runner
+    reports report_status 'partial' for sync_history (the engine
+    child's report said 'partial' on an exit 0 — e.g. a 0/N sync
+    on the budget reserve), the attempt is recorded 'partial'
+    with exit_code 0 and the report fields merged into result_json
+    (sync-partial brief Task 2, P5-01) — so the day is not counted
+    as done and one bounded evening retry stays possible. Other
+    jobs keep today's behaviour: a scan whose report says 'partial'
+    is still recorded 'ok' on exit 0, so the I23 scan retry is not
+    reopened. The runner's returned dict is never modified; the
+    stored result_json merges in this attempt's start (the breaker
+    count).
     """
     attempt = _next_attempt(store, namespace, job, session_day)
     claimed = int(time.time())
@@ -275,8 +317,11 @@ def run_job(store, namespace, job, session_day, owner_id, runner):
              json.dumps({**result, 'starts': starts}),
              namespace, job, session_day))
         return result
-    status = ('blocked' if isinstance(sim, str)
-              and sim.startswith('BLOCKED') else 'ok')
+    status = ('partial' if job == 'sync_history'
+              and isinstance(result, dict)
+              and result.get('report_status') == 'partial' else
+              ('blocked' if isinstance(sim, str)
+               and sim.startswith('BLOCKED') else 'ok'))
     store.execute(
         'UPDATE paper_job_runs SET status=?, finished_at=?, exit_code=?,'
         ' result_json=?'

@@ -110,6 +110,35 @@ def check_namespace():
     return True, ns
 
 
+def _latest_sync_history_run(store, namespace):
+    """The latest paper_runs row for kind='sync-history' in this
+    namespace ({status, details} or None).
+
+    The engine writes it (engine.sync_history, db.run) even when its
+    stdout report is too long for the 2000-char tail the supervisor
+    keeps, so a truncated tail must not hide a 0/N sync. Best-effort:
+    a missing table, a missing row or an unreadable store is None,
+    never a made-up row. The caller fails closed to 'partial' then."""
+    if store is None or not namespace:
+        return None
+    try:
+        rows = store.execute(
+            "SELECT status, details_json FROM paper_runs"
+            " WHERE namespace=? AND kind='sync-history'"
+            " ORDER BY id DESC LIMIT 1",
+            (namespace,))
+    except Exception:
+        return None
+    if not rows:
+        return None
+    details = {}
+    try:
+        details = json.loads(rows[0].get('details_json') or '{}')
+    except Exception:
+        details = {}
+    return {'status': rows[0].get('status'), 'details': details}
+
+
 def job_rss_cap_mb():
     """Per-job RSS cap in MB (env RENDER_JOB_RSS_CAP_MB, default 350)."""
     try:
@@ -463,6 +492,37 @@ class Supervisor:
                 if isinstance(sim, str) and sim.startswith('BLOCKED'):
                     res = dict(res)
                     res['simulation_status'] = sim
+                # P5-01 (sync-partial brief Task 2): a 'partial'
+                # report rides the same way, so run_job records
+                # 'partial' for sync_history instead of 'ok'.
+                if parsed.get('status') == 'partial':
+                    res = dict(res)
+                    res['report_status'] = 'partial'
+                    res['report'] = parsed
+            if job['name'] == 'sync_history' and \
+                    res.get('report_status') != 'partial' and \
+                    not (isinstance(parsed, dict)
+                         and parsed.get('status') == 'ok'):
+                # Stdout is truncated (the 692-symbol report is
+                # longer than the 2000-char tail) or unparseable:
+                # read the paper_runs row the engine already wrote
+                # instead of trusting exit 0 alone.
+                row = _latest_sync_history_run(
+                    getattr(self, 'store', None),
+                    getattr(self, 'namespace', None))
+                res = dict(res)
+                if row is not None and row.get('status') == 'partial':
+                    res['report_status'] = 'partial'
+                    res['report'] = row.get('details') or {}
+                elif row is not None and row.get('status') == 'ok':
+                    pass
+                else:
+                    # Neither stdout nor paper_runs says what the
+                    # sync did: fail closed to 'partial' (a hidden
+                    # 0/N is worse than one extra retry, and Task 3
+                    # caps attempts at two).
+                    res['report_status'] = 'partial'
+                    res['report_error'] = 'report_unreadable'
             return res
         return runner
 
@@ -513,6 +573,20 @@ class Supervisor:
                     sim = result.get('simulation_status')
                     if isinstance(sim, str) and sim.startswith('BLOCKED'):
                         status, error = 'blocked', sim
+                    elif job['name'] == 'sync_history' and \
+                            result.get('report_status') == 'partial':
+                        # P5-01: the child's report said 'partial'
+                        # on exit 0 — record 'partial' in
+                        # render_job_runs too, with the stop reason
+                        # as the error code, so /health.schedule
+                        # shows it and the day is not counted done.
+                        rep = result.get('report') or {}
+                        sync = rep.get('sync') or {}
+                        error = (sync.get('stopped')
+                                 or rep.get('benchmark_sync_error')
+                                 or result.get('report_error')
+                                 or 'partial_sync')
+                        status = 'partial'
         except Exception as ex:
             # Recorded in paper_job_runs; the next tick retries
             # in-window. A job exception never kills the scheduler
@@ -755,6 +829,37 @@ class Supervisor:
                     now.date().isoformat())
             except Exception:
                 last_scan_start = None
+        # Last sync_history attempt (sync-partial brief Task 3): the
+        # same spacing/attempt rules must apply on both the catch-up
+        # path and the normal due window, or a 'partial' sync would
+        # be re-offered on every tick until 18:00 and trip the
+        # breaker. Best-effort like the scan read above. Read it only
+        # when a sync could actually be offered — its slot has passed
+        # and the evening catch-up window (until 19:00) is still
+        # open. Reading it on every idle tick outside the window
+        # would defeat the 10-minute job-state cache (read budget).
+        last_sync_start = None
+        last_sync_outcome = None
+        sync_slot = None
+        sync_job = next((j for j in (sched or {}).get('jobs', [])
+                         if j.get('name') == 'sync_history'), None)
+        if sync_job is not None:
+            try:
+                sync_slot = rfs._slot_today(sync_job, now.date())
+            except Exception:
+                sync_slot = None
+        if ('sync_history' not in (completed or set())
+                and sync_slot is not None and sync_slot <= now
+                and now.time() < rfs.CATCH_UP_SYNC_HISTORY_UNTIL):
+            try:
+                last_sync_outcome = rj.last_job_outcome(
+                    self.store, self.namespace, 'sync_history',
+                    now.date().isoformat())
+                if last_sync_outcome is not None:
+                    last_sync_start = last_sync_outcome.get('last_start')
+            except Exception:
+                last_sync_start = None
+                last_sync_outcome = None
         # Startup catch-up first (full schedule, brief 23 Nov 2026):
         # a missed scan (before 15:00) or a missed EOD (after 16:10)
         # after a restart is a trading job and outranks housekeeping.
@@ -767,10 +872,20 @@ class Supervisor:
         due = []
         if completed is not None:
             try:
+                last_attempt = {}
+                if last_scan_start is not None:
+                    last_attempt['scan'] = last_scan_start
+                if last_sync_start is not None:
+                    last_attempt['sync_history'] = last_sync_start
+                last_outcome = {}
+                if last_sync_outcome is not None:
+                    last_outcome['sync_history'] = {
+                        'status': last_sync_outcome.get('status'),
+                        'attempt': last_sync_outcome.get('attempt')}
                 due = rfs.catch_up_due_jobs(
                     sched, now, completed, self.config,
-                    last_attempt={'scan': last_scan_start}
-                    if last_scan_start is not None else None)
+                    last_attempt=last_attempt or None,
+                    last_outcome=last_outcome or None)
             except Exception:
                 due = []
         # A job whose breaker is open is not started again today.
@@ -809,6 +924,20 @@ class Supervisor:
             if last_scan_start is not None and \
                     now - last_scan_start < timedelta(minutes=15):
                 due = [j for j in due if j['name'] != 'scan']
+        # Sync spacing (sync-partial brief Task 3): the same rule
+        # for a 'partial'/'retry' sync, on whichever path offered
+        # it — at most one retry, at least 15 minutes after the
+        # last attempt. Other outcomes (ok, failed, error) keep
+        # today's behaviour.
+        if any(j['name'] == 'sync_history' for j in due):
+            if last_sync_outcome is not None and \
+                    last_sync_outcome.get('status') in ('partial',
+                                                        'retry'):
+                if (last_sync_outcome.get('attempt') or 0) >= 2 or (
+                        last_sync_start is not None and
+                        now - last_sync_start < timedelta(minutes=15)):
+                    due = [j for j in due
+                           if j['name'] != 'sync_history']
         return due
 
     def _manage_jobs(self, now=None):
