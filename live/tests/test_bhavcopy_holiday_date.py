@@ -184,9 +184,12 @@ class HolidayDateTests(unittest.TestCase):
             p.write_text(text)
             rows, raw, form, source = bb.parse_official_file(p, '2023-08-15')
         got = {r['symbol']: r['series'] for r in rows}
-        self.assertEqual(got, {'AAA-EQ': 'EQ', 'BBB-BE': 'BE'})
+        # BE is kept with series BE; the archive key stays <BASE>-EQ by the
+        # PIT convention (pit_archive.canonical_symbol: archive and most
+        # paper tables use <BASE>-EQ even when the series column is BE/BZ).
+        self.assertEqual(got, {'AAA-EQ': 'EQ', 'BBB-EQ': 'BE'})
         closes = {r['symbol']: r['close'] for r in rows}
-        self.assertEqual(closes, {'AAA-EQ': 10.5, 'BBB-BE': 11.5})
+        self.assertEqual(closes, {'AAA-EQ': 10.5, 'BBB-EQ': 11.5})
 
     # --- Test 5: UDiFF and legacy fixtures unchanged ---
     def test_udiff_zip_same_rows_and_mismatch_as_before(self):
