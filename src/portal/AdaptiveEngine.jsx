@@ -114,7 +114,7 @@ export default function AdaptiveEngine() {
     </Section>
 
     <Section eyebrow={`Saved runs · as of ${history.data.asOf}`} title="Main 7 strategies — the comparison">
-      <p className="ad-muted">Gross closed-trade statistics from the saved research export. Costs excluded. Average holding period is “{NOT_AVAILABLE}” for all seven: the export does not record it.</p>
+      <p className="ad-muted">Gross closed-trade statistics from the saved research export. Costs excluded. Survivorship-biased (present-day universe). Average holding period is “{NOT_AVAILABLE}” for all seven: the export does not record it.</p>
       <SortTable caption="main seven strategies" rows={mains} rowKey={r => r.id} columns={[
         {key: 'id', title: 'Strategy', render: (v, r) => <span className="ad-strat"><i style={{background: STRATEGY_HUES[v - 1]}}/>{r.name}</span>},
         {key: 'trades', title: 'Closed trades', align: 'right', render: v => fmt(v, 0)},
