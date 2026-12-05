@@ -82,9 +82,22 @@ def assert_support_policy_lock(policy=None, lock=None):
     for k, sev in sevs.items():
         if sev in ('SEV1', 'SEV2') and thresh.get(k) is None:
             raise ValueError(f'null_sev1_or_sev2_threshold:{k}')
-    # Delivery rule (H5): Grok Bot chat only; no email, Slack, or external webhooks.
+    # Delivery rule (H5): Grok Bot chat only, except the one I22 channel
+    # the user chose on 5 Dec 2026 (i22_alert / i22_ntfy, backed by
+    # i22_alert.py over ntfy/Telegram). Email, Slack and arbitrary
+    # webhooks are still forbidden; allow_external_webhooks may be true
+    # only as the flag that the I22 module may post to ntfy/Telegram.
     deliv = p.get('delivery', {})
-    if deliv.get('channel') != 'grok_bot_chat_only' or deliv.get('allow_email') or deliv.get('allow_slack') or deliv.get('allow_external_webhooks'):
+    channel = deliv.get('channel')
+    if channel == 'grok_bot_chat_only':
+        if deliv.get('allow_email') or deliv.get('allow_slack') or deliv.get('allow_external_webhooks'):
+            raise ValueError('external_delivery_channel_forbidden_by_H5')
+    elif channel in ('i22_alert', 'i22_ntfy'):
+        if deliv.get('allow_email') or deliv.get('allow_slack'):
+            raise ValueError('external_delivery_channel_forbidden_by_H5')
+        if not isinstance(deliv.get('allow_external_webhooks'), bool):
+            raise ValueError('external_delivery_channel_forbidden_by_H5')
+    else:
         raise ValueError('external_delivery_channel_forbidden_by_H5')
     return p
 
@@ -200,7 +213,7 @@ EXTENDED_SUPPORT_SCHEMA = """CREATE TABLE IF NOT EXISTS support_episodes(namespa
 CREATE TABLE IF NOT EXISTS support_detector_runs(run_id TEXT PRIMARY KEY,namespace TEXT NOT NULL,session_day TEXT NOT NULL,ran_at TEXT NOT NULL,findings_evaluated INTEGER NOT NULL,findings_created INTEGER NOT NULL,details_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS support_exports(export_id TEXT PRIMARY KEY,namespace TEXT NOT NULL,session_day TEXT NOT NULL,exported_at TEXT NOT NULL,json_path TEXT NOT NULL,markdown_path TEXT,sha256_hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS support_heartbeats(heartbeat_id INTEGER PRIMARY KEY AUTOINCREMENT,namespace TEXT NOT NULL,session_day TEXT NOT NULL,heartbeat_at TEXT NOT NULL,source TEXT NOT NULL DEFAULT 'systemd_timer',status TEXT NOT NULL DEFAULT 'ok');
-CREATE TABLE IF NOT EXISTS support_approvals(batch_id TEXT PRIMARY KEY,session_day TEXT NOT NULL,decision TEXT NOT NULL CHECK(decision IN('APPROVE','DECLINE','HOLD')),approved_changes_json TEXT NOT NULL,commit_shas_json TEXT NOT NULL,subset_tree_sha TEXT,actor TEXT NOT NULL,chat_turn_verified INTEGER NOT NULL DEFAULT 1,recorded_at TEXT NOT NULL,voided INTEGER NOT NULL DEFAULT 0,void_reason TEXT);"""
+CREATE TABLE IF NOT EXISTS support_approvals(batch_id TEXT PRIMARY KEY,session_day TEXT NOT NULL,decision TEXT NOT NULL CHECK(decision IN('APPROVE','DECLINE','HOLD')),approved_changes_json TEXT NOT NULL,commit_shas_json TEXT NOT NULL,subset_tree_sha TEXT,actor TEXT NOT NULL,chat_turn_verified INTEGER NOT NULL DEFAULT 1,recorded_at TEXT NOT NULL,voided INTEGER NOT NULL DEFAULT 0,void_reason TEXT);\nCREATE TABLE IF NOT EXISTS support_alert_deliveries(id INTEGER PRIMARY KEY AUTOINCREMENT,namespace TEXT NOT NULL,dedupe_key TEXT NOT NULL,session_day TEXT NOT NULL,channel TEXT NOT NULL,delivered_at TEXT NOT NULL,finding_id TEXT NOT NULL,severity TEXT NOT NULL,status TEXT NOT NULL,error TEXT);"""
 
 
 ALLOWED_WRITE_TABLES = (
@@ -211,6 +224,7 @@ ALLOWED_WRITE_TABLES = (
     'support_exports',
     'support_heartbeats',
     'support_approvals',
+    'support_alert_deliveries',
 )
 
 
