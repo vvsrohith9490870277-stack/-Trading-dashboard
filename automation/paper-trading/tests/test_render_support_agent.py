@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -414,6 +415,190 @@ class SupervisorWiringTests(unittest.TestCase):
                              sm.default_state(enabled=True))
         finally:
             tmp.cleanup()
+
+
+class RecordingTransport:
+    """Fake I22 transport: records (channel, message, target) calls."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, channel, message, target):
+        self.calls.append((channel, message, dict(target)))
+        return True
+
+
+def _seed_dec4_0915_auth(store):
+    """4 Dec 2026 09:15 IST replay fixture (brief 5 Dec 2026, Task 2).
+
+    A clean morning except the auth circuit: scan on time, one monitor
+    check at 09:15, and one auth-circuit event at 09:14:30 with the
+    reason the fyers_auth_or_budget_block detector already knows
+    (auth_circuit_open_30min). No invented prices or fills.
+    """
+    _event(store, 'dec4-scan-start', 'scan_started',
+           '2026-12-04T08:45:00+05:30', day='2026-12-04')
+    _event(store, 'dec4-scan-done', 'scan_completed',
+           '2026-12-04T08:50:00+05:30', day='2026-12-04')
+    _event(store, 'dec4-mon-0915', 'monitor_completed',
+           '2026-12-04T09:15:00+05:30', day='2026-12-04')
+    _event(store, 'dec4-auth-1', 'auth_circuit_open',
+           '2026-12-04T09:14:30+05:30', day='2026-12-04',
+           data={'reason': 'auth_circuit_open_30min'})
+
+
+class Dec4ReplayTests(unittest.TestCase):
+    """4 Dec 09:15 replay: exactly one delivered SEV1 alert, even
+    across 140 repeated cycles / restarts (brief 5 Dec 2026)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = rs.SqliteStore(
+            os.path.join(self.tmp.name, 'store.sqlite'))
+        for stmt in PAPER_TABLES:
+            self.store.execute(stmt, ())
+        self.transport = RecordingTransport()
+        self.env_patch = unittest.mock.patch.dict(os.environ, {
+            'ALERT_CHANNEL': 'ntfy', 'NTFY_TOPIC': 'test-topic'})
+        self.env_patch.start()
+
+    def tearDown(self):
+        self.env_patch.stop()
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _agent(self):
+        return sar.Agent(self.store, NS, CONFIG,
+                         transport_fn=self.transport)
+
+    def _delivered(self):
+        return self.store.execute(
+            "SELECT * FROM support_alert_deliveries WHERE status='delivered'",
+            ())
+
+    def _auth_findings(self):
+        # Latest row per finding_id (support_findings is append-only,
+        # so raw rows include evidence/transition history).
+        adapter = sar.TursoAdapter(self.store)
+        return [(f['detector'], f['severity'], f['status'])
+                for f in sa.current_findings(adapter, NS, '2026-12-04')
+                if f['detector'] == 'fyers_auth_or_budget_block']
+
+    def test_dec4_0915_exactly_one_alert(self):
+        _seed_dec4_0915_auth(self.store)
+        agent = self._agent()
+        when = datetime(2026, 12, 4, 9, 15, tzinfo=IST)
+        state = agent.cycle(when)
+        self.assertIsNone(state['last_error'])
+        self.assertEqual(
+            self._auth_findings(),
+            [('fyers_auth_or_budget_block', 'SEV1', 'OPEN')])
+        self.assertEqual(len(self.transport.calls), 1)
+        self.assertEqual(len(self._delivered()), 1)
+        self.assertEqual(state['alerts_sent_total'], 1)
+        self.assertEqual(state['last_alert_at'], when.isoformat())
+        channel, message, target = self.transport.calls[0]
+        self.assertEqual(channel, 'ntfy')
+        self.assertEqual(target['topic'], 'test-topic')
+        self.assertIn('SEV1', message)
+        self.assertIn('fyers_auth_or_budget_block', message)
+        self.assertIn('2026-12-04', message)
+        # The finding is marked notified append-only (evidence row),
+        # never by an UPDATE of support_findings.
+        rows = self.store.execute(
+            'SELECT details_json FROM support_findings'
+            " WHERE detector='fyers_auth_or_budget_block'", ())
+        self.assertTrue(any(
+            'i22_notified_at' in json.loads(r['details_json'])
+            for r in rows))
+
+    def test_dec4_0915_140_repeats_and_fresh_agent_still_one(self):
+        _seed_dec4_0915_auth(self.store)
+        when = datetime(2026, 12, 4, 9, 15, tzinfo=IST)
+        agent = self._agent()
+        agent.cycle(when)
+        self.assertEqual(len(self._delivered()), 1)
+        # 140 more cycles, each with a fresh duplicate auth event
+        # (same reason, new event_id) — the crash loop of 4 Dec.
+        for i in range(140):
+            _event(self.store, f'dec4-auth-dup-{i}', 'auth_circuit_open',
+                   '2026-12-04T09:14:45+05:30', day='2026-12-04',
+                   data={'reason': 'auth_circuit_open_30min'})
+            agent.cycle(when)
+        self.assertEqual(len(self.transport.calls), 1)
+        self.assertEqual(len(self._delivered()), 1)
+        self.assertEqual(len(self._auth_findings()), 1)
+        # A fresh Agent object against the same store (a restart)
+        # still must not re-send.
+        fresh = self._agent()
+        fresh.cycle(when)
+        self.assertEqual(len(self.transport.calls), 1)
+        self.assertEqual(len(self._delivered()), 1)
+        self.assertEqual(fresh.alerts_sent_total, 0)
+
+
+class DeliveryWiringTests(unittest.TestCase):
+    """The Render cycle delivers, stays observation-only, and never
+    lets a delivery failure stop the worker."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = rs.SqliteStore(
+            os.path.join(self.tmp.name, 'store.sqlite'))
+        for stmt in PAPER_TABLES:
+            self.store.execute(stmt, ())
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_unconfigured_cycle_writes_findings_and_does_not_raise(self):
+        _seed_dec4_0915_auth(self.store)
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('ALERT_CHANNEL', None)
+            os.environ.pop('NTFY_TOPIC', None)
+            os.environ.pop('TELEGRAM_BOT_TOKEN', None)
+            agent = sar.Agent(self.store, NS, CONFIG,
+                              transport_fn=RecordingTransport())
+            state = agent.cycle(datetime(2026, 12, 4, 9, 15, tzinfo=IST))
+        self.assertIsNone(state['last_error'])
+        self.assertEqual(
+            state['last_findings_count'], 1)
+        self.assertEqual(state['alerts_sent_total'], 0)
+
+    def test_delivery_exception_is_swallowed_by_cycle(self):
+        _seed_dec4_0915_auth(self.store)
+
+        def _boom(channel, message, target):
+            raise RuntimeError('fake transport down')
+
+        with unittest.mock.patch.dict(os.environ, {
+                'ALERT_CHANNEL': 'ntfy', 'NTFY_TOPIC': 'test-topic'}):
+            agent = sar.Agent(self.store, NS, CONFIG, transport_fn=_boom)
+            state = agent.cycle(datetime(2026, 12, 4, 9, 15, tzinfo=IST))
+        # The cycle still completes and records the finding; the
+        # worker is untouched. The delivery error is recorded, not raised.
+        self.assertEqual(state['runs_total'], 1)
+        self.assertIsNotNone(state['last_error'])
+        rows = self.store.execute(
+            "SELECT * FROM support_alert_deliveries WHERE status='failed'",
+            ())
+        self.assertEqual(len(rows), 1)
+
+    def test_observation_only_stays_true_on_render_path(self):
+        _seed_dec4_0915_auth(self.store)
+        with unittest.mock.patch.dict(os.environ, {
+                'ALERT_CHANNEL': 'ntfy', 'NTFY_TOPIC': 'test-topic'}):
+            agent = self._agent_with_transport()
+            agent.cycle(datetime(2026, 12, 4, 9, 15, tzinfo=IST))
+        rows = self.store.execute(
+            'SELECT observation_only FROM support_findings', ())
+        self.assertTrue(rows)
+        self.assertTrue(all(r['observation_only'] == 1 for r in rows))
+
+    def _agent_with_transport(self):
+        return sar.Agent(self.store, NS, CONFIG,
+                         transport_fn=RecordingTransport())
 
 
 if __name__ == '__main__':
