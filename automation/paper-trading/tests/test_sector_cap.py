@@ -228,6 +228,61 @@ class SectorCapScanTests(unittest.TestCase):
         self.assertEqual(len(ev), 1)
         self.assertEqual(json.loads(ev[0]['data_json'])['reason'], 'sector_cap')
 
+    def test_missing_table_scan_still_queues_live_buys(self):
+        # Grok's reproduction (review 2026-12-05): paper_sector_cap_skips
+        # is missing on Render because the deploy never ran engine.init
+        # on the existing DB, and the skip-row insert shared the live
+        # batch — so a blocked BUY crashed the whole scan with
+        # RuntimeError SQLITE_ERROR and 0 BUYs queued. The scan must
+        # recreate the table (sc.ensure) and the live BUY still queues.
+        for sym in ('360ONE-EQ', 'AUBANK-EQ', 'AAVAS-EQ'):
+            self.insert_position(1, sym)
+        self.insert_position(2, 'ABB-EQ', qty=3250)
+        self.insert_position(3, 'AARTIDRUGS-EQ', qty=3250)
+        self.watermark(1, 'ABCAPITAL-EQ')
+        self.db.batch([('DROP TABLE paper_sector_cap_skips', ())])
+        # Simulate a fresh process (Render spawns a child per scan): the
+        # memoised ensure flag from an earlier scan in this test process
+        # must not survive the table being dropped, or ensure() would
+        # return early and the table would stay missing.
+        self.db._sector_cap_table_ensured = False
+        try:
+            r = self.run_scan(frame_for(['ABCAPITAL-EQ']), target_strategy=1)
+        finally:
+            # The scan's ensure() recreates the table; restore it anyway
+            # so later tests in this class see a normal DB.
+            self.db.batch([(sc.SCHEMA, ())])
+        self.assertEqual(r['sector_cap_skipped'], 1)
+        self.assertEqual(r['signals_queued'], 1)
+        self.assertEqual(len(self.live_buys('ABCAPITAL-EQ')), 1)
+        # The table was recreated and the skip row recorded.
+        self.assertEqual(len(self.skip_rows()), 1)
+        self.assertEqual(self.skip_rows()[0]['cap_detail'], 'sector_position_count')
+
+    def test_skip_write_failure_does_not_block_live_buys(self):
+        # Defence in depth: even if the skips table cannot be written at
+        # all (ensure disabled here to simulate the failure), a blocked
+        # BUY must not crash the scan and the live BUY is still queued.
+        # The audit event is still recorded; only the detail row is lost.
+        for sym in ('360ONE-EQ', 'AUBANK-EQ', 'AAVAS-EQ'):
+            self.insert_position(1, sym)
+        self.insert_position(2, 'ABB-EQ', qty=3250)
+        self.insert_position(3, 'AARTIDRUGS-EQ', qty=3250)
+        self.watermark(1, 'ABCAPITAL-EQ')
+        self.db.batch([('DROP TABLE paper_sector_cap_skips', ())])
+        try:
+            with patch.object(sc, 'ensure', lambda db: None):
+                r = self.run_scan(frame_for(['ABCAPITAL-EQ']), target_strategy=1)
+        finally:
+            self.db.batch([(sc.SCHEMA, ())])
+        self.assertEqual(r['sector_cap_skipped'], 1)
+        self.assertEqual(r['signals_queued'], 1)
+        self.assertEqual(len(self.live_buys('ABCAPITAL-EQ')), 1)
+        self.assertEqual(self.skip_rows(), [])
+        ev = self.db.query("SELECT data_json FROM paper_events WHERE namespace=? AND event_type='sector_cap_skipped'", (e.NS,))
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(json.loads(ev[0]['data_json'])['reason'], 'sector_cap')
+
     def test_share_cap_skips_buy_in_scan(self):
         # Financial Services 100k of a 400k book; a 50k BUY in sleeve 3
         # (no Financial Services there, so the count cap does not trigger)

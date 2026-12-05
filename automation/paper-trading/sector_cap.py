@@ -32,6 +32,27 @@ MAX_SHARE = float(_RULES['max_sector_share_of_deployed_capital'])
 if MAX_POSITIONS < 1 or not 0 < MAX_SHARE <= 1 or not _RULES.get('shadow') or _RULES.get('live'):
     raise SystemExit('SECTOR_CAP_RULE_SET_INVALID')
 
+# The skips table, identical to the CREATE TABLE in schema.sql (which
+# engine.init applies). Kept here so ensure() can create it on a DB whose
+# deploy never ran engine.init — the Render supervisor never runs init.
+SCHEMA = """CREATE TABLE IF NOT EXISTS paper_sector_cap_skips(namespace TEXT NOT NULL,signal_id TEXT NOT NULL,strategy INTEGER NOT NULL,symbol TEXT NOT NULL,sector TEXT NOT NULL,bar_date TEXT NOT NULL,reason TEXT NOT NULL,sector_positions INTEGER NOT NULL,sector_deployed_paise INTEGER NOT NULL,total_deployed_paise INTEGER NOT NULL,new_notional_paise INTEGER NOT NULL,cap_detail TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(namespace,signal_id))"""
+
+
+def ensure(db):
+    """Create the skips table once per database (per process). The table
+    is also created by engine.init (schema.sql), so this is a safety net
+    for code paths that run before any init — the Render supervisor never
+    runs engine init, so a deployed sector cap gets its table here, on
+    the first scan. Memoised on the db object: the table is
+    database-wide, not per-namespace. Mirrors untradeable.ensure."""
+    if getattr(db, '_sector_cap_table_ensured', False):
+        return
+    db.batch([(SCHEMA, ())])
+    try:
+        db._sector_cap_table_ensured = True
+    except Exception:
+        pass
+
 
 def sector_map():
     """db_symbol -> industry from universe.csv. Returns {} when the file is

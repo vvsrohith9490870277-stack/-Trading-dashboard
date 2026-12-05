@@ -938,7 +938,16 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  shadow_pending={(r['strategy'],r['symbol'],'SELL') for r in db.query("SELECT strategy,symbol FROM paper_shadow_signals WHERE namespace=? AND status='pending'",(NS,))}
  # Sector cap overlay (Decision 6), shadow only: sector map + open-book
  # state for the cap evaluation. Live signals are never blocked by the cap.
- sector_by_symbol=sc.sector_map();sector_state=sc.book_state(positions,sector_by_symbol);scan_sector_count={};scan_sector_notional={};sector_cap_skipped=0
+ # ensure() creates paper_sector_cap_skips if the deploy never ran
+ # engine.init on this DB (the Render supervisor never runs init); it is
+ # idempotent and memoised per process, like untradeable.ensure. A failed
+ # ensure must not break the scan either — the skip-row write below is
+ # best-effort, so a missing table can only lose the shadow detail row.
+ try:sc.ensure(db)
+ except Exception as ex:
+  try:log('sector_cap_ensure_failed',error=type(ex).__name__)
+  except Exception:pass
+ sector_by_symbol=sc.sector_map();sector_state=sc.book_state(positions,sector_by_symbol);scan_sector_count={};scan_sector_notional={};sector_cap_skipped=0;sector_cap_skip_stm=[]
  # Corporate actions recorded for this bar or earlier, grouped by symbol.
  # Indicator inputs are back-adjusted for them (F07) so a split or bonus
  # does not cause a false exit; the prefilter still sees raw prices and
@@ -1013,10 +1022,13 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
      # The live signal above is queued normally; a breach is recorded in
      # paper_sector_cap_skips + an audit event, never blocking live.
      # SELLs are never evaluated (the cap only limits new entries).
+     # The skip row is kept OUT of the live batch (sector_cap_skip_stm):
+     # a bad close is not evaluable (notional_paise returns None for it),
+     # and the row is written best-effort after the live batch flushes.
      if side=='BUY':
-      cap_result=sc.evaluate(strategy,sym,sc.notional_paise(float(x.close)),sector_by_symbol,sector_state,scan_sector_count,scan_sector_notional)
+      cap_result=sc.evaluate(strategy,sym,sc.notional_paise(x.close),sector_by_symbol,sector_state,scan_sector_count,scan_sector_notional)
       if cap_result['blocked']:
-       _stm_append(db,stm,('INSERT OR IGNORE INTO paper_sector_cap_skips(namespace,signal_id,strategy,symbol,sector,bar_date,reason,sector_positions,sector_deployed_paise,total_deployed_paise,new_notional_paise,cap_detail,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(NS,sid,strategy,sym,cap_result['sector'],bar,'sector_cap',cap_result['sector_positions'],cap_result['sector_deployed_paise'],cap_result['total_deployed_paise'],cap_result['new_notional_paise'],cap_result['detail'],t.isoformat())))
+       sector_cap_skip_stm.append(('INSERT OR IGNORE INTO paper_sector_cap_skips(namespace,signal_id,strategy,symbol,sector,bar_date,reason,sector_positions,sector_deployed_paise,total_deployed_paise,new_notional_paise,cap_detail,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(NS,sid,strategy,sym,cap_result['sector'],bar,'sector_cap',cap_result['sector_positions'],cap_result['sector_deployed_paise'],cap_result['total_deployed_paise'],cap_result['new_notional_paise'],cap_result['detail'],t.isoformat())))
        audit_events.append(al.event(sys.modules[__name__],'sector_cap_skipped',strategy=strategy,symbol=sym,signal_id=sid,bar_date=bar,reason='sector_cap',sector=cap_result['sector'],sector_positions=cap_result['sector_positions'],sector_deployed_paise=cap_result['sector_deployed_paise'],total_deployed_paise=cap_result['total_deployed_paise'],new_notional_paise=cap_result['new_notional_paise'],cap_detail=cap_result['detail']))
        sector_cap_skipped+=1
       elif cap_result['reason'] == 'ok':
@@ -1051,6 +1063,18 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
     _stm_append(db,stm,('UPDATE paper_watermarks SET bar_date=? WHERE namespace=? AND strategy=? AND symbol=?',(bar,NS,strategy,sym)))
   del raw_c,details_c,_audit_c,valid_c
  _flush_stm(db,stm)
+ # Sector cap skips are shadow-only: write them AFTER the live batch above
+ # has flushed, best-effort. If the table is missing (the deploy never ran
+ # engine.init and ensure() also failed) or the write fails for any other
+ # reason, the failure is logged and the scan continues — the live
+ # signals are already queued and the audit event (flushed later, from
+ # audit_events) still records the block. A lost row only loses detail.
+ if sector_cap_skip_stm:
+  try:_flush_stm(db,sector_cap_skip_stm)
+  except Exception as ex:
+   try:log('sector_cap_skip_write_failed',error=type(ex).__name__,rows=len(sector_cap_skip_stm))
+   except Exception:pass
+  finally:del sector_cap_skip_stm[:]
  # Defence in depth (I23 rework, Grok review): when most of the
  # symbols that have any history are missing the target bar — e.g. a
  # scan after the 16:00 completed-bar cutoff, when today's bar is not
