@@ -123,6 +123,93 @@ def _dump_audit_multiset(db, ns, session_day):
     return sorted(out)
 
 
+# The sector-cap overlay (Decision 6) adds two keys to the scan report:
+# 'sector_cap_skipped' and 'sector_cap_policy'. The golden fixture is
+# ~6 MB and cannot be pushed through the push tool (HTTP 413: request
+# body too large), so the fixture stays on the main version, which
+# predates those keys. The golden comparison therefore strips them
+# from both sides — the fresh scan output and the fixture (in case it
+# was ever re-recorded with them) — so the comparison stays
+# self-consistent either way. The keys themselves are covered by
+# tests/test_sector_cap.py, so no coverage is lost.
+SECTOR_CAP_REPORT_KEYS = ('sector_cap_skipped', 'sector_cap_policy')
+# paper_scan_batches columns: (namespace, bar_date, scanned_at, status,
+# report_json) — see schema.sql.
+_SCAN_BATCHES_REPORT_JSON_IDX = 4
+# paper_events row (EVENT_COLS order) field indices.
+_EVENT_TYPE_IDX = EVENT_COLS.index('event_type')
+_EVENT_DATA_JSON_IDX = EVENT_COLS.index('data_json')
+
+
+def _strip_sector_cap_report_keys(report):
+    """Copy of a scan report dict without the sector-cap keys."""
+    r = dict(report)
+    for k in SECTOR_CAP_REPORT_KEYS:
+        r.pop(k, None)
+    return r
+
+
+def _strip_sector_cap_keys_from_tables(tables):
+    """Copy of a golden tables dict with the sector-cap keys stripped
+    from the report_json string in paper_scan_batches rows. The
+    report_json is serialised by engine.js() (json.dumps with
+    default=str, allow_nan=False, default separators, insertion
+    order), so re-serialising with the same settings after dropping
+    the keys reproduces the pre-sector-cap string exactly."""
+    out = {}
+    for name, rows in tables.items():
+        if name != 'paper_scan_batches':
+            out[name] = rows
+            continue
+        new_rows = []
+        for row in rows:
+            row = list(row)
+            rj = _strip_sector_cap_report_keys(
+                json.loads(row[_SCAN_BATCHES_REPORT_JSON_IDX]))
+            row[_SCAN_BATCHES_REPORT_JSON_IDX] = json.dumps(
+                rj, default=str, allow_nan=False)
+            new_rows.append(row)
+        out[name] = new_rows
+    return out
+
+
+def _strip_sector_cap_keys_from_multiset(multi):
+    """Copy of a golden audit multiset with the sector-cap keys
+    stripped from the scan_completed event payload. Each entry is a
+    JSON string of a paper_events row (EVENT_COLS order); the payload
+    is the data_json field, itself a JSON string that the multiset
+    dump canonicalises with sort_keys=True and separators=(',', ':'),
+    so re-serialising with the same settings reproduces the
+    pre-sector-cap string exactly."""
+    out = []
+    for entry in multi:
+        row = json.loads(entry)
+        if row[_EVENT_TYPE_IDX] == 'scan_completed':
+            payload = _strip_sector_cap_report_keys(
+                json.loads(row[_EVENT_DATA_JSON_IDX]))
+            row[_EVENT_DATA_JSON_IDX] = json.dumps(
+                payload, sort_keys=True, separators=(',', ':'))
+            entry = json.dumps(row, default=str)
+        out.append(entry)
+    return out
+
+
+def _strip_sector_cap_keys_from_golden(golden):
+    """Copy of a golden output dict with the sector-cap report keys
+    stripped from the report, the paper_scan_batches report_json
+    strings, and the scan_completed audit-event payloads. The
+    audit_events_stm_order list is returned unchanged: scope events
+    (including scan_completed) are spooled, not batched, so they
+    never appear in it."""
+    return {
+        'report': _strip_sector_cap_report_keys(golden['report']),
+        'tables': _strip_sector_cap_keys_from_tables(golden['tables']),
+        'audit_events_stm_order': golden['audit_events_stm_order'],
+        'audit_events_all': _strip_sector_cap_keys_from_multiset(
+            golden['audit_events_all']),
+    }
+
+
 class _BatchSpy:
     """Wrap db.batch: record every call's statements (for the golden's
     audit-event order and the batches-bounded test)."""
@@ -396,6 +483,9 @@ class ScanGolden(unittest.TestCase):
                'audit_events_stm_order': audit_seq,
                'audit_events_all': multi}
         if os.environ.get('RENDER_RECORD_GOLDEN') == '1':
+            # Records the full output, sector-cap keys included; the
+            # comparison below strips them from both sides, so a
+            # re-recorded fixture still compares clean.
             GOLDEN.parent.mkdir(parents=True, exist_ok=True)
             GOLDEN.write_text(json.dumps(got, sort_keys=True,
                                          separators=(',', ':')))
@@ -406,6 +496,8 @@ class ScanGolden(unittest.TestCase):
             return
         self.assertTrue(GOLDEN.exists(), 'golden file missing: %s' % GOLDEN)
         want = json.loads(GOLDEN.read_text())
+        got = _strip_sector_cap_keys_from_golden(got)
+        want = _strip_sector_cap_keys_from_golden(want)
         self.assertEqual(got['report'], want['report'], 'report differs')
         self.assertEqual(got['tables'], want['tables'], 'tables differ')
         self.assertEqual(got['audit_events_stm_order'],
@@ -772,7 +864,7 @@ class RerunIdempotent(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     e.scan(db, DummyApi())
                 db.batch = orig
-                report, tables, audit_seq, _multi = run_scan_golden(db)
+                report, tables, audit_seq, multi = run_scan_golden(db)
             finally:
                 db.close_helper()
         finally:
@@ -780,10 +872,16 @@ class RerunIdempotent(unittest.TestCase):
             path.unlink(missing_ok=True)
             for suffix in ('-wal', '-shm', '-journal'):
                 Path(str(path) + suffix).unlink(missing_ok=True)
-        want = json.loads(GOLDEN.read_text())
-        self.assertEqual(report, want['report'], 'report differs')
-        self.assertEqual(tables, want['tables'], 'tables differ')
-        self.assertEqual(audit_seq, want['audit_events_stm_order'],
+        got = _strip_sector_cap_keys_from_golden({
+            'report': report, 'tables': tables,
+            'audit_events_stm_order': audit_seq,
+            'audit_events_all': multi})
+        want = _strip_sector_cap_keys_from_golden(
+            json.loads(GOLDEN.read_text()))
+        self.assertEqual(got['report'], want['report'], 'report differs')
+        self.assertEqual(got['tables'], want['tables'], 'tables differ')
+        self.assertEqual(got['audit_events_stm_order'],
+                         want['audit_events_stm_order'],
                          'audit event order differs')
 
     def test_scan_rerun_after_signals_written_idempotent(self):
@@ -861,10 +959,12 @@ class RerunIdempotent(unittest.TestCase):
         batch_report = json.loads(batches[0][4])
         self.assertEqual(batch_report['signals_queued'], 0)
         self.assertEqual(
-            {k: v for k, v in batch_report.items()
-             if k != 'signals_queued'},
-            {k: v for k, v in want['report'].items()
-             if k != 'signals_queued'},
+            _strip_sector_cap_report_keys(
+                {k: v for k, v in batch_report.items()
+                 if k != 'signals_queued'}),
+            _strip_sector_cap_report_keys(
+                {k: v for k, v in want['report'].items()
+                 if k != 'signals_queued'}),
             'batch report differs beyond signals_queued')
         # The audit sequence differs by exactly the one
         # paper_order_queued event the re-run does not emit (the
