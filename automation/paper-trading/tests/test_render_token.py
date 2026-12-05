@@ -198,6 +198,28 @@ class EngineIntegrationTests(unittest.TestCase):
             toks = TokenStore(store, enc_key=key)
             self.assertTrue(toks.get_circuit()['open'])
 
+
+    def test_open_circuit_does_not_block_quotes_when_stored_token_exists(self):
+        # The persisted auth circuit must block a new TOTP/login, but
+        # must not block MarketData.get when a same-day stored access
+        # token is already present.
+        import engine as e
+        _, store, key, env = self._engine_with_store(
+            token={'access_token': 'AT-STORED', 'refresh_token': 'RT-STORED'})
+        # `at` must be within the 30-minute window of e.now().
+        TokenStore(store, enc_key=key).put_circuit(True, e.now().isoformat())
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertTrue(e._circuit_open())
+            md = e.MarketData()
+            self.assertEqual(md.env.get('FYERS_ACCESS_TOKEN'), 'AT-STORED')
+            with mock.patch.object(e.MarketData, 'refresh') as refresh_spy:
+                with mock.patch.object(e.requests, 'get') as get_spy:
+                    get_spy.return_value = FakeResp({'s': 'ok', 'd': []})
+                    out = md.get('quotes', {'symbols': 'NSE:RELIANCE-EQ'})
+            self.assertEqual(out, {'s': 'ok', 'd': []})
+            refresh_spy.assert_not_called()
+            get_spy.assert_called_once()
+
     def test_login_not_allowed_in_trial_no_refresh(self):
         import engine as e
         _, store, key, env = self._engine_with_store(token=None, env_extra={

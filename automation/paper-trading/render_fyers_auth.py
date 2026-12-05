@@ -51,6 +51,10 @@ REFRESH_AT = dtime(8, 30)
 REFRESH_WINDOW_END = dtime(9, 5)
 # Auth/lockout circuit: how long a failed login blocks further attempts.
 CIRCUIT_OPEN_SECONDS = 1800
+# A Fyers send_otp HTTP 429 is a rate limit: 30 minutes is shorter than
+# a typical Render free-tier sleep/wake cycle, so the cooldown is
+# persisted and lasts 6 hours (long enough to cover every morning wake).
+OTP_RATE_LIMIT_COOLDOWN_SECONDS = 6 * 3600
 # At most this many login attempts in any rolling hour.
 MAX_ATTEMPTS_PER_HOUR = 3
 # On-demand refreshes (from get_access_token) are throttled to at most
@@ -161,6 +165,7 @@ class FyersTokenManager:
         self._circuit_open_until = None
         self._last_attempt_at = None
         self._last_success_date = None
+        self._load_persisted_circuit()
 
     # -- configuration -----------------------------------------------
     def credentials_present(self):
@@ -187,9 +192,48 @@ class FyersTokenManager:
         return (self._circuit_open_until is not None
                 and now < self._circuit_open_until)
 
-    def _open_circuit(self, now):
-        self._circuit_open_until = now + timedelta(
-            seconds=CIRCUIT_OPEN_SECONDS)
+    def _open_circuit(self, now, seconds=None):
+        seconds = CIRCUIT_OPEN_SECONDS if seconds is None else seconds
+        self._circuit_open_until = now + timedelta(seconds=seconds)
+        self._persist_circuit(True)
+
+    def _close_circuit(self):
+        self._circuit_open_until = None
+        self._persist_circuit(False)
+
+    def _load_persisted_circuit(self):
+        """Restore a still-open cooldown after a process restart."""
+        if (self._token_store is None
+                or not hasattr(self._token_store, 'get_circuit')):
+            return
+        try:
+            c = self._token_store.get_circuit() or {}
+        except Exception:
+            return
+        if not c.get('open'):
+            return
+        until = (self._parse_issued_at(c.get('until'))
+                 if c.get('until') else None)
+        if until is None:
+            at = self._parse_issued_at(c.get('at'))
+            if at is None:
+                return
+            until = at + timedelta(seconds=CIRCUIT_OPEN_SECONDS)
+        if self._now_fn() < until:
+            self._circuit_open_until = until
+
+    def _persist_circuit(self, is_open):
+        if (self._token_store is None
+                or not hasattr(self._token_store, 'put_circuit')):
+            return
+        try:
+            until = (self._circuit_open_until.isoformat()
+                     if is_open and self._circuit_open_until is not None
+                     else None)
+            at = self._now_fn().isoformat()
+            self._token_store.put_circuit(bool(is_open), at=at, until=until)
+        except Exception:
+            return
 
     def _prune_attempts(self, now):
         hour_ago = now - timedelta(hours=1)
@@ -248,6 +292,10 @@ class FyersTokenManager:
             token = self._cached_token(now)
             if token:
                 return token
+            stored = self._same_day_store_token(now)
+            if stored:
+                self._accept_store_token(stored)
+                return self._token
             if self._circuit_open(now):
                 return None
             self._prune_attempts(now)
@@ -312,7 +360,7 @@ class FyersTokenManager:
                 self._last_success_date = self._obtained_at.date()
                 if result.get('refresh_token'):
                     self._refresh_token = result['refresh_token']
-                self._circuit_open_until = None
+                self._close_circuit()
                 self._last_error_code = None
                 self._last_error_detail = None
                 self._persist_token(result)
@@ -320,7 +368,12 @@ class FyersTokenManager:
             self._last_error_code = error_code
             self._last_error_detail = error_detail
             if error_code in AUTH_ERROR_CODES:
-                self._open_circuit(self._now_fn())
+                seconds = CIRCUIT_OPEN_SECONDS
+                if (error_code == 'send_otp_failed'
+                        and isinstance(error_detail, dict)
+                        and error_detail.get('http_status') == 429):
+                    seconds = OTP_RATE_LIMIT_COOLDOWN_SECONDS
+                self._open_circuit(self._now_fn(), seconds=seconds)
             return None
 
     def _attempt_login(self, creds, session):

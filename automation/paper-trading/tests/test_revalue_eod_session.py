@@ -130,6 +130,27 @@ class RevalueEodSessionTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self._eod_rows(), [])
 
+    def test_replace_complete_without_historical_is_rejected(self):
+        day = self._expected()
+        self._seed_snapshot(day)
+        before = self._eod_rows()
+        r = self._run('--session', day, '--replace-complete')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = self._out(r)
+        self.assertEqual(out['status'], 'replace_complete_needs_historical', out)
+        self.assertFalse(out['written'])
+        self.assertEqual(self._eod_rows(), before)
+
+    def test_scheduled_job_does_not_pass_replace_complete(self):
+        # The 18:00 Render job is still bare `revalue-eod`; a complete snapshot is a no-op.
+        sched = json.loads((ROOT / 'render_schedule.json').read_text())
+        job = {j['name']: j for j in sched['jobs']}['revalue']
+        self.assertEqual(job['command'], 'revalue-eod')
+        self.assertNotIn('--replace-complete', job.get('args') or [])
+        self.assertNotIn('--historical', job.get('args') or [])
+        self.assertNotIn('--dry-run', job.get('args') or [])
+
+
 
 if __name__ == '__main__':
     unittest.main()

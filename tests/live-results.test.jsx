@@ -1,4 +1,4 @@
-import React from 'react';import {it,expect,vi,afterEach} from 'vitest';import {render,screen,fireEvent,cleanup,waitFor} from '@testing-library/react';import LiveResults,{LiveStrategies,PnlLines,AdaptiveTracksView} from '../src/LiveResults';import {readAdaptiveSummary} from '../server/automation-read.mjs';
+import React from 'react';import {it,expect,vi,afterEach} from 'vitest';import {render,screen,fireEvent,cleanup,waitFor} from '@testing-library/react';import LiveResults,{LiveStrategies,PnlLines,AdaptiveTracksView,eodStatusLabel} from '../src/LiveResults';import {readAdaptiveSummary} from '../server/automation-read.mjs';
 afterEach(()=>{cleanup();vi.unstubAllGlobals();window.history.replaceState(null,'','#results');});
 const empty={gross_total_paise:0,net_total_accrued_paise:0,accrued_cost_paise:0,open_positions:0,closed_trades:0,fills:0,win_rate:null};
 const fixture={available:true,readAt:'2026-11-07T07:30:00Z',totals:empty,ledger_reconciled:true,eods:[],strategies:Array.from({length:7},(_,i)=>({strategy:i+1,...empty})),cohorts:['single','exactly_2','exactly_3','4_plus','unavailable'].map(cohort=>({cohort,...empty})),charge_breakdown_paise:{brokerage:0,stt:0,dp:0,gst:0},policy:{version:'test policy',effective_from:'2026-11-07',valid_through:'2026-12-31',rates:{brokerage:'Estimated Standard delivery'},assumptions:['Test-only policy fixture']},weekly:{gross_paise:null,net_paise:null,week_start:'2026-11-02',through:null,reason:'Awaiting complete verified daily baselines.'}};
@@ -50,4 +50,16 @@ it('adaptive Tracks A/B/C tab renders status, gate evaluations, hash-chained log
  const summary=await readAdaptiveSummary(async()=>[]);
  expect(summary.observation_only).toBe(true);
  expect(summary.max_concurrent_challengers_track_b).toBe(3);
+});
+
+it('daily row names a feed outage and a missing prior EOD instead of a blank incomplete label',async()=>{
+  const incomplete={...fixture,eods:[{day:'2026-12-01',as_of:'2026-12-01T16:11:06+05:30',gross_total_paise:425358,net_total_accrued_paise:269396,daily_gross_paise:null,daily_net_accrued_paise:null,closing_valuation_complete:false,daily_baseline_known:false,revaluation:false,mark_basis:null,official_close_status:'unavailable',official_close_reason:'official_close_http_404',daily_baseline_day:'2026-11-27',performance:null}],weekly:{...fixture.weekly,reason:'Awaiting complete, verified daily baselines and closing marks.'}};
+  expect(eodStatusLabel(incomplete.eods[0])).toBe('Feed outage – no official close; Missing EOD after 2026-11-27');
+  vi.stubGlobal('fetch',vi.fn(async u=>({ok:true,json:async()=>String(u).includes('view=scan')?scan:incomplete})));
+  window.history.replaceState(null,'','#results?tab=daily');
+  render(<LiveResults refreshKey={0}/>);
+  fireEvent.click(await screen.findByRole('tab',{name:'Daily & weekly'}));
+  expect(await screen.findByText('2026-12-01')).toBeInTheDocument();
+  expect(screen.getByText('Feed outage – no official close; Missing EOD after 2026-11-27')).toBeInTheDocument();
+  expect(screen.queryByText('Incomplete marks / baseline')).toBeNull();
 });

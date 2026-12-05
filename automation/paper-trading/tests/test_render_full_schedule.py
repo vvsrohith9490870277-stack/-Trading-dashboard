@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
+import audit as al
 import render_app as ra
 import render_full_schedule as rfs
 import render_health as rh
@@ -161,10 +162,92 @@ class CatchUpTests(unittest.TestCase):
             self.sched, _at(FRI, 10, 0), set(), self.cfg)
         self.assertEqual([j['name'] for j in due], ['scan'])
 
-    def test_scan_not_caught_up_after_1500(self):
+    def test_scan_caught_up_at_1510(self):
+        # I23 on Render: the missed scan still retries at 15:10 —
+        # the old 15:00 cutoff quietly gave up mid-afternoon.
         due = rfs.catch_up_due_jobs(
-            self.sched, _at(FRI, 15, 30), set(), self.cfg)
+            self.sched, _at(FRI, 15, 10), set(), self.cfg)
+        self.assertEqual([j['name'] for j in due], ['scan'])
+
+    def test_scan_not_caught_up_at_1625(self):
+        # I23 on Render: after the EOD deadline (16:20) the scan is
+        # not caught up — only the EOD is (it is after 16:10).
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 16, 25), set(), self.cfg)
+        self.assertEqual([j['name'] for j in due], ['eod'])
+
+    def test_scan_not_caught_up_on_holiday_at_1510(self):
+        # A holiday is a holiday even at 15:10, inside the retry
+        # window: no catch-up scan.
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(HOL, 15, 10), set(), self.cfg)
         self.assertEqual(due, [])
+
+    def test_scan_catch_up_deadline_uses_config_scan_retry_until(self):
+        # I23 rework (Grok review): the deadline is config
+        # scan_retry_until, not the EOD 16:20 — a 15:00 value stops
+        # the retry at 15:10, and a missing value falls back to
+        # 15:30 (so 15:10 still retries).
+        cfg = _config()
+        cfg['scan_retry_until'] = '15:00'
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 15, 10), set(), cfg)
+        self.assertEqual(due, [])
+        cfg = _config()
+        del cfg['scan_retry_until']
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 15, 10), set(), cfg)
+        self.assertEqual([j['name'] for j in due], ['scan'])
+
+    def test_scan_not_caught_up_at_1605(self):
+        # I23 rework regression (Grok review): at 16:05 — after the
+        # 15:30 retry deadline and after the 16:00 completed-bar
+        # cutoff — no scan is offered. The old 16:20 deadline let
+        # the scan run here, when today's bar is not loaded yet, so
+        # every symbol was skipped and all watermarks moved.
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 16, 5), set(), self.cfg)
+        self.assertEqual(due, [])
+
+    def test_scan_retry_deadline_reader(self):
+        # scan_retry_until "15:30" from the config; a missing or
+        # unparsable value fails closed to 15:30, never to 16:20.
+        self.assertEqual(
+            rfs.scan_retry_deadline(self.cfg).strftime('%H:%M'),
+            '15:30')
+        cfg = _config()
+        cfg['scan_retry_until'] = '14:00'
+        self.assertEqual(
+            rfs.scan_retry_deadline(cfg).strftime('%H:%M'), '14:00')
+        cfg = _config()
+        del cfg['scan_retry_until']
+        self.assertEqual(
+            rfs.scan_retry_deadline(cfg).strftime('%H:%M'), '15:30')
+        cfg = _config()
+        cfg['scan_retry_until'] = 'not-a-time'
+        self.assertEqual(
+            rfs.scan_retry_deadline(cfg).strftime('%H:%M'), '15:30')
+
+    def test_scan_catch_up_spacing_blocks_retry_within_15_minutes(self):
+        # I23 on Render: a scan attempt 10 minutes ago is too soon
+        # — retries are spaced at least 15 minutes apart.
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 10, 10), set(), self.cfg,
+            last_attempt={'scan': _at(FRI, 10, 0)})
+        self.assertEqual(due, [])
+
+    def test_scan_catch_up_spacing_allows_retry_at_15_minutes(self):
+        # Exactly 15 minutes after the last attempt, the retry is due.
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 10, 15), set(), self.cfg,
+            last_attempt={'scan': _at(FRI, 10, 0)})
+        self.assertEqual([j['name'] for j in due], ['scan'])
+
+    def test_scan_catch_up_spacing_allows_retry_after_15_minutes(self):
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 10, 16), set(), self.cfg,
+            last_attempt={'scan': _at(FRI, 10, 0)})
+        self.assertEqual([j['name'] for j in due], ['scan'])
 
     def test_scan_not_caught_up_before_slot(self):
         due = rfs.catch_up_due_jobs(
@@ -177,6 +260,9 @@ class CatchUpTests(unittest.TestCase):
         self.assertEqual([j['name'] for j in due], ['eod'])
 
     def test_eod_not_caught_up_before_1610(self):
+        # I23 rework: at 16:00 neither job is caught up — the scan
+        # retry deadline (15:30) has passed and the EOD (16:10) has
+        # not arrived yet.
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 16, 0), set(), self.cfg)
         self.assertEqual(due, [])
@@ -198,6 +284,43 @@ class CatchUpTests(unittest.TestCase):
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 18, 30), set(), self.cfg)
         self.assertEqual([j['name'] for j in due], ['eod'])
+
+
+class ScanRetryConfigTests(unittest.TestCase):
+    def test_validate_scan_retry_config_ok(self):
+        deadline, cutoff = rfs.validate_scan_retry_config(_config())
+        self.assertEqual(deadline.strftime('%H:%M'), '15:30')
+        self.assertEqual(cutoff.strftime('%H:%M'), '16:00')
+
+    def test_validate_scan_retry_config_missing_key_ok(self):
+        cfg = _config()
+        del cfg['scan_retry_until']
+        deadline, cutoff = rfs.validate_scan_retry_config(cfg)
+        self.assertEqual(deadline.strftime('%H:%M'), '15:30')
+        self.assertEqual(cutoff.strftime('%H:%M'), '16:00')
+
+    def test_validate_scan_retry_config_at_cutoff_fails(self):
+        # A deadline AT the 16:00 cutoff is a scan that targets a
+        # bar that cannot be loaded yet — the supervisor must refuse
+        # to start, with a clear error.
+        cfg = _config()
+        cfg['scan_retry_until'] = '16:00'
+        with self.assertRaisesRegex(
+                ValueError, 'must be before completed_bar_cutoff'):
+            rfs.validate_scan_retry_config(cfg)
+
+    def test_validate_scan_retry_config_after_cutoff_fails(self):
+        cfg = _config()
+        cfg['scan_retry_until'] = '16:20'
+        with self.assertRaisesRegex(
+                ValueError, 'must be before completed_bar_cutoff'):
+            rfs.validate_scan_retry_config(cfg)
+
+    def test_validate_scan_retry_config_unparsable_fails(self):
+        cfg = _config()
+        cfg['scan_retry_until'] = 'half past three'
+        with self.assertRaisesRegex(ValueError, 'not an "HH:MM"'):
+            rfs.validate_scan_retry_config(cfg)
 
 
 class _SupervisorMixin:
@@ -297,6 +420,353 @@ class SchedulerTests(_SupervisorMixin, unittest.TestCase):
             ('paper_v2', 'scan', '2026-11-20'))
         self.assertEqual(len(row), 1)
         self.assertEqual(row[0]['status'], 'ok')
+
+    def _seed_scan_attempts(self, starts, status='error'):
+        """Seed one paper_job_runs row for scan/2026-11-20 whose
+        result_json 'starts' are the given aware datetimes (a failed
+        attempt the supervisor can retry)."""
+        unix = [int(s.timestamp()) for s in starts]
+        self.store.execute(
+            'INSERT INTO paper_job_runs(namespace, job, session_day,'
+            ' attempt, status, owner_id, claimed_unix,'
+            ' lease_until_unix, started_at, result_json)'
+            ' VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ('paper_v2', 'scan', '2026-11-20', len(unix), status,
+             'render:h:1:1', unix[-1], unix[-1] + 90,
+             datetime.fromtimestamp(unix[-1], tz=timezone.utc).strftime(
+                 '%Y-%m-%dT%H:%M:%S'),
+             json.dumps({'starts': unix})))
+
+    def _events_table(self):
+        self.store.execute_many([(s, ()) for s in al.SCHEMA.split(';')
+                                 if s.strip()])
+
+    def _set_budget_used(self, sup, used):
+        cache = rh.new_health_cache()
+        fields = dict(cache['fields'])
+        fields['fyers_budget_day_used'] = used
+        cache['fields'] = fields
+        cache['ok'] = True
+        sup._health_cache = cache
+
+    def test_restart_catch_up_scan_skipped_when_lease_held_by_other(self):
+        # I23 on Render: a restart at 10:00 with the lease held by
+        # the other runner does not run the catch-up scan — the lease
+        # guard covers the catch-up path too.
+        sup = self._sup(self.store, lease_held=False)
+        sup._manage_jobs(now=_at(FRI, 10, 0))
+        self._join(sup)
+        self.assertEqual(self.calls, [])
+        row = self.store.execute(
+            'SELECT status, error_code FROM render_job_runs'
+            ' WHERE namespace=? AND job=? AND trade_date=?',
+            ('paper_v2', 'scan', '2026-11-20'))[0]
+        self.assertEqual((row['status'], row['error_code']),
+                         ('skipped', 'lease_held_by_other'))
+
+    def test_spacing_holds_when_breaker_reopens(self):
+        # I23 on Render: three scan starts at 09:00/09:15/09:30 open
+        # the breaker; at 09:31 it has reopened (the oldest start
+        # aged out of the rolling 30-minute window) — but the next
+        # attempt must still wait out the 15-minute spacing, so there
+        # is never a burst of 3 attempts back to back. At 09:45 the
+        # retry is due again.
+        self._seed_scan_attempts([_at(FRI, 9, 0), _at(FRI, 9, 15),
+                                  _at(FRI, 9, 30)])
+        day = '2026-11-20'
+        self.assertTrue(rj.breaker_open(
+            self.store, 'paper_v2', 'scan', day,
+            now_unix=int(_at(FRI, 9, 30).timestamp())))
+        self.assertFalse(rj.breaker_open(
+            self.store, 'paper_v2', 'scan', day,
+            now_unix=int(_at(FRI, 9, 31).timestamp())))
+        cfg = _config()
+        sched = rsch.load_schedule(mode='live')
+        self.assertEqual(
+            rfs.catch_up_due_jobs(
+                sched, _at(FRI, 9, 31), set(), cfg,
+                last_attempt={'scan': _at(FRI, 9, 30)}), [])
+        due = rfs.catch_up_due_jobs(
+            sched, _at(FRI, 9, 45), set(), cfg,
+            last_attempt={'scan': _at(FRI, 9, 30)})
+        self.assertEqual([j['name'] for j in due], ['scan'])
+
+    def test_supervisor_spaces_scan_retries(self):
+        # I23 on Render: a scan attempt 1 minute ago holds the
+        # retry this tick; 16 minutes after the attempt it runs.
+        sup = self._sup(self.store)
+        self._seed_scan_attempts([_at(FRI, 10, 0)])
+        sup._manage_jobs(now=_at(FRI, 10, 1))
+        self._join(sup)
+        self.assertNotIn('scan', self.calls)
+        sup._manage_jobs(now=_at(FRI, 10, 16))
+        self._join(sup)
+        self.assertIn('scan', self.calls)
+        self.assertEqual(self.calls.count('scan'), 1)
+
+    def test_scan_retry_budget_values(self):
+        # I23 on Render: the reserve is 856 (config), the remaining
+        # budget is the day limit less the used count, and trial mode
+        # uses the trial day cap and counter.
+        sup = self._sup(self.store)
+        self.assertEqual(sup._scan_retry_budget(), (None, 856))
+        self._set_budget_used(sup, 3200)
+        self.assertEqual(sup._scan_retry_budget(), (800, 856))
+        sup.mode = 'trial'
+        cache = rh.new_health_cache()
+        fields = dict(cache['fields'])
+        fields['trial_budget_day_used'] = 200
+        cache['fields'] = fields
+        sup._health_cache = cache
+        self.assertEqual(sup._scan_retry_budget(), (800, 856))
+
+    def test_scan_retry_alert_only_when_budget_below_reserve(self):
+        # I23 rework (Grok review): a failed 08:50 scan attempt,
+        # 800 calls left (< reserve 856) at 10:00 — the retry still
+        # RUNS (it costs 0 Fyers calls), and the low budget only
+        # writes one ERROR scan_retry_budget_warning audit event for
+        # the day; a second tick does not emit a second event. The old
+        # behaviour abandoned the retry here. (M2: the warning has
+        # its own event type so it cannot suppress a later
+        # scan_abandoned deadline event for the same day.)
+        self._events_table()
+        sup = self._sup(self.store)
+        self._seed_scan_attempts([_at(FRI, 8, 50)])
+        self._set_budget_used(sup, 3200)
+        sup._manage_jobs(now=_at(FRI, 10, 0))
+        self._join(sup)
+        self.assertIn('scan', self.calls)
+        rows = self.store.execute(
+            'SELECT event_type, severity, data_json FROM paper_events'
+            " WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['event_type'],
+                         'scan_retry_budget_warning')
+        self.assertEqual(rows[0]['severity'], 'ERROR')
+        data = json.loads(rows[0]['data_json'])
+        self.assertEqual(
+            data['reason'], 'fyers_budget_below_scan_retry_reserve')
+        self.assertEqual(data['remaining_budget_requests'], 800)
+        self.assertEqual(data['scan_retry_reserve_requests'], 856)
+        sup._manage_jobs(now=_at(FRI, 10, 0))
+        self._join(sup)
+        self.assertEqual(self.calls.count('scan'), 1)
+        rows = self.store.execute(
+            "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 1)
+
+    def test_scan_abandoned_written_once_when_deadline_passes(self):
+        # I23 rework: at 15:45 — after the 15:30 retry deadline —
+        # with no ok scan today, one ERROR scan_abandoned event
+        # (reason scan_deadline_reached) is written; a second tick
+        # does not write a second one. No job runs at 15:45.
+        self._events_table()
+        sup = self._sup(self.store)
+        sup._manage_jobs(now=_at(FRI, 15, 45))
+        self._join(sup)
+        # No scan runs at 15:45 (a housekeeping job may — record_outages
+        # is due around then — but the scan must not).
+        self.assertNotIn('scan', self.calls)
+        rows = self.store.execute(
+            'SELECT event_type, severity, data_json FROM paper_events'
+            " WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['event_type'], 'scan_abandoned')
+        self.assertEqual(rows[0]['severity'], 'ERROR')
+        data = json.loads(rows[0]['data_json'])
+        self.assertEqual(data['reason'], 'scan_deadline_reached')
+        sup._manage_jobs(now=_at(FRI, 15, 45))
+        self._join(sup)
+        rows = self.store.execute(
+            "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 1)
+
+    def test_scan_abandoned_not_written_before_deadline(self):
+        # Before 15:30 the deadline has not passed — no event, even
+        # with no scan today.
+        self._events_table()
+        sup = self._sup(self.store)
+        sup._manage_jobs(now=_at(FRI, 15, 0))
+        self._join(sup)
+        rows = self.store.execute(
+            "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 0)
+
+    def test_scan_abandoned_not_written_when_scan_ran_ok(self):
+        # An ok scan already today means the deadline passing is
+        # not an abandonment — no event.
+        self._events_table()
+        sup = self._sup(self.store)
+        self._seed_scan_attempts([_at(FRI, 8, 50)], status='ok')
+        sup._manage_jobs(now=_at(FRI, 15, 45))
+        self._join(sup)
+        rows = self.store.execute(
+            "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 0)
+
+    def test_scan_abandoned_not_written_on_holiday(self):
+        # A holiday has no scan to abandon — no event at 15:45.
+        self._events_table()
+        sup = self._sup(self.store)
+        sup._manage_jobs(now=_at(HOL, 15, 45))
+        self._join(sup)
+        rows = self.store.execute(
+            "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 0)
+
+    def test_scan_abandoned_not_written_without_lease(self):
+        # A standby supervisor (no lease) never writes for the day.
+        self._events_table()
+        sup = self._sup(self.store, lease_held=False)
+        sup._manage_jobs(now=_at(FRI, 15, 45))
+        self._join(sup)
+        rows = self.store.execute(
+            "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 0)
+
+    def test_supervisor_init_rejects_deadline_at_cutoff(self):
+        # Startup check, end to end: a real Supervisor refuses to
+        # start when scan_retry_until is at or after the
+        # completed-bar cutoff.
+        cfg = _config()
+        cfg['scan_retry_until'] = '16:20'
+        with mock.patch.object(ra, 'repo_config',
+                               return_value=cfg):
+            with self.assertRaisesRegex(
+                    ValueError, 'must be before completed_bar_cutoff'):
+                ra.Supervisor(self.store, 'paper_v2', 'live',
+                              'render:h:1:1')
+
+    def test_scan_retry_runs_when_budget_above_reserve(self):
+        self._events_table()
+        sup = self._sup(self.store)
+        self._seed_scan_attempts([_at(FRI, 8, 50)])
+        self._set_budget_used(sup, 3000)  # 1000 left >= reserve 856
+        sup._manage_jobs(now=_at(FRI, 10, 0))
+        self._join(sup)
+        self.assertIn('scan', self.calls)
+        rows = self.store.execute(
+            "SELECT 1 AS x FROM paper_events WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 0)
+
+    def test_first_scan_of_day_not_gated_by_budget(self):
+        # The first scan of the day is never gated: it makes no
+        # Fyers calls itself, so even 100 calls left is enough.
+        self._events_table()
+        sup = self._sup(self.store)
+        self._set_budget_used(sup, 3900)
+        sup._manage_jobs(now=_at(FRI, 8, 45))
+        self._join(sup)
+        self.assertIn('scan', self.calls)
+
+    def test_scan_retry_runs_when_budget_unknown(self):
+        # Unknown budget fails open: the retry runs rather than
+        # being abandoned on missing health data.
+        self._events_table()
+        sup = self._sup(self.store)
+        self._seed_scan_attempts([_at(FRI, 8, 50)])
+        sup._manage_jobs(now=_at(FRI, 10, 0))
+        self._join(sup)
+        self.assertIn('scan', self.calls)
+
+    def test_budget_warning_then_deadline_still_writes_scan_abandoned(self):
+        # M2 (Grok review): a low-budget retry at 10:00 writes the
+        # alert-only scan_retry_budget_warning — NOT scan_abandoned —
+        # and the retry still runs. When the deadline then passes at
+        # 15:45 with still no ok scan, the scan_abandoned /
+        # scan_deadline_reached event is still written: the warning
+        # must never suppress the deadline alert (the old code wrote
+        # both as scan_abandoned, and the once-per-day uniqueness on
+        # (event_type, session_day) hid the later one). The 10:00
+        # retry is made to fail so the day still has no ok scan.
+        self._events_table()
+        sup = self._sup(self.store)
+        self._seed_scan_attempts([_at(FRI, 8, 50)])
+        self._set_budget_used(sup, 3200)  # 800 left < reserve 856
+        self.fail_jobs = {'scan'}
+        sup._manage_jobs(now=_at(FRI, 10, 0))
+        self._join(sup)
+        self.assertIn('scan', self.calls)
+        rows = self.store.execute(
+            'SELECT event_type, severity, data_json FROM paper_events'
+            " WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['event_type'],
+                         'scan_retry_budget_warning')
+        data = json.loads(rows[0]['data_json'])
+        self.assertEqual(
+            data['reason'], 'fyers_budget_below_scan_retry_reserve')
+        sup._manage_jobs(now=_at(FRI, 15, 45))
+        self._join(sup)
+        self.assertEqual(self.calls.count('scan'), 1)
+        rows = self.store.execute(
+            'SELECT event_type, severity, data_json FROM paper_events'
+            " WHERE namespace='paper_v2' ORDER BY event_type")
+        self.assertEqual(len(rows), 2)
+        by_type = {r['event_type']: r for r in rows}
+        self.assertIn('scan_retry_budget_warning', by_type)
+        self.assertIn('scan_abandoned', by_type)
+        self.assertEqual(by_type['scan_abandoned']['severity'], 'ERROR')
+        data = json.loads(by_type['scan_abandoned']['data_json'])
+        self.assertEqual(data['reason'], 'scan_deadline_reached')
+
+    def test_catch_up_scan_retry_when_token_unavailable_does_not_spend_fyers_budget(self):
+        # M1 (Grok review): a missed morning scan is retried by
+        # catch-up even when the Fyers token is unavailable — the
+        # retry reads stored bars only, so it needs no token and
+        # spends no Fyers budget. This supervisor has no token
+        # manager at all; seed a failed 08:50 attempt, set the day
+        # budget used to 3200, tick at 10:16: the scan runs and the
+        # used count does not increase.
+        self._events_table()
+        sup = self._sup(self.store)
+        self.assertIsNone(getattr(sup, '_fyers_auth', None))
+        self._seed_scan_attempts([_at(FRI, 8, 50)])
+        self._set_budget_used(sup, 3200)
+        sup._manage_jobs(now=_at(FRI, 10, 16))
+        self._join(sup)
+        self.assertIn('scan', self.calls)
+        self.assertEqual(sup._scan_retry_budget(), (800, 856))
+
+    def test_scan_not_caught_up_at_exactly_1530(self):
+        # S1: at 15:30:00 IST the scan-retry deadline has been
+        # reached — catch_up_due_jobs offers no scan
+        # (now.time() >= deadline). And the deadline event is
+        # allowed at 15:30 (>=), not only at 15:45: a tick at 15:30
+        # with no ok scan writes scan_abandoned.
+        sched = rsch.load_schedule(mode='live')
+        due = rfs.catch_up_due_jobs(
+            sched, _at(FRI, 15, 30), set(), _config())
+        self.assertEqual([j['name'] for j in due], [])
+        self._events_table()
+        sup = self._sup(self.store)
+        sup._manage_jobs(now=_at(FRI, 15, 30))
+        self._join(sup)
+        self.assertNotIn('scan', self.calls)
+        rows = self.store.execute(
+            'SELECT event_type, severity, data_json FROM paper_events'
+            " WHERE namespace='paper_v2'")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['event_type'], 'scan_abandoned')
+        data = json.loads(rows[0]['data_json'])
+        self.assertEqual(data['reason'], 'scan_deadline_reached')
+
+    def test_new_supervisor_reads_scan_spacing_from_store(self):
+        # S2: scan spacing survives a supervisor restart because it
+        # comes from paper_job_runs, not in-memory state. Seed a
+        # failed 10:00 scan attempt; a new Supervisor ticks at 10:10
+        # (no scan — 10 minutes < 15-minute spacing) and a second
+        # NEW Supervisor ticks at 10:16 (scan runs once).
+        self._seed_scan_attempts([_at(FRI, 10, 0)])
+        sup1 = self._sup(self.store)
+        sup1._manage_jobs(now=_at(FRI, 10, 10))
+        self._join(sup1)
+        self.assertNotIn('scan', self.calls)
+        sup2 = self._sup(self.store)
+        sup2._manage_jobs(now=_at(FRI, 10, 16))
+        self._join(sup2)
+        self.assertIn('scan', self.calls)
+        self.assertEqual(self.calls.count('scan'), 1)
 
     def test_restart_at_1746_runs_sync_before_adaptive(self):
         # Grok review of PR #25: adaptive_eod (17:45) depends on
