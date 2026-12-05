@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import engine as e
+import pandas as pd
 
 T=datetime(2026,11,11,18,30,tzinfo=e.IST)
 
@@ -74,6 +75,84 @@ class HistorySyncTests(unittest.TestCase):
         r=e.sync(self.db,self.api,date(2026,11,11),['AAA-EQ','BBB-EQ','CCC-EQ'],max_requests=e.CFG['history_sync_scan_max_requests'])
         self.assertLessEqual(r['requests'],e.CFG['history_sync_scan_max_requests'])
 
+
+def _paper_runs_status(db):
+    rows=db.query("SELECT status FROM paper_runs WHERE namespace=? AND kind='sync-history' ORDER BY id DESC LIMIT 1",(e.NS,))
+    return rows[0]['status'] if rows else None
+
+
+class SyncHistoryStatusTests(unittest.TestCase):
+    """P5-03 (sync-partial brief Task 1): sync_history must not record
+    'ok' for a 0-candle unresolved sync. The 4 Dec shape (budget
+    reserve, 0/N) was already 'partial' via deferred/stopped; the two
+    new holes are every symbol invalid and an empty benchmark frame."""
+    def setUp(self):
+        self.t=HistorySyncTests();self.t.setUp()
+        self.db=self.t.db;self.api=self.t.api
+        self._old_universe=e.universe
+        self._old_benchmark=e.pf.benchmark
+        self._old_repair=e.hr.repair
+        # Repair is not what Task 1 tests: a one-row stub benchmark
+        # frame makes the real repair index dates[-200].
+        e.hr.repair=lambda *a,**k:{'status':'complete','requests':0}
+    def tearDown(self):
+        e.universe=self._old_universe
+        e.pf.benchmark=self._old_benchmark
+        e.hr.repair=self._old_repair
+        self.t.tearDown()
+    def _bench_frame(self):
+        return pd.DataFrame([{'trade_date':'2026-11-11','open':10,'high':11,'low':9,'close':10,'volume':100}])
+    def test_sync_history_budget_reserve_is_partial(self):
+        # 4 Dec shape: the first history() call already hits the
+        # 1500-request reserve, so no candle is fetched at all.
+        class Reserve:
+            def history(_,sym,start,target):
+                raise RuntimeError('market_data_budget_exhausted_reserve')
+            def budget_snapshot(_):
+                return {'requests':0}
+        e.universe=lambda:['AAA-EQ','BBB-EQ','CCC-EQ']
+        r=e.sync_history(self.db,Reserve())
+        self.assertEqual(r['status'],'partial')
+        self.assertEqual(_paper_runs_status(self.db),'partial')
+        self.assertEqual(r['sync']['stopped'],'market_data_budget_exhausted_reserve')
+        self.assertEqual(r['sync']['candidate_candles'],0)
+        self.assertGreater(r['sync']['deferred'],0)
+        self.assertEqual(r['sync']['missing_before'],3)
+    def test_sync_history_all_invalid_zero_candles_is_partial(self):
+        # Every symbol has no existing history, so none is resolved:
+        # missing_before>0 with 0 candles must be 'partial', not 'ok'.
+        e.universe=lambda:['DDD-EQ','EEE-EQ','FFF-EQ']
+        e.pf.benchmark=lambda *a,**k:self._bench_frame()
+        r=e.sync_history(self.db,self.api)
+        self.assertEqual(r['status'],'partial')
+        self.assertEqual(_paper_runs_status(self.db),'partial')
+        self.assertEqual(r['sync']['missing_before'],3)
+        self.assertEqual(r['sync']['candidate_candles'],0)
+        self.assertEqual(len(r['sync']['unavailable']),3)
+    def test_sync_history_empty_benchmark_is_partial(self):
+        # Stock sync is clean, but the benchmark comes back as an
+        # empty frame without raising: that is 'partial', with a
+        # named reason, not a silent empty frame recorded 'ok'.
+        e.universe=lambda:['AAA-EQ','BBB-EQ','CCC-EQ']
+        e.pf.benchmark=lambda *a,**k:pd.DataFrame()
+        r=e.sync_history(self.db,self.api)
+        self.assertEqual(r['status'],'partial')
+        self.assertEqual(_paper_runs_status(self.db),'partial')
+        self.assertEqual(r['benchmark_sync_error'],'benchmark_sync_empty')
+        self.assertGreater(r['sync']['candidate_candles'],0)
+    def test_sync_history_already_up_to_date_is_ok(self):
+        # Nothing missing and nothing fetched stays 'ok': the
+        # up-to-date universe must not flip to 'partial'.
+        for sym in ('AAA-EQ','BBB-EQ','CCC-EQ'):
+            self.db.batch([('INSERT INTO daily_ohlcv(trade_date,symbol,open,high,low,close,volume,turnover,source,loaded_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                            ('2026-11-11',sym,10,11,9,10,100,1000,'FIX',T.isoformat()))])
+        e.universe=lambda:['AAA-EQ','BBB-EQ','CCC-EQ']
+        e.pf.benchmark=lambda *a,**k:self._bench_frame()
+        r=e.sync_history(self.db,self.api)
+        self.assertEqual(r['status'],'ok')
+        self.assertEqual(_paper_runs_status(self.db),'ok')
+        self.assertEqual(r['sync']['missing_before'],0)
+        self.assertEqual(r['sync']['candidate_candles'],0)
 
 
 class ScanParityTests(unittest.TestCase):
