@@ -282,6 +282,26 @@ def fetch_official(url, dest, timeout, retries=3, gap=1.0, session=None):
         raise last
 
 
+def _strip_bhav_row(row):
+    """Strip whitespace from DictReader header names and string values.
+
+    sec_bhavdata_full CSVs have spaces after the commas (' SERIES',
+    ' DATE1', ' EQ'), so a plain r.get('DATE1') missed and the date
+    check never ran (and every row defaulted to series EQ). Strip once
+    here, before any r.get(...). None keys (extra fields) and list
+    values (short/long rows) pass through, with str elements stripped.
+    """
+    clean = {}
+    for key, value in row.items():
+        key = key.strip() if isinstance(key, str) else key
+        if isinstance(value, str):
+            value = value.strip()
+        elif isinstance(value, list):
+            value = [v.strip() if isinstance(v, str) else v for v in value]
+        clean[key] = value
+    return clean
+
+
 def parse_tabular_bhav(raw, trade_date):
     """Parse UDiFF CSV, legacy cm bhavcopy, or sec_bhavdata_full. TradDt/TIMESTAMP/DATE1 must match."""
     if isinstance(raw, bytes):
@@ -296,7 +316,7 @@ def parse_tabular_bhav(raw, trade_date):
         text = raw.decode('utf-8-sig')
     else:
         text = raw
-    rows_in = list(csv.DictReader(io.StringIO(text)))
+    rows_in = [_strip_bhav_row(r) for r in csv.DictReader(io.StringIO(text))]
     keep = BF['series_keep_in_priority']
     best, raw_n, seen_dates = {}, 0, set()
     for r in rows_in:
