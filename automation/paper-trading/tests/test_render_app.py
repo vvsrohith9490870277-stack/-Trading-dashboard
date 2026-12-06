@@ -1108,6 +1108,43 @@ class JobGuardTests(unittest.TestCase):
         finally:
             ra.run_job_streaming = orig
 
+    def test_job_runner_surfaces_partial_sync_report(self):
+        # P5-01 (sync-partial brief Task 2): the real _job_runner
+        # parses the engine child's JSON report: a 'partial' status
+        # rides along in the runner result as report_status, so
+        # run_job can record 'partial'; an 'ok' report or an
+        # unparseable tail leaves it out.
+        import render_app as ra
+        sup = ra.Supervisor.__new__(ra.Supervisor)
+        sup.mode = 'live'
+        sup.owner_id = 'test'
+        tail = {}
+
+        def fake_streaming(cmd, env, timeout=1800, rss_cap_mb=None):
+            return {'exit_code': 0, 'stdout_tail': tail.get('tail', ''),
+                    'stderr_tail': ''}
+
+        orig = ra.run_job_streaming
+        ra.run_job_streaming = fake_streaming
+        try:
+            tail['tail'] = json.dumps(
+                {'status': 'partial',
+                 'sync': {'deferred': 3,
+                          'stopped':
+                          'market_data_budget_exhausted_reserve'}}) + '\n'
+            out = sup._job_runner({'name': 'sync_history',
+                                   'command': 'sync-history'})(
+                                       'sync_history')
+            self.assertEqual(out.get('report_status'), 'partial')
+            self.assertEqual(out['report']['sync']['deferred'], 3)
+            tail['tail'] = json.dumps({'status': 'ok'}) + '\n'
+            out = sup._job_runner({'name': 'sync_history',
+                                   'command': 'sync-history'})(
+                                       'sync_history')
+            self.assertNotIn('report_status', out)
+        finally:
+            ra.run_job_streaming = orig
+
     def test_run_job_records_blocked_for_blocked_simulation(self):
         # run_job maps a BLOCKED simulation_status to status 'blocked'
         # (not 'ok'): the day is not counted as done, and last_run

@@ -10,6 +10,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
+import render_full_schedule as rfs
 import render_jobs as rj
 import render_schedule as rsch
 import render_state as rs
@@ -243,6 +244,49 @@ class JobRunTests(unittest.TestCase):
         self.assertEqual(rows[0]['status'], 'failed')
         self.assertEqual(rows[0]['exit_code'], 1)
         self.assertEqual(rj.last_run_times(self.store, 'paper_v2'), {})
+
+    def test_run_job_records_partial_for_sync_history_report(self):
+        # P5-01 (sync-partial brief Task 2): a sync_history child
+        # that exits 0 with report_status 'partial' is recorded
+        # 'partial', not 'ok' — so the day is not counted as done,
+        # last_run_times does not include it, and a later
+        # record_job_start is allowed (one bounded retry).
+        report = {'status': 'partial', 'deferred': 3,
+                  'stopped': 'market_data_budget_exhausted_reserve',
+                  'candidate_candles': 0, 'missing_before': 3}
+        out = rj.run_job(self.store, 'paper_v2', 'sync_history',
+                         '2026-11-20', owner_id='render:h:1:1',
+                         runner=lambda name: {'exit_code': 0,
+                                              'report_status': 'partial',
+                                              'report': report})
+        self.assertEqual(out['exit_code'], 0)
+        rows = self.store.execute(
+            "SELECT status, exit_code, result_json FROM paper_job_runs"
+            " WHERE namespace='paper_v2' AND job='sync_history'")
+        self.assertEqual(rows[0]['status'], 'partial')
+        self.assertEqual(rows[0]['exit_code'], 0)
+        self.assertIn('market_data_budget_exhausted_reserve',
+                      rows[0]['result_json'])
+        self.assertEqual(rj.last_run_times(self.store, 'paper_v2'), {})
+        # A later start is allowed: 'partial' is not 'ok'.
+        self.assertTrue(rfs.record_job_start(
+            self.store, 'paper_v2', 'sync_history', '2026-11-20'))
+
+    def test_run_job_records_ok_for_scan_partial_report(self):
+        # The exemption (sync-partial brief Task 2): only
+        # sync_history gets the job-table 'partial'. A scan whose
+        # report says 'partial' keeps today's job-table behaviour
+        # ('ok' on exit 0), so the I23 scan retry is not reopened.
+        out = rj.run_job(self.store, 'paper_v2', 'scan', '2026-11-20',
+                         owner_id='render:h:1:1',
+                         runner=lambda name: {'exit_code': 0,
+                                              'report_status': 'partial',
+                                              'report': {'status': 'partial'}})
+        self.assertEqual(out['exit_code'], 0)
+        rows = self.store.execute(
+            "SELECT status FROM paper_job_runs"
+            " WHERE namespace='paper_v2' AND job='scan'")
+        self.assertEqual(rows[0]['status'], 'ok')
 
     def test_run_job_records_error(self):
         def boom(name):

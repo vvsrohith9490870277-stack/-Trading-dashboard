@@ -19,8 +19,12 @@ existing job runner (render_jobs.run_job, paper_job_runs).
   runs a missed scan (if it is before 15:30) and a missed EOD (if it
   is after 16:10), each exactly once per trade_date. A scan retry runs
   at most once per 15 minutes (I23 on Render), so a crash loop can
-  never fire a burst of attempts back to back. Other jobs are
-  not caught up; they run at their next slot.
+  never fire a burst of attempts back to back. A missed 17:30
+  sync_history is caught up once before 19:00, a 'partial' sync is
+  retried once (at most two attempts, 15 minutes apart), and
+  adaptive_eod is caught up before 19:00 once sync_history finished
+  ok (sync-partial brief, P3-03). Other jobs are not caught up; they
+  run at their next slot.
 - Single writer: jobs only run when this supervisor holds the Turso
   lease (the tick gates on it); a job that would run without the
   lease is skipped and recorded, and /health.schedule reports the
@@ -54,6 +58,13 @@ IST = ZoneInfo('Asia/Kolkata')
 DEFAULT_CATCH_UP_SCAN_BEFORE = dtime(15, 30)
 CATCH_UP_EOD_AFTER = dtime(16, 10)
 
+# Evening catch-up deadline (IST) for sync_history (sync-partial
+# brief Task 3, P3-03): a missed 17:30 sync, or a 'partial' 17:30
+# run, can still be retried once before 19:00, leaving time for
+# adaptive_eod after a late ok sync. 19:00 matches the Senior S4
+# "wake before 19:00" desired behaviour.
+CATCH_UP_SYNC_HISTORY_UNTIL = dtime(19, 0)
+
 # Minimum gap between two scan attempts (I23 on Render): retries are
 # spaced like sessiond's 900 s interval, so a crash loop can never
 # fire a burst of attempts back to back — even when the breaker
@@ -61,8 +72,12 @@ CATCH_UP_EOD_AFTER = dtime(16, 10)
 SCAN_RETRY_MIN_SPACING = timedelta(minutes=15)
 
 # Jobs the scheduler catches up after a restart. Every other job runs
-# at its next slot only.
-CATCH_UP_JOBS = frozenset({'scan', 'eod'})
+# at its next slot only. sync_history (missed 17:30, or one retry
+# after a 'partial' run, before 19:00) and adaptive_eod (after a late
+# ok sync, before 19:00) joined in the sync-partial brief (P3-03).
+# revalue and audit_export are deliberately NOT here (P3-10).
+CATCH_UP_JOBS = frozenset({'scan', 'eod', 'sync_history',
+                           'adaptive_eod'})
 
 _JOB_RUNS_DDL = (
     'CREATE TABLE IF NOT EXISTS render_job_runs('
@@ -318,17 +333,30 @@ def _catch_up_scan_before(config):
     return scan_retry_deadline(config)
 
 
-def catch_up_due_jobs(schedule, now, completed, config, last_attempt=None):
+def catch_up_due_jobs(schedule, now, completed, config, last_attempt=None,
+                      last_outcome=None):
     """Jobs needing a startup catch-up run at `now`.
 
     `completed` is the set of job names already finished today.
-    Only scan and eod are caught up, and only on trading days:
+    Only scan, eod, sync_history and adaptive_eod are caught up, and
+    only on trading days:
     scan when its 08:45 slot has passed and it is before the retry
     deadline (config scan_retry_until, 15:30);
-    eod when its 16:10 slot has passed and it is at/after 16:10.
+    eod when its 16:10 slot has passed and it is at/after 16:10;
+    sync_history when its 17:30 slot has passed and it is before
+    19:00 — once when it never ran, or one retry when its last
+    outcome was 'partial'/'retry' (attempt < 2) and the last attempt
+    was at least 15 minutes ago;
+    adaptive_eod when its 17:45 slot has passed, it is before 19:00
+    and sync_history is in `completed` (an ok sync), so a late ok
+    sync is still followed by adaptive the same evening.
     `last_attempt` maps job names to the aware datetime of their
     last attempt start: a scan catch-up is due only when the last
     attempt was at least 15 minutes ago, so retries never burst.
+    `last_outcome` maps job names to {'status', 'attempt'} of their
+    latest attempt today (from paper_job_runs): a failed/error sync
+    is never retried by catch-up, and a partial/retry sync gets
+    exactly one more attempt.
     Returns the jobs in schedule order. A job inside the normal
     30-minute due window is also returned here (the caller dedups),
     so a restart at 09:00 and a restart at 10:00 both run the scan.
@@ -338,6 +366,7 @@ def catch_up_due_jobs(schedule, now, completed, config, last_attempt=None):
         return []
     deadline = _catch_up_scan_before(config)
     last_attempt = last_attempt or {}
+    last_outcome = last_outcome or {}
     due = []
     for job in schedule.get('jobs', []):
         name = job.get('name')
@@ -357,6 +386,35 @@ def catch_up_due_jobs(schedule, now, completed, config, last_attempt=None):
                     continue
             due.append(job)
         elif name == 'eod' and now.time() >= CATCH_UP_EOD_AFTER:
+            due.append(job)
+        elif name == 'sync_history':
+            # Evening window [17:30, 19:00): one catch-up when the
+            # slot was missed, one retry after a partial/retry.
+            if now.time() >= CATCH_UP_SYNC_HISTORY_UNTIL:
+                continue
+            outcome = last_outcome.get('sync_history') or {}
+            status = outcome.get('status')
+            if status in ('partial', 'retry'):
+                if (outcome.get('attempt') or 0) >= 2:
+                    continue
+                last = last_attempt.get('sync_history')
+                if last is not None:
+                    if last.tzinfo is None:
+                        last = last.replace(tzinfo=timezone.utc)
+                    if now - last.astimezone(IST) < SCAN_RETRY_MIN_SPACING:
+                        continue
+            elif status is not None:
+                # failed / error / blocked / running: catch-up does
+                # not re-run a crash; the breaker and in-window
+                # behaviour own those.
+                continue
+            due.append(job)
+        elif name == 'adaptive_eod':
+            # Only after an ok sync today, before 19:00.
+            if now.time() >= CATCH_UP_SYNC_HISTORY_UNTIL:
+                continue
+            if 'sync_history' not in completed:
+                continue
             due.append(job)
     return due
 
@@ -392,6 +450,16 @@ def _last_job_status(store, namespace, job, trade_date):
             # the error code so /health.schedule names the cause.
             if r.get('status') == 'blocked':
                 err = res.get('simulation_status') or err
+            # A partial sync_history run carries its stop reason in
+            # the report merged into result_json (sync-partial brief,
+            # P5-01), so /health.schedule names the cause even when
+            # only the paper_job_runs row exists.
+            if r.get('status') == 'partial' and err is None:
+                rep = res.get('report') or {}
+                sync = rep.get('sync') or {}
+                err = (sync.get('stopped')
+                       or rep.get('benchmark_sync_error')
+                       or res.get('report_error'))
         except Exception:
             err = None
         if err is None and r.get('exit_code') not in (None, 0):

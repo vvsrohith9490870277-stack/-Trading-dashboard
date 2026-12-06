@@ -829,9 +829,18 @@ def sync_history(db,api=None):
  _drain_minute_window(api)
  try:benchmark=pf.benchmark(e,db,target,api,True);benchmark_error=None
  except RuntimeError:benchmark=__import__('pandas').DataFrame();benchmark_error='benchmark_sync_unavailable'
+ if benchmark_error is None and len(benchmark)==0:
+  # An empty benchmark frame with no raise is an unresolved sync,
+  # not a clean one: name it instead of recording 'ok' silently.
+  benchmark_error='benchmark_sync_empty'
  repair=hr.repair(e,db,api,target) if len(benchmark)>0 else None
  budget=api.budget_snapshot() if hasattr(api,'budget_snapshot') else None
- report={'status':'partial' if stock.get('deferred') or stock.get('stopped') or benchmark_error else 'ok','target_completed_bar':str(target),'sync':stock,'benchmark_sync_error':benchmark_error,'history_repair':repair,'fyers_budget':budget,'universe_symbols':len(syms)}
+ # P5-03: a sync that resolved nothing is 'partial', not 'ok' — a
+ # 0-candle sync with symbols still missing (e.g. every symbol
+ # invalid) must not look done. A universe already up to date
+ # (missing_before == 0) stays 'ok'.
+ unresolved = (stock.get('missing_before') or 0) > 0 and (stock.get('candidate_candles') or 0) == 0
+ report={'status':'partial' if stock.get('deferred') or stock.get('stopped') or benchmark_error or unresolved else 'ok','target_completed_bar':str(target),'sync':stock,'benchmark_sync_error':benchmark_error,'history_repair':repair,'fyers_budget':budget,'universe_symbols':len(syms)}
  al.emit(e,db,'sync_completed',target_completed_bar=str(target),symbols_count=len(syms),job='sync-history',requests=stock.get('requests'),deferred=stock.get('deferred'),stopped=stock.get('stopped'),fyers_budget=budget)
  log('sync_history',**{k:report[k] for k in report if k!='history_repair'});db.run('sync-history',report['status'],**{k:v for k,v in report.items() if k!='history_repair'});return report
 _HISTORY_COLS=['symbol','trade_date','open','high','low','close','volume']

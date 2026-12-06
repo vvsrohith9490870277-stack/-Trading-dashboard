@@ -278,12 +278,105 @@ class CatchUpTests(unittest.TestCase):
         self.assertEqual(rfs.catch_up_due_jobs(
             self.sched, _at(HOL, 10, 0), set(), self.cfg), [])
 
-    def test_only_scan_and_eod_are_caught_up(self):
-        # At 18:30 the 17:30 sync_history slot has passed, but it is
-        # not a catch-up job: only eod is due.
+    def test_only_catch_up_jobs_are_caught_up(self):
+        # At 18:30 the 17:30 sync_history slot has passed: it IS a
+        # catch-up job now (sync-partial brief Task 3), so it is due
+        # alongside eod. revalue and audit_export are not catch-up
+        # jobs (P3-10 stays out of this brief) and are never due here.
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 18, 30), set(), self.cfg)
+        self.assertEqual([j['name'] for j in due],
+                         ['eod', 'sync_history'])
+
+    def test_sync_history_caught_up_after_missed_1730_window(self):
+        # P3-03: a missed 17:30 sync is caught up once before 19:00.
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 18, 10), set(), self.cfg)
+        self.assertIn('sync_history', [j['name'] for j in due])
+        # At 19:01 the evening window is over: no sync catch-up
+        # (eod has no upper bound and is still due).
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 19, 1), set(), self.cfg)
+        self.assertNotIn('sync_history', [j['name'] for j in due])
         self.assertEqual([j['name'] for j in due], ['eod'])
+
+    def test_sync_history_not_caught_up_before_1730(self):
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 17, 0), set(), self.cfg)
+        self.assertNotIn('sync_history', [j['name'] for j in due])
+
+    def test_sync_history_not_caught_up_on_weekend_or_holiday(self):
+        self.assertEqual(rfs.catch_up_due_jobs(
+            self.sched, _at(SUN, 18, 10), set(), self.cfg), [])
+        self.assertEqual(rfs.catch_up_due_jobs(
+            self.sched, _at(HOL, 18, 10), set(), self.cfg), [])
+
+    def test_partial_sync_allows_one_retry_after_15_min(self):
+        # P3-03: a 'partial' sync at 17:31 (attempt 1) is retried
+        # once, only after 15 minutes of spacing.
+        kw = dict(last_attempt={'sync_history': _at(FRI, 17, 31)},
+                  last_outcome={'sync_history': {'status': 'partial',
+                                                 'attempt': 1}})
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 17, 40), set(), self.cfg, **kw)
+        self.assertNotIn('sync_history', [j['name'] for j in due])
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 17, 46), set(), self.cfg, **kw)
+        self.assertIn('sync_history', [j['name'] for j in due])
+        # After the second 'partial' (attempt 2) there is no more
+        # retry before 19:00.
+        kw2 = dict(last_attempt={'sync_history': _at(FRI, 17, 46)},
+                   last_outcome={'sync_history': {'status': 'partial',
+                                                  'attempt': 2}})
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 18, 10), set(), self.cfg, **kw2)
+        self.assertNotIn('sync_history', [j['name'] for j in due])
+
+    def test_partial_sync_retry_after_retry_status(self):
+        # A 'retry' (exit 75, lock busy) outcome is retried the same
+        # way as a 'partial' one.
+        kw = dict(last_attempt={'sync_history': _at(FRI, 17, 31)},
+                  last_outcome={'sync_history': {'status': 'retry',
+                                                 'attempt': 1}})
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 17, 46), set(), self.cfg, **kw)
+        self.assertIn('sync_history', [j['name'] for j in due])
+
+    def test_failed_sync_is_not_caught_up_again(self):
+        # A failed/error sync is not retried by catch-up: the
+        # existing breaker and in-window behaviour own crashes.
+        kw = dict(last_attempt={'sync_history': _at(FRI, 17, 31)},
+                  last_outcome={'sync_history': {'status': 'failed',
+                                                 'attempt': 1}})
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 17, 46), set(), self.cfg, **kw)
+        self.assertNotIn('sync_history', [j['name'] for j in due])
+
+    def test_ok_sync_is_not_caught_up_again(self):
+        # An 'ok' sync stays completed; no second run.
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 18, 10), {'sync_history'}, self.cfg)
+        self.assertNotIn('sync_history', [j['name'] for j in due])
+
+    def test_adaptive_eod_catch_up_after_late_ok_sync(self):
+        # P3-03: a late ok sync (18:10) is followed by adaptive the
+        # same evening, before 19:00; at 19:01 it is not.
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 18, 10), {'sync_history'}, self.cfg)
+        self.assertIn('adaptive_eod', [j['name'] for j in due])
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 19, 1), {'sync_history'}, self.cfg)
+        self.assertNotIn('adaptive_eod', [j['name'] for j in due])
+
+    def test_adaptive_eod_waits_for_partial_sync(self):
+        # No ok sync today: adaptive is never offered by catch-up,
+        # even inside the evening window.
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 17, 46), set(), self.cfg)
+        self.assertNotIn('adaptive_eod', [j['name'] for j in due])
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 18, 10), set(), self.cfg)
+        self.assertNotIn('adaptive_eod', [j['name'] for j in due])
 
 
 class ScanRetryConfigTests(unittest.TestCase):
@@ -789,7 +882,9 @@ class SchedulerTests(_SupervisorMixin, unittest.TestCase):
     def test_adaptive_eod_waits_when_sync_never_finished_ok(self):
         # Same restart, but the sync's 30-minute window has passed
         # (18:05) without an ok run: adaptive is due, but it must not
-        # run on stale data — the next due job (revalue) runs instead.
+        # run on stale data. Since the sync-partial brief (P3-03) the
+        # missed 17:30 sync itself is caught up before 19:00, so the
+        # sync runs first — and adaptive still does not run.
         # Reverting the dependency filter fails this test (adaptive
         # would be first in the due list and would run).
         sup = self._sup(self.store)
@@ -799,7 +894,25 @@ class SchedulerTests(_SupervisorMixin, unittest.TestCase):
                        runner=lambda n: {'exit_code': 0})
         sup._manage_jobs(now=_at(FRI, 18, 5))
         self._join(sup)
-        self.assertEqual(self.calls, ['revalue'])
+        self.assertEqual(self.calls, ['sync_history'])
+        self.assertNotIn('adaptive_eod', self.calls)
+
+    def test_adaptive_eod_runs_after_late_ok_sync_catch_up(self):
+        # P3-03 end to end: the missed sync is caught up at 18:05
+        # and finishes ok, so the next tick offers adaptive_eod
+        # (catch-up, sync completed, before 19:00) instead of
+        # leaving it for tomorrow.
+        sup = self._sup(self.store)
+        for name in ('scan', 'eod'):
+            rj.run_job(self.store, 'paper_v2', name, '2026-11-20',
+                       owner_id='render:h:1:1',
+                       runner=lambda n: {'exit_code': 0})
+        sup._manage_jobs(now=_at(FRI, 18, 5))
+        self._join(sup)
+        self.assertEqual(self.calls, ['sync_history'])
+        sup._manage_jobs(now=_at(FRI, 18, 5))
+        self._join(sup)
+        self.assertEqual(self.calls, ['sync_history', 'adaptive_eod'])
 
     def test_breaker_blocked_eod_does_not_block_sync_history(self):
         # Grok review of the shadow fix: the breaker filter must be
@@ -964,6 +1077,145 @@ class SchedulerTests(_SupervisorMixin, unittest.TestCase):
                          [('retry', 'child_exit_75')])
         self.assertFalse(rfs.job_completed_today(
             self.store, 'paper_v2', 'scan', '2026-11-20'))
+
+    def test_sync_history_partial_records_partial_in_both_tables(self):
+        # P5-01 (sync-partial brief Task 2): a sync_history child
+        # that exits 0 with a 'partial' report is recorded
+        # 'partial' (not 'ok') in both job tables, with the stop
+        # reason as the error code, so /health.schedule shows it
+        # and the day is not counted as done.
+        sup = self._sup(self.store)
+        report = json.dumps({
+            'status': 'partial', 'target_completed_bar': '2026-11-20',
+            'sync': {'candidate_candles': 0, 'missing_before': 3,
+                     'deferred': 3,
+                     'stopped': 'market_data_budget_exhausted_reserve'},
+            'benchmark_sync_error': None, 'universe_symbols': 3})
+        orig = ra.run_job_streaming
+        ra.run_job_streaming = lambda cmd, env, timeout=1800, \
+            rss_cap_mb=None: {'exit_code': 0,
+                              'stdout_tail': report + '\n',
+                              'stderr_tail': '', 'peak_rss_mb': 10}
+        try:
+            sup._job_runner = lambda job: ra.Supervisor._job_runner(sup,
+                                                                     job)
+            sup._run_job_sync({'name': 'sync_history',
+                               'command': 'sync-history', 'time': '17:30'},
+                              now=_at(FRI, 17, 31))
+        finally:
+            ra.run_job_streaming = orig
+        paper = self.store.execute(
+            "SELECT status, exit_code, result_json FROM paper_job_runs"
+            " WHERE namespace='paper_v2' AND job='sync_history'"
+            " AND session_day='2026-11-20'")
+        self.assertEqual([(r['status'], r['exit_code']) for r in paper],
+                         [('partial', 0)])
+        self.assertIn('market_data_budget_exhausted_reserve',
+                      paper[0]['result_json'])
+        row = self.store.execute(
+            'SELECT status, error_code FROM render_job_runs'
+            ' WHERE namespace=? AND job=? AND trade_date=?',
+            ('paper_v2', 'sync_history', '2026-11-20'))
+        self.assertEqual([(r['status'], r['error_code']) for r in row],
+                         [('partial',
+                           'market_data_budget_exhausted_reserve')])
+        self.assertFalse(rfs.job_completed_today(
+            self.store, 'paper_v2', 'sync_history', '2026-11-20'))
+        self.assertNotIn('sync_history', rfs.completed_jobs_today(
+            self.store, 'paper_v2', '2026-11-20'))
+        state = rfs.schedule_state(
+            self.store, 'paper_v2', '2026-11-20',
+            rsch.load_schedule(mode='live'), _config(), now=_at(FRI, 17, 31))
+        sync_state = state['jobs']['sync_history']
+        self.assertEqual(sync_state['last_status'], 'partial')
+        self.assertEqual(sync_state['last_error_code'],
+                         'market_data_budget_exhausted_reserve')
+
+    def test_sync_history_partial_from_truncated_stdout_via_paper_runs(self):
+        # P5-01, stdout truncation: the 692-symbol report is longer
+        # than the 2000-char tail, so the last JSON line is
+        # unparseable — but the engine already wrote the 'partial'
+        # row to paper_runs, and the job tables still become
+        # 'partial' from that row.
+        sup = self._sup(self.store)
+        self.store.execute(
+            'CREATE TABLE IF NOT EXISTS paper_runs(id INTEGER PRIMARY'
+            ' KEY AUTOINCREMENT, namespace TEXT NOT NULL, kind TEXT'
+            ' NOT NULL, at TEXT NOT NULL, status TEXT NOT NULL,'
+            ' details_json TEXT NOT NULL)')
+        self.store.execute(
+            'INSERT INTO paper_runs(namespace, kind, at, status,'
+            ' details_json) VALUES(?, ?, ?, ?, ?)',
+            ('paper_v2', 'sync-history', '2026-11-20T12:01:00',
+             'partial', json.dumps({
+                 'status': 'partial',
+                 'sync': {'candidate_candles': 0, 'missing_before': 3,
+                          'deferred': 3,
+                          'stopped':
+                          'market_data_budget_exhausted_reserve'},
+                 'benchmark_sync_error': None})))
+        orig = ra.run_job_streaming
+        ra.run_job_streaming = lambda cmd, env, timeout=1800, \
+            rss_cap_mb=None: {'exit_code': 0,
+                              'stdout_tail': '...{"status":"part',
+                              'stderr_tail': '', 'peak_rss_mb': 10}
+        try:
+            sup._job_runner = lambda job: ra.Supervisor._job_runner(sup,
+                                                                     job)
+            sup._run_job_sync({'name': 'sync_history',
+                               'command': 'sync-history', 'time': '17:30'},
+                              now=_at(FRI, 17, 31))
+        finally:
+            ra.run_job_streaming = orig
+        paper = self.store.execute(
+            "SELECT status FROM paper_job_runs"
+            " WHERE namespace='paper_v2' AND job='sync_history'"
+            " AND session_day='2026-11-20'")
+        self.assertEqual([r['status'] for r in paper], ['partial'])
+        row = self.store.execute(
+            'SELECT status, error_code FROM render_job_runs'
+            ' WHERE namespace=? AND job=? AND trade_date=?',
+            ('paper_v2', 'sync_history', '2026-11-20'))
+        self.assertEqual([(r['status'], r['error_code']) for r in row],
+                         [('partial',
+                           'market_data_budget_exhausted_reserve')])
+
+    def test_adaptive_eod_waits_when_sync_partial(self):
+        # P5-01 acceptance: a 'partial' sync row does not satisfy
+        # the adaptive_eod dependency — at 17:46 adaptive is not
+        # due, and the one bounded sync retry is offered instead.
+        sup = self._sup(self.store)
+        for name in ('scan', 'eod'):
+            rj.run_job(self.store, 'paper_v2', name, '2026-11-20',
+                       owner_id='render:h:1:1',
+                       runner=lambda n: {'exit_code': 0})
+        rj.run_job(self.store, 'paper_v2', 'sync_history', '2026-11-20',
+                   owner_id='render:h:1:1',
+                   runner=lambda n: {'exit_code': 0,
+                                     'report_status': 'partial',
+                                     'report': {
+                                         'status': 'partial',
+                                         'sync': {'deferred': 3,
+                                                  'stopped':
+                                                  'market_data_budget_exhausted_reserve',
+                                                  'candidate_candles': 0,
+                                                  'missing_before': 3}}})
+        # Rewind the attempt start to the fixture's 17:31, so the
+        # 15-minute spacing is satisfied at 17:46 (run_job records
+        # the real wall-clock start, not the simulated tick).
+        row = self.store.execute(
+            "SELECT result_json FROM paper_job_runs"
+            " WHERE namespace='paper_v2' AND job='sync_history'")
+        data = json.loads(row[0]['result_json'])
+        data['starts'] = [int(_at(FRI, 17, 31).timestamp())]
+        self.store.execute(
+            "UPDATE paper_job_runs SET result_json=?"
+            " WHERE namespace='paper_v2' AND job='sync_history'",
+            (json.dumps(data),))
+        sup._manage_jobs(now=_at(FRI, 17, 46))
+        self._join(sup)
+        self.assertEqual(self.calls, ['sync_history'])
+        self.assertNotIn('adaptive_eod', self.calls)
 
     def test_job_exception_recorded_and_scheduler_alive(self):
         sup = self._sup(self.store)
