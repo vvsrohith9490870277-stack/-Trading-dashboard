@@ -25,11 +25,105 @@ export function PositionCard({position,refreshKey}){const [points,setPoints]=use
 export function PortfolioLine({rows}){const available=rows.some(r=>r.total!==null&&r.total!==undefined);return available?<><div className="simple-chart"><ResponsiveContainer width="100%" height={265}><LineChart data={rows}><CartesianGrid vertical={false} stroke="#27322f" strokeDasharray="2 7"/><XAxis dataKey="day" axisLine={false} tickLine={false} stroke="#82938d" fontSize={10} minTickGap={40}/><YAxis axisLine={false} tickLine={false} stroke="#82938d" fontSize={10} tickFormatter={v=>`₹${v}`}/><Tooltip contentStyle={{background:'#18231f',border:'1px solid #35483e',borderRadius:12}} formatter={v=>[money(v),'Last-known cumulative paper P&L']}/><Line type="linear" dataKey="total" stroke="#86cbb1" strokeWidth={2.5} dot={{r:4,fill:'#86cbb1'}} connectNulls={false}/></LineChart></ResponsiveContainer></div>{rows.filter(r=>r.total!==null).length===1&&<p className="gentle-note">One real observation so far. A line will grow as more daily snapshots are recorded.</p>}</>:<Empty title="Your curve starts with real observations" text="No paper P&L snapshot is available yet. We will not draw an example trend or pretend there is invested capital."/>;}
 export function DemoCard({trade}){return <article className="position-card manual-demo"><div className="position-heading"><div><h3>{trade.symbol.replace(/-EQ$/,'')}</h3><span>{trade.strategy_label}</span></div><Badge tone="amber">TEST · MANUAL</Badge></div><div className="price-pair"><div><small>Supplied test entry</small><strong>{money(trade.entry_price)}</strong></div><div><small>Live market price</small><strong>Not used</strong></div></div><p className="demo-warning">Not a Fyers quote. This is a user-requested visibility test, not a strategy signal.</p><div className="demo-status"><Badge>{trade.side} · {trade.qty} share · {trade.status}</Badge><span>{dateIST(trade.entry_at)}</span></div><div className="why-trade"><ShieldCheck size={15}/><div><strong>Excluded from real paper results</strong><p>No automated orders, stops or marking. Does not affect paper P&L, win rate, hold time, signal counts or the curve.</p></div></div></article>;}
 export function SimpleSignals({rows=[]}){return rows.length?<div className="simple-signals"><div className="signal-labels"><span>Stock & strategy</span><span>Detected · IST</span><span>Status</span></div>{rows.map((r,i)=><div className="simple-signal" key={`${r.symbol}-${r.strategy}-${i}`}><div><strong>{r.symbol.replace(/-EQ$/,'')}</strong><small>{names[r.strategy-1]} · {r.side==='BUY'?'Entry setup':'Exit setup'}</small></div><time>{dateIST(r.created_at)}</time><Badge tone={r.status==='filled'?'green':'muted'}>{r.status==='pending'?'Waiting':r.status==='filled'?'Paper filled':r.status.replaceAll('_',' ')}</Badge></div>)}</div>:<Empty title="No paper signals yet" text="A strategy needs a completed daily candle before it can record a setup. Saved backtest qualifiers are not live orders."/>;}
+const inr = v => v === null || v === undefined ? '—' : `₹${Math.round(Number(v)).toLocaleString('en-IN')}`;
+const SKIP_REASONS = {
+  SLEEVE_SLOT_FULL: 'the strategy sleeve was full',
+  ISIN_CAP: 'the stock limit for this strategy was reached',
+  ADV_FILTER_SKIP: 'average traded value was too low',
+  UNAFFORDABLE_ZERO_SHARES: 'one share costs more than the paper trade size',
+  EMPTY_ORDER_BOOK: 'no buyers or sellers were quoted',
+};
+const measureSentence = row => {
+  const s = row.strength;
+  if (s === null || s === undefined) return null;
+  switch (row.measure_name) {
+    case 'donchian_breakout_atr': return `closed ${number(s, 1)} ATR above its 20-day high`;
+    case 'supertrend_gap_atr10': return `closed ${number(s, 1)} ATR10 above the prior Supertrend line`;
+    case 'rsi_headroom': return `RSI14 was ${number(40 - s, 1)}`;
+    case 'ema_spread_atr': return `the 20-day average sat ${number(s, 1)} ATR above the 50-day average`;
+    case 'bollinger_reversion_std': return `closed ${number(s, 1)} standard deviations below the lower Bollinger Band`;
+    case 'macd_histogram_atr': return `MACD histogram was ${number(s, 1)} ATR`;
+    case 'high_proximity': return `closed ${number(-s, 1)} below its 52-week high`;
+    default: return `strength ${number(s, 1)}`;
+  }
+};
+function ScoreBar({label, pct}) {
+  if (pct === null || pct === undefined) return <div className="top-pick-bar-row"><span>{label}</span><span className="muted">not recorded</span></div>;
+  return <div className="top-pick-bar-row"><span>{label}</span><div className="top-pick-track"><span style={{width: `${Math.max(0, Math.min(100, pct))}%`}} /></div><strong>{Math.round(pct)}</strong></div>;
+}
+function Outcome({row}) {
+  if (!row.signal_id || !row.outcome) return null;
+  if (row.outcome === 'FILLED') return <p className="top-pick-outcome">Paper filled at {money(row.fill_price)} × {row.fill_qty} share{row.fill_qty === 1 ? '' : 's'}{row.filled_at ? ` · ${dateIST(row.filled_at)}` : ''}</p>;
+  if (row.outcome === 'NOT FILLED') return <p className="top-pick-outcome">Not filled{row.outcome_reason ? ` — ${SKIP_REASONS[row.outcome_reason] ?? row.outcome_reason.replaceAll('_', ' ')}` : ''}</p>;
+  if (row.outcome === 'PENDING') return <p className="top-pick-outcome">Waiting for the fill session</p>;
+  if (row.outcome === 'EXPIRED') return <p className="top-pick-outcome">Expired — the fill session is over</p>;
+  return null;
+}
+function TopPickCard({strategy, rows}) {
+  const top = rows.find(r => r.rank === 1);
+  const backups = rows.filter(r => r.rank > 1);
+  const state = top?.state;
+  const rel = top && top.relative63 !== null && top.relative63 !== undefined
+    ? (top.relative63 >= 0 ? `beat Nifty by ${number(top.relative63 * 100, 1)} points over 63 sessions` : `trailed Nifty by ${number(-top.relative63 * 100, 1)} points over 63 sessions`) : null;
+  const vol = top && top.volume_ratio !== null && top.volume_ratio !== undefined ? `volume ${number(top.volume_ratio, 1)}x its 20-day average` : null;
+  const sharesText = top ? (top.shares_at_limit === null ? '—' : `${top.shares_at_limit} share${top.shares_at_limit === 1 ? '' : 's'} fit in ${inr(top.limit_inr_used)}`) : '';
+  return <article className="top-pick-card">
+    <div className="top-pick-head"><h3>{names[strategy - 1]}</h3>{state && <Badge tone={state === 'FINAL' ? 'green' : 'muted'}>{state === 'FINAL' ? 'final' : 'provisional until 09:10'}</Badge>}</div>
+    {!top && <p className="top-pick-empty">No pick recorded yet for this bar date.</p>}
+    {top && top.label === 'NO_SIGNAL' && <p className="top-pick-empty">No signal today</p>}
+    {top && top.label !== 'NO_SIGNAL' && <>
+      <div className="top-pick-symbol"><h4>{String(top.symbol).replace(/-EQ$/, '')}</h4><span>{top.name}</span>{top.not_affordable === 1 && <Badge tone="rose">not affordable</Badge>}</div>
+      {top.unopposed === 1
+        ? <p className="top-pick-unopposed">unopposed — the only signal today, so no score is shown.</p>
+        : <><div className="top-pick-score"><strong>Score {Math.round(top.score)}</strong><span>out of 100</span></div>
+          <ScoreBar label="Strength" pct={top.pct_strength} />
+          <ScoreBar label="Relative strength" pct={top.pct_relative63} />
+          <ScoreBar label="Volume" pct={top.pct_volume} /></>}
+      <p className="top-pick-why">{[measureSentence(top), rel, vol].filter(Boolean).join(' · ')}</p>
+      <p className="top-pick-counts">1 of {top.signals_n} signals today · {top.candidates_n} ranked</p>
+      <div className="top-pick-price"><div><small>Price of 1 share (last close)</small><strong>{money(top.ref_close)}</strong></div><div><small>Shares that fit</small><strong>{sharesText}</strong></div></div>
+      <Outcome row={top} />
+      {top.sector_cap_sector && <p className="top-pick-note">Sector-cap note: this signal was also flagged under the sector cap ({top.sector_cap_sector}).</p>}
+      {backups.length > 0 && <div className="top-pick-backups">{backups.map(b => <div className="top-pick-backup" key={b.rank}>
+        <div><strong>{String(b.symbol).replace(/-EQ$/, '')}</strong><small>{b.name}</small></div>
+        <span>Score {Math.round(b.score)}</span>
+        <span>{money(b.ref_close)}</span>
+        <span>{b.shares_at_limit === null ? '—' : `${b.shares_at_limit} fit in ${inr(b.limit_inr_used)}`}</span>
+        {b.not_affordable === 1 && <Badge tone="rose">not affordable</Badge>}
+      </div>)}</div>}
+    </>}
+    <p className="top-pick-honest">Scores are relative to today’s signals from this strategy only. They do not say a stock is strong in absolute terms.</p>
+  </article>;
+}
+export function TopPicksPanel({refreshKey}) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const c = new AbortController();
+    setData(null);
+    setError('');
+    fetch('/api/dashboard?view=toppicks&refresh=1', {signal: c.signal, cache: 'no-store'})
+      .then(async r => { if (!r.ok) throw new Error('Top picks could not be loaded.'); return r.json(); })
+      .then(d => { setData(d); setError(''); })
+      .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
+    return () => c.abort();
+  }, [refreshKey]);
+  if (error) return <div className="top-picks"><Empty title="Top picks are not available right now" text={error} /></div>;
+  if (!data) return <div className="top-picks"><Empty title="Reading top picks…" text="One pick per strategy, from today’s new paper signals." /></div>;
+  if (data.available === false) return <div className="top-picks"><Empty title="Top picks are not available yet" text="The scan has not recorded any top picks for this bar date." /></div>;
+  const byStrategy = {};
+  for (const r of data.rows ?? []) (byStrategy[r.strategy] ??= []).push(r);
+  return <div className="top-picks">
+    <div className="calm-heading"><div><span className="eyebrow">TOP PICKS</span><h2>One top pick per strategy</h2><p>Each strategy’s best of today’s new paper signals, plus two backups. Paper trading still takes every signal — these picks are for watching only.</p></div>{data.bar_date && <Badge>{data.bar_date}</Badge>}</div>
+    <div className="top-picks-grid">{[1, 2, 3, 4, 5, 6, 7].map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} />)}</div>
+  </div>;
+}
 export default function Beginner({live,error,refreshKey}){const status=todayStatus(live,error),[page,setPage]=useState(1),[positions,setPositions]=useState(null),[positionError,setPositionError]=useState('');const total=live?.totals.openPositions??0;const hp=live?.cappedLedger?.headline_net_pnl_paise,headline=hp===null||hp===undefined?null:hp/100;
  useEffect(()=>{if(!live)return;const c=new AbortController();fetch(`/api/dashboard?view=positions&limit=12&page=${page}&refresh=1`,{signal:c.signal,cache:'no-store'}).then(async r=>{if(!r.ok)throw new Error('Open positions could not be loaded.');return r.json();}).then(d=>{setPositions(d);setPositionError('');}).catch(e=>{if(e.name!=='AbortError')setPositionError(e.message);});return()=>c.abort();},[page,refreshKey,live]);
  return <div className="beginner"><div className="calm-intro"><span className="eyebrow">A LITTLE CLARITY, EVERY DAY</span><h1>Your swing-trading journal.</h1><p>Follow your paper trades, understand each setup, and let the market come to you.</p></div>
  <section id="today" className={`today-card ${status.tone}`}><div className="today-icon"><Activity size={27}/></div><div><span className="eyebrow">01 / TODAY’S STATUS</span><h2>{status.title}</h2><p>{status.text}</p>{live&&<small>Ledger checked {dateIST(live.readAt)}. {live.lastRuns[0]&&`Last engine check ${dateIST(live.lastRuns[0].at)}.`} A page refresh does not scan new candles.</small>}</div><Badge tone={status.tone}>{error?'Connection issue':!live?'Checking…':live.market.open?'Market open':'No rush'}</Badge></section>
  <section id="positions"><div className="calm-heading"><div><span className="eyebrow">02 / OPEN POSITIONS</span><h2>What you’re holding</h2><p>Separate paper positions for each stock and strategy. Prices are recorded marks, not guaranteed live quotes.</p></div>{live&&<Badge>{total} open</Badge>}</div>{positionError?<div className="notice amber">{positionError} Previously loaded positions may be outdated.</div>:null}{!live?<Empty title="Waiting for the paper ledger" text="Open positions cannot be confirmed while the connection is unavailable."/>:total===0?<div className="empty-position"><div className="leaf-circle"><Leaf size={32}/></div><h3>Room for the next good setup.</h3><p>No open paper positions. Waiting is part of swing trading — there is no need to invent a trade.</p></div>:<><div className="positions-grid">{(positions?.rows??[]).map(p=><PositionCard key={`${p.strategy}-${p.symbol}`} position={p} refreshKey={refreshKey}/>)}</div>{!positions&&<p className="gentle-note">Reading open positions…</p>}<div className="position-pagination"><span>Up to 12 positions per page · all {positions?.total??total} available</span><button disabled={page<=1} onClick={()=>setPage(page-1)}>Previous</button><span>{page}</span><button disabled={!positions||page*12>=positions.total} onClick={()=>setPage(page+1)}>Next</button></div></> }{live?.demoTrades?.length>0&&<div className="demo-section"><div className="calm-heading"><div><span className="eyebrow">ISOLATED VISIBILITY TEST</span><h3>Manual demo — not a strategy position</h3><p>Stored in Turso, separate from the real paper ledger.</p></div><Badge tone="amber">Excluded from totals</Badge></div><div className="positions-grid">{live.demoTrades.map(t=><DemoCard key={t.id} trade={t}/>)}</div></div>}</section>
+ <section id="top-picks"><TopPicksPanel refreshKey={refreshKey} /></section>
  <section id="curve"><Panel title="Cumulative paper P&L" kicker="03 / YOUR PAPER CURVE" aside={<Badge>Not a funded equity curve</Badge>}><p className="curve-explainer">There is no starting cash balance in this one-share simulation. This shows profit or loss, not a portfolio value or investment return.</p><PortfolioLine rows={live?.dailyHistory??[]}/><p className="gentle-note">Actual daily snapshots of realized + last-known unrealized P&L. Not a sum of daily totals. Missing observations stay missing; stale marks can affect the curve.</p></Panel></section>
  <section id="signals"><Panel title="Recent setups, simply explained" kicker="04 / RECENT SIGNALS" aside={<Badge>Latest 12</Badge>}>{live?<><SimpleSignals rows={live.recentSignals??[]}/>{live.demoTrades?.length>0&&<div className="demo-recent"><span className="eyebrow">MANUAL TEST RECORD · NOT A SIGNAL</span>{live.demoTrades.map(t=><div className="simple-signal" key={t.id}><div><strong>{t.symbol.replace(/-EQ$/,'')}</strong><small>{t.strategy_label} · BUY {t.qty} @ {money(t.entry_price)}</small></div><time>{dateIST(t.entry_at)}</time><Badge tone="amber">TEST · {t.status}</Badge></div>)}</div>}</>:<Empty title="Signals are not available yet" text="Reconnect to the paper ledger before checking for new setups."/>}<p className="gentle-note">Waiting means a paper order has not filled. Completed daily-candle signals become eligible next session; the engine needs a fresh Fyers quote during an approved market session.</p></Panel></section>
  <section id="performance"><div className="calm-heading"><div><span className="eyebrow">05 / THE SIMPLE SCORECARD</span><h2>Learn from the results.</h2><p>Paper results only. No historical backtests are mixed into these numbers.</p></div><ShieldCheck size={23}/></div><div className="simple-scorecard"><div><Wallet size={19}/><span>Headline paper P&L · capped master ledger</span><strong className={headline===null?'muted':headline<0?'negative':'positive'}>{headline===null?'Unavailable':money(headline)}</strong><p>Virtual {POLICY.master} master ledger ({POLICY.sleevesWord} {POLICY.sleeve} strategy sleeves) after modeled costs: sleeve cash plus last-known marks, minus starting capital.{live?.totals.staleMarks>0?' Some marks are stale.':''}{headline===null&&live?' A missing mark or fee record makes it unavailable, not zero.':''}</p><small className="gentle-note">Before costs, closed plus open: {money(live?.totals.total)}</small></div><div><TrendingUp size={19}/><span>Closed-trade win rate</span><strong>{!live?'Unavailable':live.closedStats?.winRate==null?'Not yet':number(live.closedStats.winRate)+'%'}</strong><p>{live?.closedStats?.count?`${live.closedStats.count} closed paper trades. The percentage that finished with a strictly positive profit.`:'This becomes meaningful after a paper position closes. No closed trades means no win rate — not a loss.'}</p></div><div><Clock3 size={19}/><span>Average time in a trade</span><strong>{!live?'Unavailable':live.closedStats?.averageHoldDays==null?'Not yet':number(live.closedStats.averageHoldDays,1)+' days'}</strong><p>Calendar days between matched paper buy and sell timestamps. Closed trades only; unmatched exits are omitted.{live?.closedStats?.matchedClosures>0?` Based on ${live.closedStats.matchedClosures} matched closures.`:''}</p></div></div><div className="calm-footnote"><ShieldCheck size={15}/>Paper only · new entries target {POLICY.target} in whole shares (9 Nov positions are legacy 1-share fills) · modeled costs · no real broker orders. Historical research figures are gross, survivorship-biased and not jointly tested.</div></section>

@@ -34,7 +34,12 @@ export function parseOptions(query={}){
  if(['scan','analytics','qualifiers'].includes(view)&&scope!=='all'||['scan','analytics','prefilter'].includes(view)&&strategy!==null)throw new Error('BAD_REQUEST');
  if(view==='qualifiers'&&strategy===null)throw new Error('BAD_REQUEST');
  const q=query.q;if(q!==undefined&&(!['qualifiers','prefilter'].includes(view)||typeof q!=='string'||q.length>60||!/^[A-Za-z0-9&_. -]*$/.test(q)))throw new Error('BAD_REQUEST');
- const allowed=new Set(['q','view','page','limit','strategy','scope','symbol','refresh','status','kind','accepted','book']);if(Object.keys(query).some(k=>!allowed.has(k)))throw new Error('BAD_REQUEST');
+ const allowed=new Set(['q','view','page','limit','strategy','scope','symbol','refresh','status','kind','accepted','book','bar_date']);if(Object.keys(query).some(k=>!allowed.has(k)))throw new Error('BAD_REQUEST');
+ // Top picks only: an optional bar date, validated YYYY-MM-DD. Any other
+ // view, or a malformed date, is rejected at the boundary (values are
+ // bound, never interpolated, in the view itself).
+ const barDate=query.bar_date;
+ if(barDate!==undefined&&(view!=='toppicks'||typeof barDate!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(barDate)))throw new Error('BAD_REQUEST');
  // Tab filters: each is bound to exactly one view and a fixed enum.
  const status=query.status,kind=query.kind,accepted=query.accepted;
  if(status!==undefined&&(view!=='signals'||!SIGNAL_STATUSES.includes(status)))throw new Error('BAD_REQUEST');
@@ -42,7 +47,7 @@ export function parseOptions(query={}){
  if(accepted!==undefined&&(view!=='quotes'||!['0','1'].includes(accepted)))throw new Error('BAD_REQUEST');
  if(LEDGER_VIEWS.includes(view)&&strategy!==null&&!STRATEGY_VIEWS.includes(view))throw new Error('BAD_REQUEST');
  const book=query.book;if(book!==undefined&&!isBook(book))throw new Error('BAD_REQUEST');
- return {view,page,limit,strategy,scope,book:book??ACTIVE_BOOK,...(q?{q}:{}),...(symbol?{symbol}:{}),...(status?{status}:{}),...(kind?{kind}:{}),...(accepted?{accepted:Number(accepted)}:{}),...(refresh==='1'?{forceRefresh:true}:{})};
+ return {view,page,limit,strategy,scope,book:book??ACTIVE_BOOK,...(q?{q}:{}),...(symbol?{symbol}:{}),...(status?{status}:{}),...(kind?{kind}:{}),...(accepted?{accepted:Number(accepted)}:{}),...(refresh==='1'?{forceRefresh:true}:{}),...(barDate?{bar_date:barDate}:{})};
 }
 let client;
 export function readConfig(env=process.env){

@@ -19,6 +19,7 @@ import corporate_actions as ca
 import pauses as pz
 import protective_stops as ps
 import sector_cap as sc
+import top_picks as tp
 import untradeable as ut
 import support_agent as sa
 import reference_feeds as rf
@@ -936,6 +937,72 @@ def _merge_input_audit(total,chunk):
 # is the longest horizon already in the repo (prefilter beta_intervals), so it
 # is the most conservative threshold. VVS and the senior must confirm it.
 STALE_HELD_SESSIONS=252
+def _top_pick_write(db,bar_date,candidates,excluded,missing_n,now_dt):
+ """Best-effort top-pick rank/write step (feature). Runs after the live
+ batch and audit events are flushed. Reads existing PROVISIONAL rows for
+ this bar_date, merges with this run's new candidates, re-ranks each
+ strategy, upserts rows (PROVISIONAL only), and stamps FINAL on a
+ complete scan (no symbol missing the target bar) or at/after the policy
+ stamp time (09:10 IST), whichever comes first. Never raises: any failure
+ is logged and the scan result is unchanged. Counts are logged only; the
+ scan report dict is untouched (its golden test compares it byte-identical)."""
+ bar_date=str(bar_date)
+ try:policy=tp.load_policy()
+ except Exception as ex:
+  try:log('top_pick_write_failed',error=type(ex).__name__,reason='policy_unreadable')
+  except Exception:pass
+  return {'written':0,'final':0,'late':0}
+ try:
+  weights=policy['weights'];limit=float(policy['real_money_limit_inr']);kept=int(policy['candidates_kept']);version=str(policy['version'])
+  hh,mm=str(policy['final_stamp_time_ist']).split(':');stamp_time=dt_time(int(hh),int(mm))
+  is_final=(int(missing_n)==0) or (now_dt.time()>=stamp_time)
+  created_at=now_dt.isoformat()
+  try:existing=db.query("SELECT * FROM paper_top_picks WHERE namespace=? AND bar_date=?",(NS,bar_date))
+  except Exception:existing=[]
+  provisional={};final_strategies=set();prior_excluded={}
+  for row in existing:
+   strategy=int(row['strategy'])
+   if row['state']=='FINAL':final_strategies.add(strategy)
+   elif row['state']=='PROVISIONAL':
+    comp=json.loads(row['components_json'] or '{}')
+    provisional.setdefault(strategy,[]).append({'strategy':strategy,'symbol':row['symbol'],'signal_id':row['signal_id'],'strength':comp.get('strength'),'relative63':comp.get('relative63'),'volume_ratio':comp.get('volume_ratio'),'prefilter_volume_ratio':comp.get('prefilter_volume_ratio'),'ref_close':row['ref_close'],'missing_inputs':comp.get('missing_inputs') or [],'strength_name':comp.get('measure_name')})
+    if int(row['rank'])==1:
+     try:prior_excluded[strategy]=json.loads(row['excluded_json'] or '[]')
+     except (ValueError,TypeError):prior_excluded[strategy]=[]
+  by_strategy={}
+  for c in candidates or []:by_strategy.setdefault(int(c['strategy']),[]).append(c)
+  excluded_by_strategy={}
+  for x in excluded or []:excluded_by_strategy.setdefault(int(x['strategy']),[]).append({'symbol':x['symbol'],'reason':x['reason']})
+  late=0;written=0;final=0;stm=[]
+  for strategy in range(1,8):
+   if strategy in final_strategies:
+    late+=len(by_strategy.get(strategy,[]))
+    for c in by_strategy.get(strategy,[]):
+     try:log('top_pick_late_signal_after_final',strategy=strategy,symbol=c.get('symbol'),bar_date=bar_date)
+     except Exception:pass
+    continue
+   merged_excluded={}
+   for x in prior_excluded.get(strategy,[])+excluded_by_strategy.get(strategy,[]):
+    merged_excluded.setdefault(x['symbol'],x)
+   merged=tp.merge_provisional(provisional.get(strategy,[]),by_strategy.get(strategy,[]),weights)
+   signals_n=len(merged)+len(merged_excluded)
+   if not merged:
+    if not is_final:continue
+    rows=tp.rows_for_strategy(strategy,bar_date,[],signals_n=signals_n,missing_n=int(missing_n),excluded=list(merged_excluded.values()),limit_inr=limit,ranking_version=version,state='FINAL',created_at=created_at,finalized_at=created_at,candidates_kept=kept)
+   else:
+    rows=tp.rows_for_strategy(strategy,bar_date,merged,signals_n=signals_n,missing_n=int(missing_n),excluded=list(merged_excluded.values()),limit_inr=limit,ranking_version=version,state='FINAL' if is_final else 'PROVISIONAL',created_at=created_at,finalized_at=created_at if is_final else None,candidates_kept=kept)
+   for row in rows:
+    stm.append(('INSERT INTO paper_top_picks(namespace,bar_date,strategy,rank,state,label,symbol,signal_id,score,unopposed,components_json,candidates_n,signals_n,missing_n,excluded_json,ref_close,shares_at_limit,not_affordable,limit_inr_used,ranking_version,created_at,finalized_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,strategy,rank) DO UPDATE SET state=excluded.state,label=excluded.label,symbol=excluded.symbol,signal_id=excluded.signal_id,score=excluded.score,unopposed=excluded.unopposed,components_json=excluded.components_json,candidates_n=excluded.candidates_n,signals_n=excluded.signals_n,missing_n=excluded.missing_n,excluded_json=excluded.excluded_json,ref_close=excluded.ref_close,shares_at_limit=excluded.shares_at_limit,not_affordable=excluded.not_affordable,limit_inr_used=excluded.limit_inr_used,ranking_version=excluded.ranking_version,finalized_at=excluded.finalized_at WHERE paper_top_picks.state=\'PROVISIONAL\'',(NS,row['bar_date'],row['strategy'],row['rank'],row['state'],row['label'],row['symbol'],row['signal_id'],row['score'],row['unopposed'],row['components_json'],row['candidates_n'],row['signals_n'],row['missing_n'],row['excluded_json'],row['ref_close'],row['shares_at_limit'],row['not_affordable'],row['limit_inr_used'],row['ranking_version'],row['created_at'],row['finalized_at'])))
+    written+=len(rows)
+    if is_final:final+=1
+   # Drop ranks that no longer exist, while still PROVISIONAL.
+   stm.append(('DELETE FROM paper_top_picks WHERE namespace=? AND bar_date=? AND strategy=? AND rank>? AND state=\'PROVISIONAL\'',(NS,bar_date,strategy,len(rows))))
+  if stm:_flush_stm(db,stm)
+  return {'written':written,'final':final,'late':late}
+ except Exception as ex:
+  try:log('top_pick_write_failed',error=type(ex).__name__)
+  except Exception:pass
+  return {'written':0,'final':0,'late':0}
 def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  t=now()
  if not bootstrap and not snapshot_only and (t.weekday()>=5 or not session(t.date())):return {'status':'not_verified_weekday_scan','signals_queued':0}
@@ -1029,6 +1096,15 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  except Exception as ex:
   try:log('sector_cap_ensure_failed',error=type(ex).__name__)
   except Exception:pass
+ # Top-pick ranking (feature): create paper_top_picks if the deploy never
+ # ran engine.init on this DB; idempotent and memoised per process, like
+ # sc.ensure. A failed ensure must not break the scan — the rank/write
+ # step below is best-effort and logs its own failure.
+ try:tp.ensure(db)
+ except Exception as ex:
+  try:log('top_pick_ensure_failed',error=type(ex).__name__)
+  except Exception:pass
+ top_pick_candidates=[];top_pick_excluded=[]
  sector_by_symbol=sc.sector_map();sector_state=sc.book_state(positions,sector_by_symbol);scan_sector_count={};scan_sector_notional={};sector_cap_skipped=0;sector_cap_skip_stm=[]
  # Corporate actions recorded for this bar or earlier, grouped by symbol.
  # Indicator inputs are back-adjusted for them (F07) so a split or bonus
@@ -1099,6 +1175,18 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
      if side=='BUY':
       _stm_append(db,stm,('INSERT OR IGNORE INTO paper_entry_gate_proofs VALUES(?,?,?,?,?)',(NS,sid,bar,sym,pf.POLICY['version'])))
       _stm_append(db,stm,("INSERT INTO paper_entry_input_proofs VALUES(?,?,?,?,?) ON CONFLICT(namespace,signal_id) DO UPDATE SET observed_at=excluded.observed_at,policy_version=excluded.policy_version,bar_date=excluded.bar_date WHERE (SELECT status FROM paper_signals WHERE namespace=paper_entry_input_proofs.namespace AND id=paper_entry_input_proofs.signal_id)='pending'",(NS,sid,si.POLICY['version'],bar,t.isoformat())))
+      # Top-pick ranking (feature): collect this new BUY's ranking inputs
+      # for the rank/write step after the live batch. Small dicts only, no
+      # frames. A failure here skips that candidate only; it never touches
+      # the live statements.
+      try:
+       _tp_inputs=tp.compute_inputs(strategy,f,gate,bar)
+       _tp_reason=tp.apply_filters(_tp_inputs,f,cap.POLICY['adv_floor_inr'],cap.POLICY['target_notional_inr'],lookback=cap.POLICY['adv_lookback_sessions'],excluded_sessions=MUHURAT_INDICATOR_EXCLUDED)
+       if _tp_reason:top_pick_excluded.append({'strategy':strategy,'symbol':sym,'reason':_tp_reason})
+       else:top_pick_candidates.append({'strategy':strategy,'symbol':sym,'signal_id':sid,**_tp_inputs})
+      except Exception as ex:
+       try:log('top_pick_candidate_failed',strategy=strategy,symbol=sym,error=type(ex).__name__)
+       except Exception:pass
      # Sector cap overlay (Decision 6), shadow only: evaluate the cap for
      # this BUY against the live book + BUYs already queued in this scan.
      # The live signal above is queued normally; a breach is recorded in
@@ -1188,6 +1276,17 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  for sym,decisions in strategy_audit.items():audit_events.append(al.event(sys.modules[__name__],'strategy_decisions',symbol=sym,bar_date=str(target),decisions=decisions))
  for sym in sorted(set(skipped)):audit_events.append(al.event(sys.modules[__name__],'strategy_decisions',outcome='not_evaluated',symbol=sym,bar_date=str(target),decisions=[{'strategy':i,'outcome':'not_evaluated','reason':'stale_stock_or_benchmark'} for i in range(1,8)]))
  _flush_stm(db,al.statements(audit_events))
+ # Top-pick ranking (feature): rank this bar's new BUY signals and write
+ # paper_top_picks, after the live batch and audit events are flushed.
+ # Best-effort: any failure is logged and the scan result is unchanged.
+ if not bootstrap and not snapshot_only:
+  try:
+   _tp_result=_top_pick_write(db,str(target),top_pick_candidates,top_pick_excluded,len(missing_target),t)
+   try:log('top_pick_scan',bar_date=str(target),written=_tp_result['written'],final=_tp_result['final'],late=_tp_result['late'])
+   except Exception:pass
+  except Exception as ex:
+   try:log('top_pick_write_failed',error=type(ex).__name__)
+   except Exception:pass
  if not NS.startswith('test_'):pd.DataFrame(qual).to_csv(rm.state_path(ROOT,'out/latest_qualifiers.csv'),index=False)
  report={'input_validation':input_audit,'target_completed_bar':str(target),'bootstrap':bootstrap,'funnel':funnel,'universe_symbols':len(syms),'frozen_universe_symbols':len(universe()),'excluded_audit_symbols':len(exclusions),'original_audit_universe':len(universe())+len(exclusions),'signals_queued':created,'shadow_signals_queued':shadow_created,'sector_cap_skipped':sector_cap_skipped,'sector_cap_policy':sc.VERSION,'latest_qualifiers':len(qual),'unavailable_current_symbols':skipped,'invalid_rows_excluded':invalid_count,'sync':sync_report,'no_backlog_fills':True,'screen_only':snapshot_only,'prefilter_policy':pf.POLICY,'prefilter_counts':{k:sum(r['status']==k for r in gates.values()) for k in ['PASS','FAIL','UNAVAILABLE']},'benchmark_sync_error':benchmark_error,'history_repair':repair_report,'reference_feeds':reference_report,'data_refresh_status':repair_report.get('status') if repair_report else 'not_requested'};_stm_append(db,stm,('INSERT INTO paper_scan_batches(namespace,bar_date,scanned_at,status,report_json) VALUES(?,?,?,?,?) ON CONFLICT(namespace,bar_date) DO UPDATE SET scanned_at=excluded.scanned_at,status=excluded.status,report_json=excluded.report_json',(NS,str(target),t.isoformat(),'partial' if skipped else 'ok',js(report))));_flush_stm(db,stm);db.run('scan','partial' if skipped else 'ok',**report);return report
 
