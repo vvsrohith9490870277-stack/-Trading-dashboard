@@ -178,6 +178,25 @@ class FyersTokenManager:
     def _can_login(self):
         return self.login_allowed() and self.credentials_present()
 
+    def _available_refresh_token(self):
+        """Refresh token from memory, the injected callback, or the store."""
+        if self._refresh_token:
+            return self._refresh_token
+        if self._stored_refresh_token is not None:
+            try:
+                token = self._stored_refresh_token()
+            except Exception:
+                token = None
+            if token:
+                return token
+        if self._token_store is not None:
+            try:
+                stored = self._token_store.get_token() or {}
+                return stored.get('refresh_token')
+            except Exception:
+                return None
+        return None
+
     def _secrets(self):
         return [self._env.get(k, '') for k in LOGIN_CREDS] + [
             self._env.get('FYERS_ACCESS_TOKEN', ''),
@@ -286,6 +305,11 @@ class FyersTokenManager:
         provided. Bounded: at most 3 attempts per rolling hour, a
         30-minute circuit after an auth failure, and on-demand
         attempts at most once per 10 minutes.
+
+        An open OTP-429 cooldown still allows the refresh-token grant
+        (validate-refresh-token) when a refresh token is available.
+        It never falls through to send_otp / TOTP while the circuit
+        is open. Trial mode still refuses all Fyers traffic.
         """
         now = self._now_fn()
         with self._lock:
@@ -296,7 +320,8 @@ class FyersTokenManager:
             if stored:
                 self._accept_store_token(stored)
                 return self._token
-            if self._circuit_open(now):
+            grant_only = self._circuit_open(now)
+            if grant_only and not self._available_refresh_token():
                 return None
             self._prune_attempts(now)
             if len(self._attempts) >= MAX_ATTEMPTS_PER_HOUR:
@@ -308,7 +333,10 @@ class FyersTokenManager:
                     and (now - self._last_attempt_at).total_seconds()
                     < ON_DEMAND_MIN_INTERVAL_S):
                 return None
-            if not self._can_login():
+            if grant_only:
+                if self._mode == 'trial':
+                    return None
+            elif not self._can_login():
                 return None
             self._attempts.append(now)
             if self._attempts_date != now.date():
@@ -316,33 +344,27 @@ class FyersTokenManager:
                 self._attempts_today = 0
             self._attempts_today += 1
             self._last_attempt_at = now
-        return self._do_refresh()
+        return self._do_refresh(allow_totp=not grant_only)
 
-    def _do_refresh(self):
-        """One login attempt (no lock held: this does network I/O)."""
+    def _do_refresh(self, allow_totp=True):
+        """One login attempt (no lock held: this does network I/O).
+
+        allow_totp=False is the OTP-429 cooldown path: only the
+        refresh-token grant may run. A grant failure leaves the
+        existing cooldown (including a 6-hour until) untouched.
+        """
         session = self._session_factory()
         creds = {k: self._env.get(k) for k in LOGIN_CREDS}
         creds['FYERS_REDIRECT_URI'] = self._env.get(
             'FYERS_REDIRECT_URI',
             'https://trade.fyers.in/api-login/redirect-uri/index.html')
-        refresh_token = self._refresh_token
-        if not refresh_token and self._stored_refresh_token is not None:
-            try:
-                refresh_token = self._stored_refresh_token()
-            except Exception:
-                refresh_token = None
-        if not refresh_token and self._token_store is not None:
-            try:
-                stored = self._token_store.get_token() or {}
-                refresh_token = stored.get('refresh_token')
-            except Exception:
-                refresh_token = None
+        refresh_token = self._available_refresh_token()
         if refresh_token:
             creds['FYERS_REFRESH_TOKEN'] = refresh_token
         error_code = None
         error_detail = None
         try:
-            result = self._attempt_login(creds, session)
+            result = self._attempt_login(creds, session, allow_totp=allow_totp)
         except fa.FyersAuthError as ex:
             error_code = str(ex) or 'token_refresh_failed'
             # The classified Fyers error detail (s, code, message),
@@ -368,6 +390,10 @@ class FyersTokenManager:
             self._last_error_code = error_code
             self._last_error_detail = error_detail
             if error_code in AUTH_ERROR_CODES:
+                # Do not shorten or rewrite a cooldown that is already
+                # open (the grant-only path after a send_otp 429).
+                if not allow_totp and self._circuit_open(self._now_fn()):
+                    return None
                 seconds = CIRCUIT_OPEN_SECONDS
                 if (error_code == 'send_otp_failed'
                         and isinstance(error_detail, dict)
@@ -376,13 +402,15 @@ class FyersTokenManager:
                 self._open_circuit(self._now_fn(), seconds=seconds)
             return None
 
-    def _attempt_login(self, creds, session):
+    def _attempt_login(self, creds, session, allow_totp=True):
         """Refresh-token path, then the full TOTP login. One attempt.
 
         The refresh-token failure never opens the circuit here: the
-        full login is still tried. Only a failed full login (or a
-        refresh-token failure with no login available) is an auth
-        failure for the circuit.
+        full login is still tried when allow_totp is True. Only a
+        failed full login (or a refresh-token failure with no login
+        available) is an auth failure for the circuit. When
+        allow_totp is False (OTP-429 cooldown), a grant failure or
+        missing refresh token raises and send_otp is never called.
         """
         if creds.get('FYERS_REFRESH_TOKEN'):
             try:
@@ -394,6 +422,9 @@ class FyersTokenManager:
                 return out
         else:
             refresh_error = None
+        if not allow_totp:
+            raise fa.FyersAuthError(
+                refresh_error or 'refresh_token_failed')
         if not self.credentials_present():
             raise fa.FyersAuthError(
                 refresh_error or 'refresh_token_failed')
