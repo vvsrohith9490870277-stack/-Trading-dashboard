@@ -24,7 +24,7 @@ flag is set.
 
 - **750 instance-hours/month** — the service can stay awake 24/7 only if
   it is the only free web service on the account. The keep-awake pinger
-  (§7) is set to Mon–Fri 07:45–19:00 IST, about 250 instance-hours a
+  (§7) is set to Mon–Fri 07:45–19:15 IST, about 253 instance-hours a
   month, leaving headroom.
 - **Spins down after 15 minutes without inbound HTTP traffic**; a cold
   start takes about 1 minute. The pinger (§7) keeps it awake during
@@ -129,11 +129,12 @@ during market hours so the worker keeps running.
    `<service>` with the Render service name).
 4. Method: `GET`. Timeout: 30 seconds.
 5. Schedule: every 5 minutes. Timezone: `Asia/Kolkata`.
-6. Restrict to **Mon–Fri, 07:45–19:00 IST** (the pinger's time
+6. Restrict to **Mon–Fri, 07:45–19:15 IST** (the pinger's time
    restriction / custom schedule — this is the minimum window the
    worker needs; it keeps the service awake through the 08:15
-   pre-flight, the 09:15–15:30 session and the 16:10 EOD, and lets it
-   sleep overnight).
+   pre-flight, the 09:15–15:30 session, the 16:10 EOD and the
+   evening jobs through the 19:00 slot, and lets it sleep
+   overnight).
 7. Notifications: on failure (email), after 2 consecutive failures.
 8. Save, then run it once by hand and confirm the run log shows
    HTTP 200.

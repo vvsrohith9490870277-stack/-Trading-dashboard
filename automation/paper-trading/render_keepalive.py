@@ -5,7 +5,11 @@ The free plan sleeps a web service after about 15 minutes without
 stop when that happens. Loopback requests do not count. Once some
 external request (cron-job.org, a dashboard visit, a manual /health)
 has woken the process, this module keeps it awake through weekday
-08:00-18:00 IST by GETting the service's own public URL.
+08:00 until 15 minutes past the last scheduled job (19:15 IST on
+today's schedule: last slot 19:00 + 15 min) by GETting the service's
+own public URL. The end is derived from render_schedule.json, so a
+later job is covered automatically; if the schedule cannot be read
+the fallback end is 19:15, never the old 18:00.
 
 It never talks to Fyers, never places an order, never writes the
 store, and never raises into the supervisor. RENDER_EXTERNAL_URL
@@ -15,14 +19,16 @@ to disable even when the URL is present.
 """
 from __future__ import annotations
 
+import json
 import os
 import random
 import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, time as dt_time, timedelta
+from pathlib import Path
 from urllib.parse import urlparse
-from datetime import datetime, time as dt_time
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo('Asia/Kolkata')
@@ -33,7 +39,11 @@ MIN_INTERVAL_S = 6 * 60
 TIMEOUT_S = 10
 RECHECK_S = 60
 WINDOW_START = dt_time(8, 0)
-WINDOW_END = dt_time(18, 0)
+# Fallback exclusive end, used when render_schedule.json cannot be
+# read. 19:15 is 15 minutes past today's last slot (19:00); a parse
+# error must never recreate the old 18:00 bug.
+WINDOW_END = dt_time(19, 15)
+SCHEDULE_PATH = Path(__file__).resolve().parent / 'render_schedule.json'
 URL_ENV = 'RENDER_EXTERNAL_URL'
 FLAG_ENV = 'RENDER_SELF_KEEPALIVE'
 
@@ -72,14 +82,78 @@ def default_status():
     return {'enabled': False, 'last_ok_at': None, 'last_error': None}
 
 
-def in_window(now, config=None):
-    """Weekdays 08:00-18:00 IST, skipping NSE holidays when config is given."""
+def _parse_hhmm(s):
+    h, m = str(s).split(':')
+    return dt_time(int(h), int(m))
+
+
+def _schedule_jobs(schedule):
+    """Enabled jobs from a schedule: raw dict, jobs list, or path.
+
+    A raw dict takes jobs from its 'jobs' list and from
+    modes.trial.jobs. A list is used as-is. A path is read as JSON.
+    Anything unreadable yields no jobs (caller falls back)."""
+    if schedule is None:
+        try:
+            schedule = json.loads(SCHEDULE_PATH.read_text())
+        except Exception:
+            return []
+    elif isinstance(schedule, (str, Path)):
+        try:
+            schedule = json.loads(Path(schedule).read_text())
+        except Exception:
+            return []
+    if isinstance(schedule, dict):
+        jobs = list(schedule.get('jobs') or [])
+        trial = (schedule.get('modes') or {}).get('trial') or {}
+        jobs.extend(trial.get('jobs') or [])
+        return jobs
+    if isinstance(schedule, list):
+        return schedule
+    return []
+
+
+def window_end_time(schedule=None, margin_minutes=15):
+    """Exclusive end of the keepalive window, derived from the schedule.
+
+    Latest expected end among enabled jobs in the live and trial
+    lists, plus the margin. Expected end is each slot in 'time' /
+    'times' plus 'timeout_s' when present (else 0). On today's
+    schedule that is 19:00 + 0 + 15 min = 19:15. 'catch_up_minutes'
+    is deliberately NOT added. When the schedule cannot be read, or
+    has no usable job, returns WINDOW_END (19:15)."""
+    latest = None
+    for job in _schedule_jobs(schedule):
+        if not job.get('enabled', True):
+            continue
+        times = job.get('times') or (
+            [job['time']] if job.get('time') else [])
+        timeout = job.get('timeout_s') or 0
+        for t in times:
+            try:
+                slot = _parse_hhmm(t)
+            except Exception:
+                continue
+            end = (datetime.combine(datetime.min.date(), slot)
+                   + timedelta(seconds=timeout))
+            if latest is None or end > latest:
+                latest = end
+    if latest is None:
+        return WINDOW_END
+    return (latest + timedelta(minutes=margin_minutes)).time()
+
+
+def in_window(now, config=None, schedule=None):
+    """Weekday window 08:00 to the derived end (19:15 today), IST.
+
+    Skips NSE holidays when config is given. The end is exclusive:
+    08:00 is in, the derived end is out."""
     if now.tzinfo is None:
         now = now.replace(tzinfo=IST)
     else:
         now = now.astimezone(IST)
     moment = now.timetz().replace(tzinfo=None)
-    if not (WINDOW_START <= moment < WINDOW_END):
+    if not (WINDOW_START <= moment < window_end_time(schedule)):
         return False
     return _is_keepalive_day(now.date(), config)
 
@@ -119,8 +193,10 @@ class KeepAlive:
     """One ping loop. Injectable clock/sleep/GET so tests never wait or net."""
 
     def __init__(self, config, env=None, get_fn=None, sleep_fn=None,
-                 now_fn=None, jitter_fn=None, stop_fn=None, state_fn=None):
+                 now_fn=None, jitter_fn=None, stop_fn=None, state_fn=None,
+                 schedule=None):
         self.config = config or {}
+        self._schedule = schedule
         self.env = dict(os.environ if env is None else env)
         self._get = get_fn or _default_get
         self._sleep = sleep_fn or time.sleep
@@ -171,7 +247,8 @@ class KeepAlive:
         while not self._stop():
             try:
                 now = self._now()
-                if enabled(self.env) and in_window(now, self.config):
+                if enabled(self.env) and in_window(
+                        now, self.config, self._schedule):
                     try:
                         self._ping(now)
                     except Exception as ex:
@@ -195,7 +272,7 @@ class KeepAlive:
 
 def start_keepalive_thread(config, stop_fn, env=None, state_fn=None,
                            get_fn=None, sleep_fn=None, now_fn=None,
-                           jitter_fn=None):
+                           jitter_fn=None, schedule=None):
     """Start at most one daemon loop. Returns the KeepAlive, or None."""
     global _instance
     if not enabled(env):
@@ -206,7 +283,7 @@ def start_keepalive_thread(config, stop_fn, env=None, state_fn=None,
         keeper = KeepAlive(
             config, env=env, get_fn=get_fn, sleep_fn=sleep_fn,
             now_fn=now_fn, jitter_fn=jitter_fn, stop_fn=stop_fn,
-            state_fn=state_fn)
+            state_fn=state_fn, schedule=schedule)
         thread = threading.Thread(target=_run_safe, args=(keeper,),
                                   daemon=True, name='render-self-keepalive')
         thread.start()
