@@ -12,7 +12,7 @@ export const RUN_KINDS=['monitor','scan','bootstrap','probe','init','pnl','statu
 export const FEE_KEYS=['brokerage','exchange','sebi','ipft','clearing','stt','stamp','gst','dp','dp_gst'];
 export const EXECUTION_PATHS=['LTP_LEGACY','FEED_OPEN','AUCTION_CAPTURE','FALLBACK_OPEN'];
 export const STOP_EXIT_REASONS=['trail_gap','trail_touch','observed_LTP_below_close_highwater_stop'];
-export const LEDGER_VIEWS=['trades','costs','credits','dataaudit','events'];
+export const LEDGER_VIEWS=['trades','costs','credits','dataaudit','events','toppicks'];
 export const STRATEGY_VIEWS=['fills','positions','signals','trades','costs','credits','events'];
 
 const num=v=>{if(v===null||v===undefined||v==='')return null;const n=Number(v);return Number.isFinite(n)?n:null;};
@@ -147,6 +147,58 @@ export async function readLedgerView(options,select,day,publicRows){
    const [count,raw]=await Promise.all([select(`SELECT COUNT(*) AS total FROM paper_events WHERE ${where}`,args),select(`SELECT event_type,severity,outcome,strategy,symbol,bar_date,source_at,data_json FROM paper_events WHERE ${where} ORDER BY source_at DESC LIMIT ? OFFSET ?`,[...args,...lim])]);
    return page(options,count,raw.map(r=>({event_type:word(r.event_type,/^[a-z_]{1,48}$/)??'event',severity:['INFO','WARN','ERROR','CRITICAL'].includes(r.severity)?r.severity:'INFO',outcome:word(r.outcome,/^[A-Za-z0-9_:]{1,80}$/)??'unclassified',strategy:int(r.strategy),symbol:r.symbol??null,bar_date:r.bar_date??null,source_at:r.source_at,...eventSummary(r.data_json)})),{available:true});
   }catch(e){if(missingTable(e))return page(options,[{total:0}],[],{available:false,reason:'audit_events_unavailable'});throw e;}
+ }
+ if(options.view==='toppicks'){
+  // One top pick per strategy per bar date, from paper_top_picks. Latest
+  // bar date with rows by default; an optional bar_date (validated in
+  // parseOptions) must be one of the last 10 bar dates with rows.
+  // Read budget: at most 11 distinct dates + 21 pick rows + at most 21
+  // rows from each of the four outcome joins = 116 rows per call.
+  const barDate=options.bar_date??null;
+  const joinRows=async(sql,args)=>{try{return await select(sql,args);}catch(e){if(missingTable(e))return [];throw e;}};
+  try{
+   const dates=await select('SELECT DISTINCT bar_date FROM paper_top_picks WHERE namespace=? ORDER BY bar_date DESC LIMIT 11',[ns]);
+   if(!dates.length)return page(options,[{total:0}],[],{available:false,reason:'top_picks_unavailable'});
+   const recent=dates.map(r=>r.bar_date);
+   const target=barDate??recent[0];
+   if(barDate!==null&&!recent.slice(0,10).includes(barDate))return page(options,[{total:0}],[],{available:false,reason:'bar_date_out_of_range'});
+   const raw=await select('SELECT bar_date,strategy,rank,state,label,symbol,signal_id,score,unopposed,components_json,candidates_n,signals_n,missing_n,excluded_json,ref_close,shares_at_limit,not_affordable,limit_inr_used,ranking_version,created_at,finalized_at FROM paper_top_picks WHERE namespace=? AND bar_date=? ORDER BY strategy,rank',[ns,target]);
+   const ids=[...new Set(raw.map(r=>r.signal_id).filter(Boolean))];
+   const inList=ids.length?`(${ids.map(()=>'?').join(',')})`:null;
+   const [fills,signals,skips,capSkips]=await Promise.all([
+    inList?joinRows(`SELECT signal_id,price,qty,filled_at FROM paper_fills WHERE namespace=? AND signal_id IN ${inList}`,[ns,...ids]):[],
+    inList?joinRows(`SELECT id,status FROM paper_signals WHERE namespace=? AND id IN ${inList}`,[ns,...ids]):[],
+    inList?joinRows(`SELECT signal_id,cause FROM paper_decisions WHERE namespace=? AND decision_type='SKIP' AND signal_id IN ${inList} ORDER BY seq DESC LIMIT 200`,[ns,...ids]):[],
+    inList?joinRows(`SELECT signal_id,sector FROM paper_sector_cap_skips WHERE namespace=? AND signal_id IN ${inList}`,[ns,...ids]):[],
+   ]);
+   const fillById=new Map(fills.map(f=>[f.signal_id,f]));
+   const statusById=new Map(signals.map(s=>[s.id,s.status]));
+   const skipById=new Map();for(const d of skips)if(!skipById.has(d.signal_id))skipById.set(d.signal_id,d.cause);
+   const capById=new Map(capSkips.map(c=>[c.signal_id,c.sector]));
+   const parseList=v=>{try{const x=JSON.parse(v);return Array.isArray(x)?x:[];}catch{return [];}};
+   const rows=raw.map(r=>{
+    const comp=parseJson(r.components_json);
+    const excluded=parseList(r.excluded_json).map(x=>({symbol:typeof x?.symbol==='string'&&/^[A-Z0-9&_.-]{1,80}$/.test(x.symbol)?x.symbol:null,reason:word(x?.reason,/^[A-Za-z0-9_]{1,64}$/)})).filter(x=>x.symbol!==null);
+    let outcome=null,outcome_reason=null,fill_price=null,fill_qty=null,filled_at=null;
+    if(r.signal_id){
+     const f=fillById.get(r.signal_id),st=statusById.get(r.signal_id),skip=skipById.get(r.signal_id);
+     const reason=skip===undefined?null:word(skip,/^[A-Z0-9_]{1,64}$/);
+     if(f){outcome='FILLED';fill_price=num(f.price);fill_qty=int(f.qty);filled_at=f.filled_at??null;}
+     else if(st==='filled')outcome='FILLED';
+     else if(st==='expired')outcome='EXPIRED';
+     else if(skip!==undefined){outcome='NOT FILLED';outcome_reason=reason;}
+     else if(st==='pending')outcome='PENDING';
+     else{outcome='NOT FILLED';outcome_reason=reason;}
+    }
+    const sector=capById.get(r.signal_id);
+    return {bar_date:r.bar_date,strategy:int(r.strategy),rank:int(r.rank),state:r.state==='FINAL'?'FINAL':'PROVISIONAL',label:['TOP_PICK','BACKUP','NO_SIGNAL'].includes(r.label)?r.label:'BACKUP',symbol:r.symbol??null,name:r.symbol?(instruments[r.symbol]?.name??r.symbol):null,signal_id:r.signal_id??null,score:num(r.score),unopposed:int(r.unopposed)===1?1:0,
+     strength:num(comp.strength),relative63:num(comp.relative63),volume_ratio:num(comp.volume_ratio),prefilter_volume_ratio:num(comp.prefilter_volume_ratio),pct_strength:num(comp.pct_strength),pct_relative63:num(comp.pct_relative63),pct_volume:num(comp.pct_volume),measure_name:word(comp.measure_name,/^[a-z0-9_]{1,64}$/),missing_inputs:parseList(JSON.stringify(comp.missing_inputs??[])).filter(x=>typeof x==='string'),
+     candidates_n:int(r.candidates_n),signals_n:int(r.signals_n),missing_n:int(r.missing_n),excluded,
+     ref_close:num(r.ref_close),shares_at_limit:int(r.shares_at_limit),not_affordable:int(r.not_affordable)===1?1:0,limit_inr_used:num(r.limit_inr_used),ranking_version:word(r.ranking_version,/^[a-z0-9_]{1,64}$/),created_at:r.created_at??null,finalized_at:r.finalized_at??null,
+     outcome,outcome_reason,fill_price,fill_qty,filled_at,sector_cap_sector:typeof sector==='string'&&sector.length<=80?sector:null};
+   });
+   return page(options,[{total:rows.length}],rows,{available:true,bar_date:target,bar_dates:recent.slice(0,10)});
+  }catch(e){if(missingTable(e))return page(options,[{total:0}],[],{available:false,reason:'top_picks_unavailable'});throw e;}
  }
  throw new Error('BAD_REQUEST');
 }

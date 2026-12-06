@@ -8,10 +8,15 @@ import {feeBreakdown,runSummary,eventSummary} from '../server/ledger-read.mjs';
 const clients=[];afterEach(()=>clients.splice(0).forEach(({db,dir})=>{db.close();rmSync(dir,{recursive:true,force:true});}));
 const engineSchema=readFileSync(process.cwd()+'/automation/paper-trading/schema.sql','utf8').split('\n').filter(l=>/CREATE TABLE IF NOT EXISTS paper_(fill_costs|cash_credits)\(/.test(l)).join('\n');
 const eventsSchema="CREATE TABLE IF NOT EXISTS paper_events(namespace TEXT NOT NULL,event_id TEXT NOT NULL,run_id TEXT NOT NULL,session_day TEXT NOT NULL,source_at TEXT NOT NULL,recorded_at TEXT NOT NULL,event_type TEXT NOT NULL,severity TEXT NOT NULL,outcome TEXT NOT NULL,strategy INTEGER,symbol TEXT,bar_date TEXT,signal_id TEXT,policy_version TEXT,input_policy_version TEXT,data_json TEXT NOT NULL,PRIMARY KEY(namespace,event_id));";
-async function fixture({costs=true,events=true}={}){
+const picksSchema=readFileSync(process.cwd()+'/automation/paper-trading/schema.sql','utf8').split('\n').filter(l=>/CREATE (TABLE|INDEX) IF NOT EXISTS paper_top_picks/.test(l)).join('\n');
+const decisionsSchema="CREATE TABLE IF NOT EXISTS paper_decisions(namespace TEXT NOT NULL,seq INTEGER NOT NULL,log_id TEXT NOT NULL,correlation_id TEXT NOT NULL,spawn_id TEXT,strategy INTEGER,decision_type TEXT NOT NULL,cause TEXT,rule TEXT,execution_path TEXT,symbol TEXT,signal_id TEXT,source_at TEXT NOT NULL,recorded_at TEXT NOT NULL,prev_hash TEXT NOT NULL,entry_hash TEXT NOT NULL,payload_json TEXT NOT NULL,PRIMARY KEY(namespace,seq));";
+const capSkipsSchema="CREATE TABLE IF NOT EXISTS paper_sector_cap_skips(namespace TEXT NOT NULL,signal_id TEXT NOT NULL,strategy INTEGER NOT NULL,symbol TEXT NOT NULL,sector TEXT NOT NULL,bar_date TEXT NOT NULL,reason TEXT NOT NULL,sector_positions INTEGER NOT NULL,sector_deployed_paise INTEGER NOT NULL,total_deployed_paise INTEGER NOT NULL,new_notional_paise INTEGER NOT NULL,cap_detail TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(namespace,signal_id));";
+async function fixture({costs=true,events=true,picks=false}={}){
  const dir=mkdtempSync(join(tmpdir(),'atlas-ledger-test-'));const db=createClient({url:'file:'+join(dir,'isolated.db')});clients.push({db,dir});
  await db.executeMultiple(readFileSync(process.cwd()+'/tests/paper-schema.sql','utf8'));await db.executeMultiple(readFileSync(process.cwd()+'/server/demo-schema.sql','utf8'));
- if(costs)await db.executeMultiple(engineSchema);if(events)await db.executeMultiple(eventsSchema);return db;
+ if(costs)await db.executeMultiple(engineSchema);if(events)await db.executeMultiple(eventsSchema);
+ if(picks){await db.executeMultiple(picksSchema);await db.executeMultiple(decisionsSchema);await db.executeMultiple(capSkipsSchema);}
+ return db;
 }
 const now=new Date('2026-11-09T10:00:00Z');const run=db=>async(sql,args)=>(await db.execute({sql,args})).rows;
 const read=(db,q)=>readDashboard(parseOptions(q),run(db),now);
@@ -88,6 +93,59 @@ describe('ledger tab adapters (isolated fixture)',()=>{
   expect(by['ABB-EQ']).toMatchObject({mark_state:'fresh',unrealized_pnl:20,unrealized_pct:10,cost_basis:200,market_value:220,high_water:100});
   expect(by['ACC-EQ'].mark_state).toBe('stale');expect(by['AGI-EQ']).toMatchObject({mark_state:'missing',unrealized_pnl:null,market_value:null});
   expect(p.market).toHaveProperty('open');
+ });
+ it('toppicks returns the latest bar date rows for paper_v2 only, ordered by strategy and rank',async()=>{
+  const db=await fixture({picks:true});
+  const comp=JSON.stringify({strength:1.75,relative63:0.15,volume_ratio:1.6,prefilter_volume_ratio:1.3,pct_strength:80,pct_relative63:70,pct_volume:60,measure_name:'donchian_breakout_atr',missing_inputs:[]});
+  const pick=(ns,bar,strategy,rank,label,symbol,sid,score,excluded='[]')=>db.execute({sql:'INSERT INTO paper_top_picks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',args:[ns,bar,strategy,rank,'FINAL',label,symbol,sid,score,0,comp,2,2,0,excluded,100,150,0,15000,'top_pick_v1','2026-11-09T16:00:00+05:30','2026-11-09T16:00:00+05:30']});
+  await pick('paper_v2','2026-11-06',1,1,'TOP_PICK','OLD-EQ','sig-old',90);
+  await pick('paper_v2','2026-11-09',1,1,'TOP_PICK','ABB-EQ','sig-aaa',80,'[{"symbol":"BBB-EQ","reason":"adv_below_floor"}]');
+  await pick('paper_v2','2026-11-09',1,2,'BACKUP','ACC-EQ','sig-bbb',60);
+  await pick('paper_v2','2026-11-09',2,1,'TOP_PICK','AIAENG-EQ','sig-ccc',70);
+  await pick('paper_v1','2026-11-09',1,1,'TOP_PICK','ABB-EQ','sig-v1',99);
+  const r=await read(db,{view:'toppicks'});
+  expect(r.available).toBe(true);expect(r.bar_date).toBe('2026-11-09');expect(r.total).toBe(3);
+  expect(r.rows.map(x=>[x.strategy,x.rank,x.symbol])).toEqual([[1,1,'ABB-EQ'],[1,2,'ACC-EQ'],[2,1,'AIAENG-EQ']]);
+  const top=r.rows[0];
+  expect(top).toMatchObject({state:'FINAL',label:'TOP_PICK',score:80,ref_close:100,shares_at_limit:150,not_affordable:0,limit_inr_used:15000,ranking_version:'top_pick_v1',name:'ABB India Ltd.'});
+  expect(top).toMatchObject({strength:1.75,relative63:0.15,volume_ratio:1.6,prefilter_volume_ratio:1.3,pct_strength:80,pct_relative63:70,pct_volume:60,measure_name:'donchian_breakout_atr',missing_inputs:[]});
+  expect(top.excluded).toEqual([{symbol:'BBB-EQ',reason:'adv_below_floor'}]);
+  expect(JSON.stringify(r)).not.toContain('sig-v1');
+  const older=await read(db,{view:'toppicks',bar_date:'2026-11-06'});
+  expect(older.bar_date).toBe('2026-11-06');expect(older.rows.map(x=>x.symbol)).toEqual(['OLD-EQ']);
+ });
+ it('toppicks outcome join gives FILLED, PENDING, NOT FILLED with the SKIP reason, and EXPIRED',async()=>{
+  const db=await fixture({picks:true});
+  const comp=JSON.stringify({strength:1,relative63:0.1,volume_ratio:1,prefilter_volume_ratio:1,pct_strength:100,pct_relative63:100,pct_volume:100,measure_name:'donchian_breakout_atr',missing_inputs:[]});
+  const pick=(strategy,symbol,sid)=>db.execute({sql:'INSERT INTO paper_top_picks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',args:['paper_v2','2026-11-09',strategy,1,'FINAL','TOP_PICK',symbol,sid,80,0,comp,1,1,0,'[]',100,150,0,15000,'top_pick_v1','2026-11-09T16:00:00+05:30','2026-11-09T16:00:00+05:30']});
+  const signal=(id,status)=>db.execute({sql:'INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?,?,?,?)',args:['paper_v2',id,1,'ABB-EQ','2026-11-09','BUY',status,'daily_entry','2026-11-09T08:45:00+05:30','2026-11-10']});
+  await pick(1,'ABB-EQ','sig-fill');await pick(2,'ACC-EQ','sig-pend');await pick(3,'AIAENG-EQ','sig-skip');await pick(4,'APLAPOLLO-EQ','sig-exp');
+  await signal('sig-fill','filled');await signal('sig-pend','pending');await signal('sig-skip','pending');await signal('sig-exp','expired');
+  await fill(db,1,'sig-fill',1,'ABB-EQ','BUY',5,101,'2026-11-10T09:20:00+05:30','daily_entry',0);
+  await db.execute({sql:'INSERT INTO paper_decisions(namespace,seq,log_id,correlation_id,strategy,decision_type,cause,rule,execution_path,symbol,signal_id,source_at,recorded_at,prev_hash,entry_hash,payload_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',args:['paper_v2',1,'l1','sig-skip',3,'SKIP','SLEEVE_SLOT_FULL','fill_blocked','LTP_LEGACY','AIAENG-EQ','sig-skip','2026-11-10T09:20:00+05:30','2026-11-10T09:20:00+05:30','0'.repeat(64),'0'.repeat(64),'{}']});
+  await db.execute({sql:'INSERT INTO paper_sector_cap_skips VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',args:['paper_v2','sig-skip',3,'AIAENG-EQ','Capital Goods','2026-11-09','sector_cap',3,100000,400000,50000,'sector_position_count','2026-11-09T08:45:00+05:30']});
+  const r=await read(db,{view:'toppicks'});
+  const by=Object.fromEntries(r.rows.map(x=>[x.signal_id,x]));
+  expect(by['sig-fill']).toMatchObject({outcome:'FILLED',fill_price:101,fill_qty:5,filled_at:'2026-11-10T09:20:00+05:30'});
+  expect(by['sig-pend']).toMatchObject({outcome:'PENDING',outcome_reason:null});
+  expect(by['sig-skip']).toMatchObject({outcome:'NOT FILLED',outcome_reason:'SLEEVE_SLOT_FULL',sector_cap_sector:'Capital Goods'});
+  expect(by['sig-exp']).toMatchObject({outcome:'EXPIRED'});
+ });
+ it('toppicks missing table is unavailable and a bar_date outside the last 10 is rejected',async()=>{
+  const missing=await fixture();
+  expect(await read(missing,{view:'toppicks'})).toMatchObject({available:false,reason:'top_picks_unavailable',rows:[],total:0});
+  const db=await fixture({picks:true});
+  const comp='{}';
+  for(let i=0;i<11;i++){
+   const bar=`2026-10-${String(20+i).padStart(2,'0')}`;
+   await db.execute({sql:'INSERT INTO paper_top_picks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',args:['paper_v2',bar,1,1,'FINAL','NO_SIGNAL',null,null,null,0,comp,0,0,0,'[]',null,null,null,15000,'top_pick_v1','2026-11-09T16:00:00+05:30','2026-11-09T16:00:00+05:30']});
+  }
+  expect(await read(db,{view:'toppicks',bar_date:'2026-10-20'})).toMatchObject({available:false,reason:'bar_date_out_of_range'});
+  const tenth=await read(db,{view:'toppicks',bar_date:'2026-10-21'});
+  expect(tenth.available).toBe(true);expect(tenth.bar_date).toBe('2026-10-21');
+  expect(()=>parseOptions({view:'toppicks',bar_date:"2026-11-09' OR '1'='1"})).toThrow('BAD_REQUEST');
+  expect(()=>parseOptions({view:'fills',bar_date:'2026-11-09'})).toThrow('BAD_REQUEST');
+  expect(()=>parseOptions({view:'toppicks',strategy:'1'})).toThrow('BAD_REQUEST');
  });
 });
 

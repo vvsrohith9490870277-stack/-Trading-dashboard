@@ -220,3 +220,94 @@ describe('ledger statistics', () => {
     expect(signalKind('observed_LTP_below_close_highwater_stop')).toBe('Stop exit');
   });
 });
+
+import {readFileSync} from 'node:fs';
+import {TopPicksPanel} from '../src/Beginner';
+
+const pickRow = (over = {}) => ({bar_date: '2026-11-09', strategy: 1, rank: 1, state: 'FINAL', label: 'TOP_PICK', symbol: 'ABB-EQ', name: 'ABB India Ltd.', signal_id: 'sig-1', score: 80, unopposed: 0, strength: 1.75, relative63: 0.15, volume_ratio: 1.6, prefilter_volume_ratio: 1.3, pct_strength: 80, pct_relative63: 70, pct_volume: 60, measure_name: 'donchian_breakout_atr', missing_inputs: [], candidates_n: 2, signals_n: 2, missing_n: 0, excluded: [], ref_close: 100, shares_at_limit: 150, not_affordable: 0, limit_inr_used: 15000, ranking_version: 'top_pick_v1', created_at: '2026-11-09T08:45:00+05:30', finalized_at: '2026-11-09T16:00:00+05:30', outcome: 'PENDING', outcome_reason: null, fill_price: null, fill_qty: null, filled_at: null, sector_cap_sector: null, ...over});
+const TOP_ROWS = [
+  pickRow({strategy: 1, symbol: 'ABB-EQ', name: 'ABB India Ltd.', signal_id: 'sig-1'}),
+  pickRow({strategy: 1, rank: 2, label: 'BACKUP', symbol: 'ACC-EQ', name: 'ACC Ltd.', signal_id: 'sig-1b', score: 60, ref_close: 50, shares_at_limit: 300}),
+  pickRow({strategy: 1, rank: 3, label: 'BACKUP', symbol: 'AIAENG-EQ', name: 'AIA Engineering Ltd.', signal_id: 'sig-1c', score: 40, ref_close: 200, shares_at_limit: 75}),
+  pickRow({strategy: 2, symbol: 'TCS-EQ', name: 'TCS Ltd.', signal_id: 'sig-2', score: 100, unopposed: 1, candidates_n: 1, signals_n: 1, state: 'PROVISIONAL', finalized_at: null, outcome: 'PENDING'}),
+  pickRow({strategy: 3, rank: 1, label: 'NO_SIGNAL', symbol: null, name: null, signal_id: null, score: null, candidates_n: 0, signals_n: 0, outcome: null}),
+  pickRow({strategy: 4, symbol: 'RELIANCE-EQ', name: 'Reliance Industries Ltd.', signal_id: 'sig-4', score: 70, ref_close: 20000, shares_at_limit: 0, not_affordable: 1, outcome: 'PENDING'}),
+  pickRow({strategy: 5, symbol: 'INFY-EQ', name: 'Infosys Ltd.', signal_id: 'sig-5', score: 75, outcome: 'FILLED', fill_price: 101, fill_qty: 5, filled_at: '2026-11-10T09:20:00+05:30'}),
+  pickRow({strategy: 6, symbol: 'HDFCBANK-EQ', name: 'HDFC Bank Ltd.', signal_id: 'sig-6', score: 65, outcome: 'NOT FILLED', outcome_reason: 'SLEEVE_SLOT_FULL', sector_cap_sector: 'Financial Services'}),
+  pickRow({strategy: 7, symbol: 'ABB-EQ', name: 'ABB India Ltd.', signal_id: 'sig-7', score: 55, outcome: 'PENDING'}),
+];
+const mockTopPicks = (rows = TOP_ROWS, extra = {}) => {
+  vi.stubGlobal('fetch', vi.fn(async url => {
+    if (String(url).includes('view=toppicks')) return {ok: true, json: async () => ({available: true, bar_date: '2026-11-09', bar_dates: ['2026-11-09'], total: rows.length, page: 1, limit: 25, rows, ...extra})};
+    return {ok: true, json: async () => ({rows: []})};
+  }));
+};
+
+describe('top picks panel', () => {
+  it('renders 7 independent strategy cards from fixture rows', async () => {
+    mockTopPicks();
+    render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('One top pick per strategy');
+    for (const name of ['Donchian / Turtle', 'Supertrend', 'RSI Pullback', 'Dual MA', 'Bollinger Reversion', 'MACD Trend', '52W Momentum']) expect(screen.getByText(name)).toBeInTheDocument();
+    expect(document.querySelectorAll('.top-pick-card')).toHaveLength(7);
+    expect(screen.getByText('Score 80')).toBeInTheDocument();
+    expect(screen.getAllByText('Strength')).toHaveLength(5);
+    expect(screen.getAllByText('Relative strength')).toHaveLength(5);
+    expect(screen.getAllByText('Volume')).toHaveLength(5);
+    expect(screen.getAllByText(/closed 1.8 ATR above its 20-day high/)).toHaveLength(6);
+    expect(screen.getAllByText(/beat Nifty by 15.0 points over 63 sessions/)).toHaveLength(6);
+    expect(screen.getAllByText(/volume 1.6x its 20-day average/)).toHaveLength(6);
+    expect(screen.getAllByText(/1 of 2 signals today/)).toHaveLength(5);
+    expect(screen.getAllByText('Scores are relative to today’s signals from this strategy only. They do not say a stock is strong in absolute terms.')).toHaveLength(7);
+  });
+  it('unopposed shows no score, NO_SIGNAL says no signal today, provisional and final are labelled', async () => {
+    mockTopPicks();
+    render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('One top pick per strategy');
+    const cards = document.querySelectorAll('.top-pick-card');
+    expect(within(cards[1]).getByText(/unopposed/)).toBeInTheDocument();
+    expect(within(cards[1]).queryByText(/^Score \d+$/)).toBeNull();
+    expect(within(cards[2]).getByText('No signal today')).toBeInTheDocument();
+    expect(within(cards[1]).getByText('provisional until 09:10')).toBeInTheDocument();
+    expect(within(cards[0]).getByText('final')).toBeInTheDocument();
+  });
+  it('not-affordable badge and shares-that-fit follow the stored limit, not a literal', async () => {
+    mockTopPicks();
+    const {rerender} = render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('One top pick per strategy');
+    const cards = document.querySelectorAll('.top-pick-card');
+    expect(within(cards[3]).getByText('not affordable')).toBeInTheDocument();
+    expect(within(cards[3]).getByText(/0 shares fit in ₹15,000/)).toBeInTheDocument();
+    const changed = TOP_ROWS.map(r => r.strategy === 4 ? {...r, ref_close: 20000, shares_at_limit: 1, not_affordable: 0, limit_inr_used: 20000} : r);
+    mockTopPicks(changed);
+    rerender(<TopPicksPanel refreshKey={1} />);
+    await screen.findByText(/1 share fit in ₹20,000/);
+    expect(screen.queryByText('not affordable')).toBeNull();
+  });
+  it('the same symbol in two strategies is shown twice, with FILLED and NOT FILLED outcomes', async () => {
+    mockTopPicks();
+    render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('One top pick per strategy');
+    expect(screen.getAllByText('ABB', {exact: true})).toHaveLength(2);
+    expect(screen.getByText(/Paper filled at ₹101.00 × 5 shares/)).toBeInTheDocument();
+    expect(screen.getByText(/Not filled — the strategy sleeve was full/)).toBeInTheDocument();
+    expect(screen.getByText(/Sector-cap note: this signal was also flagged under the sector cap \(Financial Services\)/)).toBeInTheDocument();
+  });
+  it('loading, unavailable and error states are honest', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+    const {rerender} = render(<TopPicksPanel refreshKey={0} />);
+    expect(screen.getByText('Reading top picks…')).toBeInTheDocument();
+    vi.stubGlobal('fetch', vi.fn(async () => ({ok: true, json: async () => ({available: false, reason: 'top_picks_unavailable'})})));
+    rerender(<TopPicksPanel refreshKey={1} />);
+    await screen.findByText('Top picks are not available yet');
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network down'); }));
+    rerender(<TopPicksPanel refreshKey={2} />);
+    await screen.findByText('Top picks are not available right now');
+  });
+  it('panel source has no forbidden wording', () => {
+    const src = readFileSync('src/Beginner.jsx', 'utf8');
+    expect(src).not.toMatch(/go\/no-go/i);
+    expect(src).not.toMatch(/pass\/fail/i);
+    expect(src).not.toMatch(/\bgate\b/i);
+  });
+});
