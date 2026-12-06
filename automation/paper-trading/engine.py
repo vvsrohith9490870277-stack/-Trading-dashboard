@@ -202,6 +202,10 @@ class RequestBudget:
  per-minute window as full for 5 s. Trial mode enforces min(config, trial cap).
  """
  RESTART_SAFETY_REQUESTS=20
+ # Phantom restart-safety padding is capped at this many requests in
+ # total per IST day (Grok decision 2026-12-04): a cold start adds at
+ # most RESTART_SAFETY_REQUESTS, and the day's adds stop at the cap.
+ RESTART_SAFETY_CAP_REQUESTS=100
  def __init__(self,path=None,clock=None,token_store=None,trial=None):
   self.path=Path(path or MD.get('budget_state_path') or 'fyers_request_budget.json')
   if not self.path.is_absolute():self.path=rm.state_dir(ROOT)/self.path
@@ -223,11 +227,28 @@ class RequestBudget:
   except Exception:state=None
   if not isinstance(state,dict):return dict(empty)
   if state.get('day')!=empty['day']:return dict(empty)
-  state.setdefault('by_route',{});state.setdefault('times',[]);state.setdefault('requests',0)
+  state.setdefault('by_route',{});state.setdefault('times',[]);state.setdefault('requests',0);state.setdefault('restart_safety_added',0)
+  # Phantom restart-safety padding is capped at 100 per IST day: a
+  # stored counter already inflated by phantom from before the cap is
+  # reconciled on load (only the first 100 counts), so a day inflated
+  # by repeated cold starts does not eat the session monitor's
+  # reserve. by_route is the authoritative record of real calls
+  # (record() writes requests and by_route together), so the clamp
+  # only ever removes phantom, never real usage.
+  real=sum(int(v) for v in (state['by_route'] or {}).values())
+  implied=max(0,int(state['requests'] or 0)-real)
+  if implied>self.RESTART_SAFETY_CAP_REQUESTS:
+   state['requests']=real+self.RESTART_SAFETY_CAP_REQUESTS;implied=self.RESTART_SAFETY_CAP_REQUESTS;self._dirty=True
+  if int(state['restart_safety_added'] or 0)!=implied:
+   state['restart_safety_added']=implied;self._dirty=True
   try:age=(self.clock()-datetime.fromisoformat(state['updated_at'])).total_seconds() if state.get('updated_at') else 9999
   except Exception:age=9999
   if age>10:
-   state['requests']=int(state.get('requests') or 0)+self.RESTART_SAFETY_REQUESTS
+   add=min(self.RESTART_SAFETY_REQUESTS,self.RESTART_SAFETY_CAP_REQUESTS-int(state['restart_safety_added'] or 0))
+   if add>0:
+    state['requests']=int(state.get('requests') or 0)+add;state['restart_safety_added']=int(state['restart_safety_added'] or 0)+add
+   # The 5-second restart-safety latch still applies on every cold
+   # start, even once the cap is reached (the wait is never weakened).
    state['minute_full_until']=(self.clock()+timedelta(seconds=5)).isoformat()
    self._dirty=True
   return state
@@ -1298,6 +1319,15 @@ def migrate(db):
  # untradeable.ensure() call in that process. Idempotent.
  db.batch([(ut.SCHEMA,())])
 SUPERVISION_COMMANDS = ('worker', 'ensure-monitor', 'health', 'preflight', 'ensure-session', 'guardian', 'replay-audit', 'export-logs', 'support', 'sessiond', 'ensure-sessiond', 'record-outages', 'adaptive-eod', 'retention')
+# The engine worker exits with this code when it stopped for auth
+# (paused_auth), so the supervisor can tell an auth loop from any
+# other exit; every other worker status exits 0 exactly as before.
+# Must match render_app.WORKER_PAUSED_AUTH_EXIT_CODE.
+WORKER_PAUSED_AUTH_EXIT_CODE=2
+def _worker_exit_code(out):
+ """Exit code for the `worker` command (2 on paused_auth, else 0)."""
+ if isinstance(out,dict) and out.get('status')=='paused_auth':return WORKER_PAUSED_AUTH_EXIT_CODE
+ return 0
 READ_ONLY_COMMANDS = ('trades-today', 'status', 'positions', 'pnl', 'charges', 'finance', 'overlap', 'funnel')
 
 def _ensure_session(e,db):
@@ -1469,7 +1499,11 @@ def main():
      return
     import sessiond as sd
     fn={'worker':au.worker,'ensure-monitor':au.ensure_monitor,'health':au.health,'preflight':au.preflight,'ensure-session':_ensure_session,'guardian':gd.run,'sessiond':sd.run,'ensure-sessiond':sd.ensure,'record-outages':au.record_outages}[args.command]
-    with al.scope(e,db,args.command):print(js(fn(e,db)))
+    with al.scope(e,db,args.command):
+     out=fn(e,db);print(js(out))
+    if args.command=='worker':
+     code=_worker_exit_code(out)
+     if code:sys.exit(code)
   except Exception as ex:
    print(js({'status':'failed','error':au.safe_error(ex),'paper_only':True}));sys.exit(1)
   return
