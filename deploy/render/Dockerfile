@@ -17,5 +17,10 @@ COPY automation/paper-trading/ ./automation/paper-trading/
 # live/ is copied whole (runner, shadow, config, tests); the service only
 # executes it via the engine.py adaptive-eod command.
 COPY live/ ./live/
+# Adaptive daily step (live/adaptive_daily.py) hashes the harness module
+# named by adaptive_policy.json (../../server/automation-read.mjs), so
+# server/ must be in the image too; without it the daily step dies with
+# harness_file_missing and the shadow never runs (F-01).
+COPY server/ ./server/
 WORKDIR /app/automation/paper-trading
 CMD ["python", "render_app.py"]
