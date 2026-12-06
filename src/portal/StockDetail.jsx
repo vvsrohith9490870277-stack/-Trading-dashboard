@@ -43,6 +43,7 @@ function SavedBacktest({file, strategyId, sym, runId}) {
       <Tile label="Mean / trade" value={pct(a.mean, 2, true)} tone={tone(a.mean)}/>
       <Tile label="Closed-index drawdown" value={a.maxDrawdown === null ? '—' : pct(a.maxDrawdown)} hint="Of the baseline-100 closed-trade index"/>
     </div>
+    <p className="ad-muted">Gross of costs, survivorship-biased (present-day universe), closed trades only.</p>
     <Section eyebrow="All years" title="Mean gross return per closed trade, by exit year"><Columns rows={allYears} describe={r => `${r.n} closed`}/></Section>
     <Section eyebrow={`${period} window`} title="Trades behind the numbers">
       <SortTable caption="saved trades" rows={a.trades} rowKey={(r, i) => r.entry_date + i} columns={[
