@@ -18,6 +18,7 @@ import capital as cap
 import corporate_actions as ca
 import pauses as pz
 import protective_stops as ps
+import sector_cap as sc
 import untradeable as ut
 import support_agent as sa
 import reference_feeds as rf
@@ -1041,6 +1042,18 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  _flush_stm(db,stm)
  # C1 shadow stops: pending shadow SELLs (paper_shadow_signals) so a second scan never queues a duplicate for the same position.
  shadow_pending={(r['strategy'],r['symbol'],'SELL') for r in db.query("SELECT strategy,symbol FROM paper_shadow_signals WHERE namespace=? AND status='pending'",(NS,))}
+ # Sector cap overlay (Decision 6), shadow only: sector map + open-book
+ # state for the cap evaluation. Live signals are never blocked by the cap.
+ # ensure() creates paper_sector_cap_skips if the deploy never ran
+ # engine.init on this DB (the Render supervisor never runs init); it is
+ # idempotent and memoised per process, like untradeable.ensure. A failed
+ # ensure must not break the scan either — the skip-row write below is
+ # best-effort, so a missing table can only lose the shadow detail row.
+ try:sc.ensure(db)
+ except Exception as ex:
+  try:log('sector_cap_ensure_failed',error=type(ex).__name__)
+  except Exception:pass
+ sector_by_symbol=sc.sector_map();sector_state=sc.book_state(positions,sector_by_symbol);scan_sector_count={};scan_sector_notional={};sector_cap_skipped=0;sector_cap_skip_stm=[]
  # Corporate actions recorded for this bar or earlier, grouped by symbol.
  # Indicator inputs are back-adjusted for them (F07) so a split or bonus
  # does not cause a false exit; the prefilter still sees raw prices and
@@ -1110,6 +1123,26 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
      if side=='BUY':
       _stm_append(db,stm,('INSERT OR IGNORE INTO paper_entry_gate_proofs VALUES(?,?,?,?,?)',(NS,sid,bar,sym,pf.POLICY['version'])))
       _stm_append(db,stm,("INSERT INTO paper_entry_input_proofs VALUES(?,?,?,?,?) ON CONFLICT(namespace,signal_id) DO UPDATE SET observed_at=excluded.observed_at,policy_version=excluded.policy_version,bar_date=excluded.bar_date WHERE (SELECT status FROM paper_signals WHERE namespace=paper_entry_input_proofs.namespace AND id=paper_entry_input_proofs.signal_id)='pending'",(NS,sid,si.POLICY['version'],bar,t.isoformat())))
+     # Sector cap overlay (Decision 6), shadow only: evaluate the cap for
+     # this BUY against the live book + BUYs already queued in this scan.
+     # The live signal above is queued normally; a breach is recorded in
+     # paper_sector_cap_skips + an audit event, never blocking live.
+     # SELLs are never evaluated (the cap only limits new entries).
+     # The skip row is kept OUT of the live batch (sector_cap_skip_stm):
+     # a bad close is not evaluable (notional_paise returns None for it),
+     # and the row is written best-effort after the live batch flushes.
+     if side=='BUY':
+      cap_result=sc.evaluate(strategy,sym,sc.notional_paise(x.close),sector_by_symbol,sector_state,scan_sector_count,scan_sector_notional)
+      if cap_result['blocked']:
+       sector_cap_skip_stm.append(('INSERT OR IGNORE INTO paper_sector_cap_skips(namespace,signal_id,strategy,symbol,sector,bar_date,reason,sector_positions,sector_deployed_paise,total_deployed_paise,new_notional_paise,cap_detail,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(NS,sid,strategy,sym,cap_result['sector'],bar,'sector_cap',cap_result['sector_positions'],cap_result['sector_deployed_paise'],cap_result['total_deployed_paise'],cap_result['new_notional_paise'],cap_result['detail'],t.isoformat())))
+       audit_events.append(al.event(sys.modules[__name__],'sector_cap_skipped',strategy=strategy,symbol=sym,signal_id=sid,bar_date=bar,reason='sector_cap',sector=cap_result['sector'],sector_positions=cap_result['sector_positions'],sector_deployed_paise=cap_result['sector_deployed_paise'],total_deployed_paise=cap_result['total_deployed_paise'],new_notional_paise=cap_result['new_notional_paise'],cap_detail=cap_result['detail']))
+       sector_cap_skipped+=1
+      elif cap_result['reason'] == 'ok':
+       # Only an evaluated, unblocked BUY counts toward the cap for later
+       # signals in this scan (a blocked BUY would not become a position in
+       # shadow, and a not-evaluable one has no usable notional or sector).
+       scan_sector_count[(strategy,cap_result['sector'])]=scan_sector_count.get((strategy,cap_result['sector']),0)+1
+       scan_sector_notional[cap_result['sector']]=scan_sector_notional.get(cap_result['sector'],0)+cap_result['new_notional_paise']
     # C1 protective stop for S1-S6, shadow only: when a held position's daily
     # close touches the stop (entry - 2xATR(14), capped at entry*0.90) and no
     # live exit was queued for it, record a SELL in paper_shadow_signals for
@@ -1136,6 +1169,18 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
     _stm_append(db,stm,('UPDATE paper_watermarks SET bar_date=? WHERE namespace=? AND strategy=? AND symbol=?',(bar,NS,strategy,sym)))
   del raw_c,details_c,_audit_c,valid_c
  _flush_stm(db,stm)
+ # Sector cap skips are shadow-only: write them AFTER the live batch above
+ # has flushed, best-effort. If the table is missing (the deploy never ran
+ # engine.init and ensure() also failed) or the write fails for any other
+ # reason, the failure is logged and the scan continues — the live
+ # signals are already queued and the audit event (flushed later, from
+ # audit_events) still records the block. A lost row only loses detail.
+ if sector_cap_skip_stm:
+  try:_flush_stm(db,sector_cap_skip_stm)
+  except Exception as ex:
+   try:log('sector_cap_skip_write_failed',error=type(ex).__name__,rows=len(sector_cap_skip_stm))
+   except Exception:pass
+  finally:del sector_cap_skip_stm[:]
  # Defence in depth (I23 rework, Grok review): when most of the
  # symbols that have any history are missing the target bar — e.g. a
  # scan after the 16:00 completed-bar cutoff, when today's bar is not
@@ -1168,7 +1213,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  for sym in sorted(set(skipped)):audit_events.append(al.event(sys.modules[__name__],'strategy_decisions',outcome='not_evaluated',symbol=sym,bar_date=str(target),decisions=[{'strategy':i,'outcome':'not_evaluated','reason':'stale_stock_or_benchmark'} for i in range(1,8)]))
  _flush_stm(db,al.statements(audit_events))
  if not NS.startswith('test_'):pd.DataFrame(qual).to_csv(rm.state_path(ROOT,'out/latest_qualifiers.csv'),index=False)
- report={'input_validation':input_audit,'target_completed_bar':str(target),'bootstrap':bootstrap,'funnel':funnel,'universe_symbols':len(syms),'frozen_universe_symbols':len(universe()),'excluded_audit_symbols':len(exclusions),'original_audit_universe':len(universe())+len(exclusions),'signals_queued':created,'shadow_signals_queued':shadow_created,'latest_qualifiers':len(qual),'unavailable_current_symbols':skipped,'invalid_rows_excluded':invalid_count,'sync':sync_report,'no_backlog_fills':True,'screen_only':snapshot_only,'prefilter_policy':pf.POLICY,'prefilter_counts':{k:sum(r['status']==k for r in gates.values()) for k in ['PASS','FAIL','UNAVAILABLE']},'benchmark_sync_error':benchmark_error,'history_repair':repair_report,'reference_feeds':reference_report,'data_refresh_status':repair_report.get('status') if repair_report else 'not_requested'};_stm_append(db,stm,('INSERT INTO paper_scan_batches(namespace,bar_date,scanned_at,status,report_json) VALUES(?,?,?,?,?) ON CONFLICT(namespace,bar_date) DO UPDATE SET scanned_at=excluded.scanned_at,status=excluded.status,report_json=excluded.report_json',(NS,str(target),t.isoformat(),'partial' if skipped else 'ok',js(report))));_flush_stm(db,stm);db.run('scan','partial' if skipped else 'ok',**report);return report
+ report={'input_validation':input_audit,'target_completed_bar':str(target),'bootstrap':bootstrap,'funnel':funnel,'universe_symbols':len(syms),'frozen_universe_symbols':len(universe()),'excluded_audit_symbols':len(exclusions),'original_audit_universe':len(universe())+len(exclusions),'signals_queued':created,'shadow_signals_queued':shadow_created,'sector_cap_skipped':sector_cap_skipped,'sector_cap_policy':sc.VERSION,'latest_qualifiers':len(qual),'unavailable_current_symbols':skipped,'invalid_rows_excluded':invalid_count,'sync':sync_report,'no_backlog_fills':True,'screen_only':snapshot_only,'prefilter_policy':pf.POLICY,'prefilter_counts':{k:sum(r['status']==k for r in gates.values()) for k in ['PASS','FAIL','UNAVAILABLE']},'benchmark_sync_error':benchmark_error,'history_repair':repair_report,'reference_feeds':reference_report,'data_refresh_status':repair_report.get('status') if repair_report else 'not_requested'};_stm_append(db,stm,('INSERT INTO paper_scan_batches(namespace,bar_date,scanned_at,status,report_json) VALUES(?,?,?,?,?) ON CONFLICT(namespace,bar_date) DO UPDATE SET scanned_at=excluded.scanned_at,status=excluded.status,report_json=excluded.report_json',(NS,str(target),t.isoformat(),'partial' if skipped else 'ok',js(report))));_flush_stm(db,stm);db.run('scan','partial' if skipped else 'ok',**report);return report
 
 def missed_trail_touch(p,g,previous):
  """Alert only (never a fill, never backdated): a completed bar after `previous` touched the Strategy 07 trail level while the
