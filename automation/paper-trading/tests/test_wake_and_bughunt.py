@@ -138,6 +138,22 @@ class SyncBudgetWaitTests(unittest.TestCase):
   api,calls=self.api(lambda n:'market_data_budget_exhausted_minute' if n in (2,3) else None);slept=[]
   r=e.sync(self.db,api,date(2026,11,11),['AAA-EQ','BBB-EQ','CCC-EQ'],sleep=slept.append,wait_budget=True)
   self.assertIsNone(r['stopped']);self.assertEqual(r['deferred'],0);self.assertEqual(r['candidate_candles'],3);self.assertEqual(len(slept),2);self.assertGreater(r['budget_wait_seconds'],0)
+ def test_evening_job_waits_out_restart_safety_latch(self):
+  # dcb264a renamed the 5 s post-restart latch; evening sync must
+  # wait it out the same way it waits out the per-minute cap, so a
+  # short-lived sync-history child does not exit 1 immediately.
+  api,calls=self.api(lambda n:'market_data_budget_restart_safety' if n==1 else None);slept=[]
+  r=e.sync(self.db,api,date(2026,11,11),['AAA-EQ','BBB-EQ','CCC-EQ'],sleep=slept.append,wait_budget=True)
+  self.assertIsNone(r['stopped']);self.assertEqual(r['deferred'],0);self.assertEqual(r['candidate_candles'],3)
+  self.assertEqual(slept,[5]);self.assertGreater(r['budget_wait_seconds'],0)
+ def test_morning_path_still_raises_restart_safety(self):
+  # Without wait_budget the latch must still propagate (morning
+  # capped sync must not hang, and the error name must stay).
+  api,calls=self.api(lambda n:'market_data_budget_restart_safety' if n==1 else None);slept=[]
+  with self.assertRaises(RuntimeError) as cm:
+   e.sync(self.db,api,date(2026,11,11),['AAA-EQ','BBB-EQ','CCC-EQ'],sleep=slept.append)
+  self.assertEqual(str(cm.exception),'market_data_budget_restart_safety')
+  self.assertEqual(slept,[])
  def test_default_and_morning_paths_still_stop(self):
   api,calls=self.api(lambda n:'market_data_budget_exhausted_minute' if n==2 else None);slept=[]
   r=e.sync(self.db,api,date(2026,11,11),['AAA-EQ','BBB-EQ','CCC-EQ'],sleep=slept.append)
