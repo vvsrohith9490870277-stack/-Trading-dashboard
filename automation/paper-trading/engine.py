@@ -18,7 +18,6 @@ import capital as cap
 import corporate_actions as ca
 import pauses as pz
 import protective_stops as ps
-import sector_cap as sc
 import untradeable as ut
 import support_agent as sa
 import reference_feeds as rf
@@ -122,6 +121,16 @@ def completed_day(t):
   if s is None:raise RuntimeError('calendar_unverified_completed_session')
   if s and (d<t.date() or t.timetz().replace(tzinfo=None)>=COMPLETED_CUTOFF):return d
  raise RuntimeError('no_completed_session')
+def _range_has_trading_day(start,target):
+ """True if any day in [start, target] is a trading day (truthy session()).
+ Scans back from target, so the common case (target is a trading day)
+ answers on the first check. Weekends, holidays and unverified days
+ (session() None) do not count."""
+ d=target
+ while d>=start:
+  if session(d):return True
+  d-=timedelta(days=1)
+ return False
 def reference_day(t):
  """Session the guards apply to: today until today's close, otherwise the next verified session."""
  s=session(t.date())
@@ -791,6 +800,7 @@ def sync(db,api,target,symbols,max_requests=None,sleep=time.sleep,wait_budget=Fa
  The uncapped evening job waits out the shared per-second/per-minute window (bounded by history_sync_max_budget_wait_seconds) instead of
  stopping after one minute's worth of requests, and defers a symbol on an isolated transport failure instead of aborting the whole sync."""
  cv={x['symbol']:x['dmax'] for x in db.query('SELECT symbol,MAX(trade_date) AS dmax FROM daily_ohlcv GROUP BY symbol')};n=0;invalid=[];pending_sync=[];requests=0;deferred=[];stopped=None
+ empty_trading_days=[];fetched=0;fetched_trading_day=False
  waited=0.0;wait_cap=float(CFG.get('history_sync_max_budget_wait_seconds') or 0) if wait_budget and max_requests is None else 0.0;step=float(CFG.get('history_sync_budget_wait_step_seconds') or 5)
  transport=0;transport_max=int(CFG.get('history_sync_transport_failures_max') or 0);transport_failed=[]
  missing=[sym for sym in symbols if cv.get(sym,'')<str(target)]
@@ -815,6 +825,15 @@ def sync(db,api,target,symbols,max_requests=None,sleep=time.sleep,wait_budget=Fa
      transport+=1;transport_failed.append(sym);deferred.append(sym);break
     raise
   if candles is None:continue
+  # O-4/Q3: an empty candle list on a range that includes a trading
+  # day is a real hole (the symbol is silently skipped); on a
+  # holiday/weekend-only range it is expected and not a failure.
+  # fetched/fetched_trading_day let sync_history tell the two apart
+  # when nothing was resolved at all.
+  has_trading_day=_range_has_trading_day(start,target);fetched+=1
+  if has_trading_day:fetched_trading_day=True
+  if not candles and has_trading_day:
+   empty_trading_days.append({'symbol':sym,'reason':'empty_candles_on_trading_day','start':str(start),'target':str(target)})
   st=[]
   for c in candles:
    ts,o,h,l,cl,v=c[:6];d=datetime.fromtimestamp(ts,IST).date()
@@ -828,8 +847,8 @@ def sync(db,api,target,symbols,max_requests=None,sleep=time.sleep,wait_budget=Fa
   if len(pending_sync)>=150:db.batch(pending_sync);pending_sync=[]
  db.batch(pending_sync)
  budget=api.budget_snapshot() if hasattr(api,'budget_snapshot') else None
- log('history_sync',candidate_candles=n,unavailable=invalid,requests=requests,deferred=len(deferred),stopped=stopped,fyers_budget=budget,budget_wait_seconds=round(waited,1),transport_failed=transport_failed)
- return {'candidate_candles':n,'unavailable':invalid,'requests':requests,'missing_before':len(missing),'deferred':len(deferred),'stopped':stopped,'fyers_budget':budget,'budget_wait_seconds':round(waited,1),'transport_failed':transport_failed}
+ log('history_sync',candidate_candles=n,unavailable=invalid,requests=requests,deferred=len(deferred),stopped=stopped,fyers_budget=budget,budget_wait_seconds=round(waited,1),transport_failed=transport_failed,empty_trading_days=empty_trading_days)
+ return {'candidate_candles':n,'unavailable':invalid,'requests':requests,'missing_before':len(missing),'deferred':len(deferred),'stopped':stopped,'fyers_budget':budget,'budget_wait_seconds':round(waited,1),'transport_failed':transport_failed,'empty_trading_days':empty_trading_days,'all_fetched_ranges_non_trading':bool(fetched and not fetched_trading_day)}
 
 def _drain_minute_window(api,sleep=time.sleep):
  """Let the shared per-minute Fyers window empty (at most ~61s) so the benchmark/repair requests that follow the stock sync are not refused."""
@@ -861,8 +880,12 @@ def sync_history(db,api=None):
  # 0-candle sync with symbols still missing (e.g. every symbol
  # invalid) must not look done. A universe already up to date
  # (missing_before == 0) stays 'ok'.
- unresolved = (stock.get('missing_before') or 0) > 0 and (stock.get('candidate_candles') or 0) == 0
- report={'status':'partial' if stock.get('deferred') or stock.get('stopped') or benchmark_error or unresolved else 'ok','target_completed_bar':str(target),'sync':stock,'benchmark_sync_error':benchmark_error,'history_repair':repair,'fyers_budget':budget,'universe_symbols':len(syms)}
+ # O-4/Q3: a mixed sync is 'partial' too when any symbol came back
+ # empty on a trading day (empty_trading_days), even though other
+ # symbols resolved. And a 0-candle sync whose every fetched range
+ # had no trading day (holiday/weekend-only) is 'ok', not 'partial'.
+ unresolved = (stock.get('missing_before') or 0) > 0 and (stock.get('candidate_candles') or 0) == 0 and not stock.get('all_fetched_ranges_non_trading')
+ report={'status':'partial' if stock.get('deferred') or stock.get('stopped') or benchmark_error or unresolved or stock.get('empty_trading_days') else 'ok','target_completed_bar':str(target),'sync':stock,'benchmark_sync_error':benchmark_error,'history_repair':repair,'fyers_budget':budget,'universe_symbols':len(syms)}
  al.emit(e,db,'sync_completed',target_completed_bar=str(target),symbols_count=len(syms),job='sync-history',requests=stock.get('requests'),deferred=stock.get('deferred'),stopped=stock.get('stopped'),fyers_budget=budget)
  log('sync_history',**{k:report[k] for k in report if k!='history_repair'});db.run('sync-history',report['status'],**{k:v for k,v in report.items() if k!='history_repair'});return report
 _HISTORY_COLS=['symbol','trade_date','open','high','low','close','volume']
@@ -1018,18 +1041,6 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  _flush_stm(db,stm)
  # C1 shadow stops: pending shadow SELLs (paper_shadow_signals) so a second scan never queues a duplicate for the same position.
  shadow_pending={(r['strategy'],r['symbol'],'SELL') for r in db.query("SELECT strategy,symbol FROM paper_shadow_signals WHERE namespace=? AND status='pending'",(NS,))}
- # Sector cap overlay (Decision 6), shadow only: sector map + open-book
- # state for the cap evaluation. Live signals are never blocked by the cap.
- # ensure() creates paper_sector_cap_skips if the deploy never ran
- # engine.init on this DB (the Render supervisor never runs init); it is
- # idempotent and memoised per process, like untradeable.ensure. A failed
- # ensure must not break the scan either — the skip-row write below is
- # best-effort, so a missing table can only lose the shadow detail row.
- try:sc.ensure(db)
- except Exception as ex:
-  try:log('sector_cap_ensure_failed',error=type(ex).__name__)
-  except Exception:pass
- sector_by_symbol=sc.sector_map();sector_state=sc.book_state(positions,sector_by_symbol);scan_sector_count={};scan_sector_notional={};sector_cap_skipped=0;sector_cap_skip_stm=[]
  # Corporate actions recorded for this bar or earlier, grouped by symbol.
  # Indicator inputs are back-adjusted for them (F07) so a split or bonus
  # does not cause a false exit; the prefilter still sees raw prices and
@@ -1099,26 +1110,6 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
      if side=='BUY':
       _stm_append(db,stm,('INSERT OR IGNORE INTO paper_entry_gate_proofs VALUES(?,?,?,?,?)',(NS,sid,bar,sym,pf.POLICY['version'])))
       _stm_append(db,stm,("INSERT INTO paper_entry_input_proofs VALUES(?,?,?,?,?) ON CONFLICT(namespace,signal_id) DO UPDATE SET observed_at=excluded.observed_at,policy_version=excluded.policy_version,bar_date=excluded.bar_date WHERE (SELECT status FROM paper_signals WHERE namespace=paper_entry_input_proofs.namespace AND id=paper_entry_input_proofs.signal_id)='pending'",(NS,sid,si.POLICY['version'],bar,t.isoformat())))
-     # Sector cap overlay (Decision 6), shadow only: evaluate the cap for
-     # this BUY against the live book + BUYs already queued in this scan.
-     # The live signal above is queued normally; a breach is recorded in
-     # paper_sector_cap_skips + an audit event, never blocking live.
-     # SELLs are never evaluated (the cap only limits new entries).
-     # The skip row is kept OUT of the live batch (sector_cap_skip_stm):
-     # a bad close is not evaluable (notional_paise returns None for it),
-     # and the row is written best-effort after the live batch flushes.
-     if side=='BUY':
-      cap_result=sc.evaluate(strategy,sym,sc.notional_paise(x.close),sector_by_symbol,sector_state,scan_sector_count,scan_sector_notional)
-      if cap_result['blocked']:
-       sector_cap_skip_stm.append(('INSERT OR IGNORE INTO paper_sector_cap_skips(namespace,signal_id,strategy,symbol,sector,bar_date,reason,sector_positions,sector_deployed_paise,total_deployed_paise,new_notional_paise,cap_detail,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(NS,sid,strategy,sym,cap_result['sector'],bar,'sector_cap',cap_result['sector_positions'],cap_result['sector_deployed_paise'],cap_result['total_deployed_paise'],cap_result['new_notional_paise'],cap_result['detail'],t.isoformat())))
-       audit_events.append(al.event(sys.modules[__name__],'sector_cap_skipped',strategy=strategy,symbol=sym,signal_id=sid,bar_date=bar,reason='sector_cap',sector=cap_result['sector'],sector_positions=cap_result['sector_positions'],sector_deployed_paise=cap_result['sector_deployed_paise'],total_deployed_paise=cap_result['total_deployed_paise'],new_notional_paise=cap_result['new_notional_paise'],cap_detail=cap_result['detail']))
-       sector_cap_skipped+=1
-      elif cap_result['reason'] == 'ok':
-       # Only an evaluated, unblocked BUY counts toward the cap for later
-       # signals in this scan (a blocked BUY would not become a position in
-       # shadow, and a not-evaluable one has no usable notional or sector).
-       scan_sector_count[(strategy,cap_result['sector'])]=scan_sector_count.get((strategy,cap_result['sector']),0)+1
-       scan_sector_notional[cap_result['sector']]=scan_sector_notional.get(cap_result['sector'],0)+cap_result['new_notional_paise']
     # C1 protective stop for S1-S6, shadow only: when a held position's daily
     # close touches the stop (entry - 2xATR(14), capped at entry*0.90) and no
     # live exit was queued for it, record a SELL in paper_shadow_signals for
@@ -1145,18 +1136,6 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
     _stm_append(db,stm,('UPDATE paper_watermarks SET bar_date=? WHERE namespace=? AND strategy=? AND symbol=?',(bar,NS,strategy,sym)))
   del raw_c,details_c,_audit_c,valid_c
  _flush_stm(db,stm)
- # Sector cap skips are shadow-only: write them AFTER the live batch above
- # has flushed, best-effort. If the table is missing (the deploy never ran
- # engine.init and ensure() also failed) or the write fails for any other
- # reason, the failure is logged and the scan continues — the live
- # signals are already queued and the audit event (flushed later, from
- # audit_events) still records the block. A lost row only loses detail.
- if sector_cap_skip_stm:
-  try:_flush_stm(db,sector_cap_skip_stm)
-  except Exception as ex:
-   try:log('sector_cap_skip_write_failed',error=type(ex).__name__,rows=len(sector_cap_skip_stm))
-   except Exception:pass
-  finally:del sector_cap_skip_stm[:]
  # Defence in depth (I23 rework, Grok review): when most of the
  # symbols that have any history are missing the target bar — e.g. a
  # scan after the 16:00 completed-bar cutoff, when today's bar is not
@@ -1189,7 +1168,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  for sym in sorted(set(skipped)):audit_events.append(al.event(sys.modules[__name__],'strategy_decisions',outcome='not_evaluated',symbol=sym,bar_date=str(target),decisions=[{'strategy':i,'outcome':'not_evaluated','reason':'stale_stock_or_benchmark'} for i in range(1,8)]))
  _flush_stm(db,al.statements(audit_events))
  if not NS.startswith('test_'):pd.DataFrame(qual).to_csv(rm.state_path(ROOT,'out/latest_qualifiers.csv'),index=False)
- report={'input_validation':input_audit,'target_completed_bar':str(target),'bootstrap':bootstrap,'funnel':funnel,'universe_symbols':len(syms),'frozen_universe_symbols':len(universe()),'excluded_audit_symbols':len(exclusions),'original_audit_universe':len(universe())+len(exclusions),'signals_queued':created,'shadow_signals_queued':shadow_created,'sector_cap_skipped':sector_cap_skipped,'sector_cap_policy':sc.VERSION,'latest_qualifiers':len(qual),'unavailable_current_symbols':skipped,'invalid_rows_excluded':invalid_count,'sync':sync_report,'no_backlog_fills':True,'screen_only':snapshot_only,'prefilter_policy':pf.POLICY,'prefilter_counts':{k:sum(r['status']==k for r in gates.values()) for k in ['PASS','FAIL','UNAVAILABLE']},'benchmark_sync_error':benchmark_error,'history_repair':repair_report,'reference_feeds':reference_report,'data_refresh_status':repair_report.get('status') if repair_report else 'not_requested'};_stm_append(db,stm,('INSERT INTO paper_scan_batches(namespace,bar_date,scanned_at,status,report_json) VALUES(?,?,?,?,?) ON CONFLICT(namespace,bar_date) DO UPDATE SET scanned_at=excluded.scanned_at,status=excluded.status,report_json=excluded.report_json',(NS,str(target),t.isoformat(),'partial' if skipped else 'ok',js(report))));_flush_stm(db,stm);db.run('scan','partial' if skipped else 'ok',**report);return report
+ report={'input_validation':input_audit,'target_completed_bar':str(target),'bootstrap':bootstrap,'funnel':funnel,'universe_symbols':len(syms),'frozen_universe_symbols':len(universe()),'excluded_audit_symbols':len(exclusions),'original_audit_universe':len(universe())+len(exclusions),'signals_queued':created,'shadow_signals_queued':shadow_created,'latest_qualifiers':len(qual),'unavailable_current_symbols':skipped,'invalid_rows_excluded':invalid_count,'sync':sync_report,'no_backlog_fills':True,'screen_only':snapshot_only,'prefilter_policy':pf.POLICY,'prefilter_counts':{k:sum(r['status']==k for r in gates.values()) for k in ['PASS','FAIL','UNAVAILABLE']},'benchmark_sync_error':benchmark_error,'history_repair':repair_report,'reference_feeds':reference_report,'data_refresh_status':repair_report.get('status') if repair_report else 'not_requested'};_stm_append(db,stm,('INSERT INTO paper_scan_batches(namespace,bar_date,scanned_at,status,report_json) VALUES(?,?,?,?,?) ON CONFLICT(namespace,bar_date) DO UPDATE SET scanned_at=excluded.scanned_at,status=excluded.status,report_json=excluded.report_json',(NS,str(target),t.isoformat(),'partial' if skipped else 'ok',js(report))));_flush_stm(db,stm);db.run('scan','partial' if skipped else 'ok',**report);return report
 
 def missed_trail_touch(p,g,previous):
  """Alert only (never a fill, never backdated): a completed bar after `previous` touched the Strategy 07 trail level while the
