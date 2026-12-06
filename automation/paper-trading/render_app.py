@@ -39,6 +39,20 @@ import support_agent_render as sar
 
 IST = ZoneInfo('Asia/Kolkata')
 WORKER_BACKOFF_SECONDS = (5, 10, 20, 40, 60)
+# A worker that runs healthily this long resets its crash backoff.
+WORKER_BACKOFF_RESET_SECONDS = 600
+# The engine worker exits with this code when it stopped for auth
+# (paused_auth); any other exit is a plain crash. Must match
+# engine.WORKER_PAUSED_AUTH_EXIT_CODE.
+WORKER_PAUSED_AUTH_EXIT_CODE = 2
+# After this many consecutive paused_auth exits inside this window,
+# the supervisor stops restarting the worker (auth loop stop).
+WORKER_AUTH_LOOP_MAX_EXITS = 5
+WORKER_AUTH_LOOP_WINDOW_SECONDS = 1800
+# Fyers tokens expire at 06:30 IST daily: a stored token counts as a
+# new valid token only when issued at or after the most recent 06:30.
+WORKER_AUTH_LOOP_TOKEN_DAY_HOUR = 6
+WORKER_AUTH_LOOP_TOKEN_DAY_MINUTE = 30
 WORKER_STOP_TIMEOUT_SECONDS = 20
 # Main-loop tick (read-usage guard): the supervisor re-checks the worker
 # and refreshes the /health store fields at most once per tick. Was 5 s.
@@ -238,14 +252,21 @@ def run_job_streaming(cmd, env, timeout=1800, rss_cap_mb=None):
 class Worker:
     """The engine worker subprocess, with crash backoff and a memory guard."""
 
-    def __init__(self, cmd, env, restarts=0, restart_times=None):
+    def __init__(self, cmd, env, restarts=0, restart_times=None,
+                 backoff_idx=0, auth_exit_times=None):
         self.cmd = cmd
         self.env = env
         self.proc = None
         self.restarts = restarts
         self.restart_times = list(restart_times or [])
-        self.backoff_idx = 0
+        self.backoff_idx = backoff_idx
+        # Timestamps (time.time()) of paused_auth exits, carried
+        # across Worker recreations like restart_times; pruned to the
+        # auth loop window when read.
+        self.auth_exit_times = list(auth_exit_times or [])
         self.next_start = 0.0
+        self.started_at = 0.0
+        self.last_exit_code = None
         self.state = 'stopped'
 
     def start(self):
@@ -253,6 +274,7 @@ class Worker:
             self.cmd, env=self.env)  # inherit stdout/stderr: Render captures them
         self.state = 'running'
         self.next_start = 0.0
+        self.started_at = time.time()
 
     def stop(self, timeout=WORKER_STOP_TIMEOUT_SECONDS):
         if self.proc is None:
@@ -275,10 +297,23 @@ class Worker:
             return self.state
         rc = self.proc.poll()
         if rc is None:
+            # Healthy run: after 10 minutes up, the crash backoff
+            # resets, so a later crash waits 5 s again.
+            if self.backoff_idx and self.started_at and (
+                    time.time() - self.started_at
+                    >= WORKER_BACKOFF_RESET_SECONDS):
+                self.backoff_idx = 0
             return 'running'
         self.proc = None
         self.restarts += 1
         self.restart_times.append(time.time())
+        self.last_exit_code = rc
+        if rc == WORKER_PAUSED_AUTH_EXIT_CODE:
+            now = time.time()
+            self.auth_exit_times = [
+                t for t in self.auth_exit_times
+                if now - t <= WORKER_AUTH_LOOP_WINDOW_SECONDS]
+            self.auth_exit_times.append(now)
         backoff = WORKER_BACKOFF_SECONDS[
             min(self.backoff_idx, len(WORKER_BACKOFF_SECONDS) - 1)]
         self.backoff_idx += 1
@@ -326,6 +361,10 @@ class Supervisor:
         self.lease = rl.Lease(store, namespace, owner_id)
         self.lease_held = False
         self.worker = None
+        # Auth loop stop (Task F-03): set to {'since', 'count',
+        # 'restarts', 'token_issued_at'} when the worker is stopped
+        # after repeated paused_auth exits; cleared on resume.
+        self._auth_loop_stopped = None
         self.started_at = time.time()
         self.stopping = False
         self.store_error = None
@@ -430,12 +469,59 @@ class Supervisor:
                  - timedelta(minutes=2)).time()
         return start <= moment < window[1]
 
-    def _manage_worker(self):
-        if not self._worker_window_open():
+    def _stored_token_issued_at(self):
+        """Issued_at of the token in the encrypted store, or None.
+
+        Fails closed: any store problem returns None, so the auth
+        loop never resumes on a token it cannot read. The value is a
+        timestamp, never a secret."""
+        try:
+            import token_store as ts
+            tok = ts.TokenStore(self.store).get_token()
+            return (tok or {}).get('issued_at')
+        except Exception:
+            return None
+
+    def _auth_loop_new_token_issued_at(self, now):
+        """Issued_at of a new valid token since the loop stopped, or
+        None. A token counts as new and valid when its issued_at
+        differs from the one recorded at the stop, and it was issued
+        at or after the most recent 06:30 IST (a token issued before
+        06:30 today is already dead)."""
+        stopped = getattr(self, '_auth_loop_stopped', None)
+        if not stopped:
+            return None
+        issued = self._stored_token_issued_at()
+        if not issued or issued == stopped.get('token_issued_at'):
+            return None
+        try:
+            issued_dt = datetime.fromisoformat(issued)
+        except Exception:
+            return None
+        if issued_dt.tzinfo is None:
+            issued_dt = issued_dt.replace(tzinfo=IST)
+        day_start = now.replace(
+            hour=WORKER_AUTH_LOOP_TOKEN_DAY_HOUR,
+            minute=WORKER_AUTH_LOOP_TOKEN_DAY_MINUTE,
+            second=0, microsecond=0)
+        if now < day_start:
+            day_start -= timedelta(days=1)
+        return issued if issued_dt >= day_start else None
+
+    def _manage_worker(self, now=None):
+        now = now or datetime.now(IST)
+        if not self._worker_window_open(now):
             if self.worker is not None:
                 self.worker.stop()
                 self.worker = None
             return
+        if getattr(self, '_auth_loop_stopped', None) is not None:
+            issued = self._auth_loop_new_token_issued_at(now)
+            if issued is None:
+                return
+            print('worker resuming: new token stored at %s'
+                  % issued, flush=True)
+            self._auth_loop_stopped = None
         if self.worker is None:
             self.worker = Worker(self._worker_cmd(), self._child_env())
             self.worker.start()
@@ -446,17 +532,42 @@ class Supervisor:
                 # memory guard: restart a worker over 450 MB
                 restarts = self.worker.restarts
                 times = self.worker.restart_times
+                backoff_idx = self.worker.backoff_idx
+                auth_times = self.worker.auth_exit_times
                 self.worker.stop()
                 self.worker = Worker(self._worker_cmd(), self._child_env(),
-                                     restarts=restarts, restart_times=times)
+                                     restarts=restarts, restart_times=times,
+                                     backoff_idx=backoff_idx,
+                                     auth_exit_times=auth_times)
                 self.worker.start()
             return
-        if state == 'crashed' and time.time() >= self.worker.next_start:
-            restarts = self.worker.restarts
-            times = self.worker.restart_times
-            self.worker = Worker(self._worker_cmd(), self._child_env(),
-                                 restarts=restarts, restart_times=times)
-            self.worker.start()
+        if state == 'crashed':
+            # Auth loop stop: 5 paused_auth exits within 30 minutes.
+            # A dead token must not spin the worker forever.
+            recent = [t for t in self.worker.auth_exit_times
+                      if time.time() - t <= WORKER_AUTH_LOOP_WINDOW_SECONDS]
+            if len(recent) >= WORKER_AUTH_LOOP_MAX_EXITS:
+                self._auth_loop_stopped = {
+                    'since': datetime.fromtimestamp(
+                        recent[0], IST).isoformat(),
+                    'count': len(recent),
+                    'restarts': self.worker.restarts,
+                    'token_issued_at': self._stored_token_issued_at()}
+                print('worker stopped: %d paused_auth exits in 30 min; '
+                      'not restarting until a new token arrives'
+                      % len(recent), flush=True)
+                self.worker = None
+                return
+            if time.time() >= self.worker.next_start:
+                restarts = self.worker.restarts
+                times = self.worker.restart_times
+                backoff_idx = self.worker.backoff_idx
+                auth_times = self.worker.auth_exit_times
+                self.worker = Worker(self._worker_cmd(), self._child_env(),
+                                     restarts=restarts, restart_times=times,
+                                     backoff_idx=backoff_idx,
+                                     auth_exit_times=auth_times)
+                self.worker.start()
 
     # -- jobs -----------------------------------------------------------
     def _job_runner(self, job):
@@ -1285,10 +1396,20 @@ class Supervisor:
             consecutive_failures=fields.get(
                 'worker_consecutive_failures'),
             last_quote_ok_at=fields.get('worker_last_quote_ok_at'))
+        stopped = getattr(self, '_auth_loop_stopped', None)
+        if stopped is not None:
+            # The worker was deliberately stopped after repeated
+            # paused_auth exits; /health shows it instead of
+            # 'stopped' so an operator can tell it from a worker
+            # that never started. Since/count ride on the log line
+            # (build_snapshot keeps a fixed worker key set).
+            worker = dict(worker, state='stopped_auth_loop',
+                          restarts=stopped.get('restarts', 0))
         breakers = getattr(self, 'breakers', None) or {}
         if self.stopping:
             state = 'stopping'
-        elif self.store_error is not None or worker['state'] == 'crashed':
+        elif self.store_error is not None or worker['state'] in (
+                'crashed', 'stopped_auth_loop'):
             state = 'degraded'
         elif breakers:
             # A breaker is protective, not a failure: the supervisor is
