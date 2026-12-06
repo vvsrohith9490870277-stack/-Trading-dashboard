@@ -596,5 +596,59 @@ class SupportAgentV3ProductionPlanTests(unittest.TestCase):
             self.assertEqual(ver['status'], 'VERIFIED')
 
 
+class PolicyDeliveryH5Tests(unittest.TestCase):
+    """H5 delivery rule after the 5 Dec 2026 user decision (brief 5 Dec):
+    the I22 channel is allowed; Slack, email and arbitrary webhooks
+    are still forbidden."""
+
+    def _lock_for(self, policy):
+        return {'support_policy_version': policy['version'],
+                'files': {'support_policy.json':
+                          sa.policy_digest(policy)}}
+
+    def test_i22_channel_passes_lock(self):
+        sa.assert_support_policy_lock()
+        self.assertEqual(sa.SUPPORT_POLICY['delivery']['channel'],
+                         'i22_alert')
+
+    def test_slack_still_rejected(self):
+        import copy
+        bad = copy.deepcopy(sa.SUPPORT_POLICY)
+        bad['delivery']['allow_slack'] = True
+        with self.assertRaises(ValueError) as ctx:
+            sa.assert_support_policy_lock(bad, self._lock_for(bad))
+        self.assertIn('external_delivery_channel_forbidden_by_H5',
+                      str(ctx.exception))
+
+    def test_email_still_rejected(self):
+        import copy
+        bad = copy.deepcopy(sa.SUPPORT_POLICY)
+        bad['delivery']['allow_email'] = True
+        with self.assertRaises(ValueError) as ctx:
+            sa.assert_support_policy_lock(bad, self._lock_for(bad))
+        self.assertIn('external_delivery_channel_forbidden_by_H5',
+                      str(ctx.exception))
+
+    def test_random_webhook_channel_still_rejected(self):
+        import copy
+        bad = copy.deepcopy(sa.SUPPORT_POLICY)
+        bad['delivery']['channel'] = 'random_webhook'
+        bad['delivery']['allow_external_webhooks'] = True
+        with self.assertRaises(ValueError) as ctx:
+            sa.assert_support_policy_lock(bad, self._lock_for(bad))
+        self.assertIn('external_delivery_channel_forbidden_by_H5',
+                      str(ctx.exception))
+
+    def test_grok_chat_only_with_webhooks_still_rejected(self):
+        import copy
+        bad = copy.deepcopy(sa.SUPPORT_POLICY)
+        bad['delivery']['channel'] = 'grok_bot_chat_only'
+        bad['delivery']['allow_external_webhooks'] = True
+        with self.assertRaises(ValueError) as ctx:
+            sa.assert_support_policy_lock(bad, self._lock_for(bad))
+        self.assertIn('external_delivery_channel_forbidden_by_H5',
+                      str(ctx.exception))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

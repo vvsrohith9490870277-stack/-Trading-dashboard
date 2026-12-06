@@ -123,10 +123,10 @@
     "dashboard_probe_timeout_seconds": "SEV3"
   },
   "delivery": {
-    "channel": "grok_bot_chat_only",
+    "channel": "i22_alert",
     "allow_email": false,
     "allow_slack": false,
-    "allow_external_webhooks": false
+    "allow_external_webhooks": true
   },
   "verifier_rules": {
     "safety_fail_is_veto": true,

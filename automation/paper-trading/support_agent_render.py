@@ -94,7 +94,8 @@ def default_state(enabled=True):
     return {'enabled': bool(enabled), 'last_run_at': None,
             'last_findings_count': 0, 'findings_created_total': 0,
             'runs_total': 0, 'last_error': None,
-            'last_session_day': None}
+            'last_session_day': None,
+            'alerts_sent_total': 0, 'last_alert_at': None}
 
 
 def in_agent_window(config, now):
@@ -161,7 +162,7 @@ class Agent:
     """
 
     def __init__(self, store, namespace, config, now_fn=None,
-                 state_fn=None):
+                 state_fn=None, transport_fn=None):
         self.store = store
         self.adapter = TursoAdapter(store)
         # Turso read budget: incremental trading-table reads across
@@ -171,6 +172,10 @@ class Agent:
         self.config = config
         self.now_fn = now_fn or (lambda: datetime.now(IST))
         self.state_fn = state_fn
+        # I22 delivery transport (brief 5 Dec 2026): None means the
+        # real urllib transport; tests inject a fake. Never required
+        # for the detector pass itself.
+        self.transport_fn = transport_fn
         self.enabled = agent_enabled()
         self.interval_s = agent_interval_seconds()
         self.runs_total = 0
@@ -179,6 +184,8 @@ class Agent:
         self.findings_created_total = 0
         self.last_error = None
         self.last_session_day = None
+        self.alerts_sent_total = 0
+        self.last_alert_at = None
         self._backoff = 0
         self._tables_ensured = False
 
@@ -192,7 +199,11 @@ class Agent:
                 'findings_created_total': self.findings_created_total,
                 'runs_total': self.runs_total,
                 'last_error': self.last_error,
-                'last_session_day': self.last_session_day}
+                'last_session_day': self.last_session_day,
+                'alerts_sent_total': self.alerts_sent_total,
+                'last_alert_at': (
+                    self.last_alert_at.isoformat()
+                    if self.last_alert_at is not None else None)}
 
     def _publish(self):
         if self.state_fn is not None:
@@ -200,6 +211,50 @@ class Agent:
                 self.state_fn(self.state())
             except Exception:
                 pass
+
+    def _deliver_open_findings(self, session_day, now):
+        """Deliver I22 alerts for OPEN SEV1/SEV2 findings (brief 5 Dec).
+
+        Uses sa.current_findings, so a finding created in an earlier
+        cycle is still delivered in this one. Delivery is a separate
+        step from detection: observation_only stays True, and a
+        delivery failure never stops the cycle. Returns
+        (delivered_count, error_or_None). On success the finding is
+        marked notified append-only: an evidence row carrying
+        i22_notified_at is appended (update_finding_evidence); the
+        support_findings rows themselves are never UPDATED.
+        """
+        try:
+            import i22_alert
+        except Exception:
+            return 0, 'i22_alert_unavailable'
+        try:
+            findings = sa.current_findings(
+                self.adapter, self.namespace, session_day)
+            results = i22_alert.deliver_open_findings(
+                self.adapter, self.namespace, session_day, findings,
+                transport=self.transport_fn, now=now)
+        except Exception:
+            return 0, 'i22_alert_error'
+        delivered = 0
+        failed = False
+        for res in results:
+            if res.get('status') == 'failed':
+                failed = True
+            if not res.get('delivered'):
+                continue
+            delivered += 1
+            try:
+                sa.update_finding_evidence(
+                    self.adapter, self.namespace, res['finding_id'],
+                    {'i22_notified_at': res.get('delivered_at'),
+                     'i22_channel': res.get('channel'),
+                     'i22_dedupe_key': res.get('dedupe_key')},
+                    recorded_at=(now.isoformat()
+                                 if hasattr(now, 'isoformat') else None))
+            except Exception:
+                pass
+        return delivered, ('i22_alert_error' if failed else None)
 
     def cycle(self, now=None):
         """Run one detector pass. Returns the state dict. Never raises."""
@@ -230,7 +285,17 @@ class Agent:
             self.last_findings_count = len(results)
             self.findings_created_total += created
             self.last_session_day = session_day
-            self.last_error = None
+            # I22 delivery (brief 5 Dec 2026): SEV1/SEV2 OPEN findings
+            # are alerted in the same cycle, with persistent dedupe in
+            # support_alert_deliveries. Unconfigured channel means no
+            # alert and no error; a delivery failure is recorded in
+            # last_error but never stops the worker or the agent.
+            delivered, delivery_error = self._deliver_open_findings(
+                session_day, now)
+            self.alerts_sent_total += delivered
+            if delivered:
+                self.last_alert_at = now
+            self.last_error = delivery_error
             self._backoff = 0
         except Exception as ex:
             self.last_error = type(ex).__name__
