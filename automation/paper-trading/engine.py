@@ -164,7 +164,17 @@ def _circuit_set(is_open):
  if rm.is_render():
   try:
    import token_store as ts
-   ts.open_token_store().put_circuit(is_open,now().isoformat())
+   store=ts.open_token_store();until=None
+   if is_open:
+    # Preserve a still-active 6-hour OTP cooldown `until` so a later
+    # engine write (refresh failure / single-refresh latch) cannot
+    # replace it with a 30-minute `at`-only record. Clear `until` when
+    # closing, and do not copy an already-expired `until` forward.
+    try:existing=store.get_circuit() or {}
+    except Exception:existing={}
+    u=existing.get('until')
+    if u and now()<datetime.fromisoformat(u):until=u
+   store.put_circuit(is_open,now().isoformat(),until=until)
   except Exception:pass
  else:
   auth_circuit_path().write_text(js({'open':bool(is_open),'at':now().isoformat()}))
