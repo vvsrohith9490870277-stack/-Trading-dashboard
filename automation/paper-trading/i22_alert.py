@@ -243,6 +243,7 @@ def send_alert(db, namespace, finding, env=None, transport=None, now=None):
     for _attempt in range(2):  # one retry on network error
         try:
             send(channel, message, target)
+            last_error = None
             break
         except Exception as ex:  # noqa: BLE001 - delivery must not raise
             last_error = _redact(

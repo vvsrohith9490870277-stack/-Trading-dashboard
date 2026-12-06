@@ -194,6 +194,22 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(res2['delivered'])
         self.assertEqual(len(self._deliveries(status='delivered')), 1)
 
+    def test_retry_success_after_first_failure_is_delivered_once(self):
+        # First send fails, the retry succeeds: the alert is delivered,
+        # not recorded 'failed', and the next cycle sends nothing.
+        transport = FakeTransport(failures=1)
+        res = i22_alert.send_alert(
+            self.db, NS, _finding(), env=self.env, transport=transport)
+        self.assertEqual(res['status'], 'delivered')
+        self.assertTrue(res['delivered'])
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(len(self._deliveries(status='delivered')), 1)
+        self.assertEqual(self._deliveries(status='failed'), [])
+        res2 = i22_alert.send_alert(
+            self.db, NS, _finding(), env=self.env, transport=transport)
+        self.assertEqual(res2['status'], 'already_delivered')
+        self.assertEqual(len(transport.calls), 2)
+
     def test_transport_failure_does_not_raise(self):
         transport = FakeTransport(failures=10)
         try:
