@@ -118,6 +118,7 @@ function TopPicksPerformance({refreshKey}) {
     <h3>How the top picks did</h3>
     <p className="top-pick-performance-note">{data.note}</p>
     <p className="top-pick-performance-note">{data.returns_label}</p>
+    {data.truncated && <p className="top-pick-performance-note">Showing the most recent days only.</p>}
     {!(data.days ?? []).length && <p className="top-pick-empty">No finished top pick days yet</p>}
     {(data.summary ?? []).length > 0 && <div className="top-pick-perf-summary">{data.summary.map(s => <div className="top-pick-perf-summary-row" key={s.strategy}>
       <strong>Strategy {s.strategy} · {names[s.strategy - 1]}</strong>
@@ -125,7 +126,11 @@ function TopPicksPerformance({refreshKey}) {
     </div>)}</div>}
     <div className="top-pick-perf-days">{(data.days ?? []).map((d, i) => <div className="top-pick-perf-day" key={`${d.bar_date}-${d.strategy}-${i}`}>
       <h4>{d.bar_date} · {names[d.strategy - 1]} — {String(d.pick_symbol ?? '').replace(/-EQ$/, '') || 'no pick'}</h4>
-      {d.miss
+      {d.pick_state === 'no_signal'
+        ? <p className="top-pick-perf-miss">no signal</p>
+        : d.pick_state === 'pending'
+        ? <p className="top-pick-perf-miss">pending — the pick has not filled yet</p>
+        : d.miss
         ? <p className="top-pick-perf-miss">miss — the pick was not filled</p>
         : HORIZONS.map(h => <p key={h}>{HORIZON_LABELS[h]}: {d.pick[h] === 'not yet' ? 'not yet' : `pick ${perfPct(d.pick[h])} · average ${perfPct(d.average[h])}`}</p>)}
       {d.too_few && <p className="top-pick-perf-too-few">too few signals to compare</p>}

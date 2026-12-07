@@ -177,7 +177,7 @@ describe('toppicks-performance view',()=>{
   await perfBars(db,'EEE-EQ',[['2026-11-10',110],['2026-11-11',120],['2026-11-12',115],['2026-11-13',130],['2026-11-16',140]]);
   const r=await read(db,{view:'toppicks-performance'});
   expect(r.available).toBe(true);expect(r.note).toBe(NOTE);expect(r.returns_label).toBe('gross, price move only');
-  expect(r.dates).toEqual(['2026-11-09']);expect(r.max_rows_per_call).toBe(1830);expect(r.truncated).toBe(false);
+  expect(r.dates).toEqual(['2026-11-09']);expect(r.max_rows_per_call).toBe(7780);expect(r.truncated).toBe(false);
   expect(JSON.stringify(r)).not.toMatch(/go\/no-go|pass\/fail|only start if/i);expect(JSON.stringify(r)).not.toMatch(/\bgate\b/i);
   const s1=r.days.find(d=>d.strategy===1);
   expect(s1).toMatchObject({bar_date:'2026-11-09',pick_symbol:'AAA-EQ',score:80,candidates_n:5,too_few:false,miss:false,fill_price:100,filled_at:'2026-11-10T09:20:00+05:30'});
@@ -203,12 +203,26 @@ describe('toppicks-performance view',()=>{
   const r=await read(db,{view:'toppicks-performance'});
   const day=r.days.find(d=>d.strategy===1);
   expect(day).toMatchObject({miss:true,too_few:false,fill_price:null,filled_at:null});
+  expect(day.pick_state).toBe('pending');
   expect(day.pick).toEqual({h1:null,h3:null,h5:null});
   expect(day.average.h1).toBeCloseTo(0.1,6); // only HHH; the pick is not a zero in the average
   expect(day.closed).toEqual({status:'no_fill',realized_pnl:null,closed_at:null});
   const sum=r.summary.find(s=>s.strategy===1);
   expect(sum.compared).toEqual({h1:0,h3:0,h5:0});expect(sum.above).toEqual({h1:0,h3:0,h5:0});
   expect(sum.avg_diff).toEqual({h1:null,h3:null,h5:null});
+ });
+ it('a NO_SIGNAL day shows no signal, a pending pick shows pending, an expired pick is a miss',async()=>{
+  const db=await perfFixture();
+  await db.execute({sql:'INSERT INTO paper_top_picks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',args:['paper_v2','2026-11-09',1,1,'FINAL','NO_SIGNAL',null,null,null,0,perfComp,0,0,0,'[]',null,null,null,15000,'top_pick_v1','2026-11-09T16:00:00+05:30','2026-11-09T16:00:00+05:30']});
+  await perfPick(db,'2026-11-09',2,'BBB-EQ','sig-b1',4);
+  await perfSignal(db,'sig-b1',2,'BBB-EQ','2026-11-09','pending');
+  await perfPick(db,'2026-11-09',3,'CCC-EQ','sig-c1',4);
+  await perfSignal(db,'sig-c1',3,'CCC-EQ','2026-11-09','expired');
+  const r=await read(db,{view:'toppicks-performance'});
+  expect(r.days.find(d=>d.strategy===1)).toMatchObject({pick_state:'no_signal',miss:true,fill_price:null,filled_at:null});
+  expect(r.days.find(d=>d.strategy===2)).toMatchObject({pick_state:'pending',miss:true,fill_price:null,filled_at:null});
+  expect(r.days.find(d=>d.strategy===3)).toMatchObject({pick_state:'miss',miss:true,fill_price:null,filled_at:null});
+  for(const s of r.summary)expect(s.compared).toEqual({h1:0,h3:0,h5:0});
  });
  it('fewer than 3 candidates is shown, marked too few, and left out of the counts',async()=>{
   const db=await perfFixture();
@@ -300,7 +314,32 @@ describe('toppicks-performance view',()=>{
   expect(lines.some(l=>/paper_signals_ns_bar_idx/.test(l))).toBe(true);
   expect(lines.some(l=>/SCAN paper_signals/.test(l))).toBe(false);
   const r=await read(db,{view:'toppicks-performance'});
-  expect(r.max_rows_per_call).toBe(1830);
+  expect(r.max_rows_per_call).toBe(7780);
+ });
+ it('the closes query seeks explicit trade dates and symbols, never a date-range scan',async()=>{
+  const db=await perfFixture();
+  await perfPick(db,'2026-11-09',1,'AAA-EQ','sig-a1',5);
+  await perfSignal(db,'sig-a1',1,'AAA-EQ','2026-11-09');
+  await fill(db,1,'sig-a1',1,'AAA-EQ','BUY',10,100,'2026-11-10T09:20:00+05:30','daily_entry',0);
+  await perfBars(db,'AAA-EQ',[['2026-11-10',110],['2026-11-11',115],['2026-11-12',120],['2026-11-13',125],['2026-11-16',130]]);
+  const seen=[];
+  const spy=async(sql,args)=>{seen.push({sql,args});return run(db)(sql,args);};
+  const r=await readDashboard(parseOptions({view:'toppicks-performance'}),spy,now);
+  expect(r.available).toBe(true);
+  const closes=seen.find(s=>/FROM daily_ohlcv/.test(s.sql));
+  expect(closes).toBeDefined();
+  expect(closes.sql).toMatch(/trade_date IN \(/);
+  expect(closes.sql).toMatch(/symbol IN \(/);
+  expect(closes.sql).not.toMatch(/trade_date\s*>=/);
+  expect(closes.sql).not.toMatch(/trade_date\s*<=/);
+  expect(closes.args).toContain('2026-11-11');
+  expect(closes.args).toContain('AAA-EQ');
+  const plan=await db.execute({sql:'EXPLAIN QUERY PLAN '+closes.sql,args:closes.args});
+  const lines=plan.rows.map(x=>x.detail);
+  expect(lines.some(l=>/SCAN daily_ohlcv/.test(l))).toBe(false);
+  expect(lines.some(l=>/SEARCH daily_ohlcv USING (INDEX|PRIMARY KEY)/.test(l))).toBe(true);
+  const day=r.days.find(d=>d.strategy===1);
+  expect(day.pick.h1).toBeCloseTo(0.1,6);expect(day.pick.h5).toBeCloseTo(0.3,6);
  });
 });
 

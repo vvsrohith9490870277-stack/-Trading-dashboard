@@ -213,10 +213,16 @@ export async function readLedgerView(options,select,day,publicRows){
 // fewer than 3 candidates are shown but left out of the summary counts.
 // Same stock on two strategies is two independent rows.
 // Read budget (worst case, sum of LIMITs): 10 dates + 70 picks + 350
-// filled signals + 1050 closes + 350 closing fills = 1830 rows per call.
+// filled signals + 7000 closes + 350 closing fills = 7780 rows per call.
+// Rows READ = rows returned: the closes query seeks each (trade_date,
+// symbol) pair on daily_ohlcv's (trade_date, symbol) PK, it never scans
+// the window. The closes bound is 20 trading days in the window (the 10
+// FINAL dates span at most ~14 calendar days, +12) x at most 350 distinct
+// filled symbols = 7000. In normal operation far fewer symbols are
+// involved, so a typical call reads roughly 1,000-3,000 rows.
 export const TOPPICKS_PERFORMANCE_NOTE='Information only. Very few days, so differences can be luck.';
 export const TOPPICKS_PERFORMANCE_RETURNS_LABEL='gross, price move only';
-const PERF_LIMITS={dates:10,picks:70,signals:350,closes:1050,sells:350};
+const PERF_LIMITS={dates:10,picks:70,signals:350,closes:7000,sells:350};
 export const TOPPICKS_PERFORMANCE_MAX_ROWS=PERF_LIMITS.dates+PERF_LIMITS.picks+PERF_LIMITS.signals+PERF_LIMITS.closes+PERF_LIMITS.sells;
 const PERF_HORIZONS=['h1','h3','h5'];
 const PERF_OFFSETS={h1:0,h3:2,h5:4};
@@ -229,7 +235,7 @@ async function readToppicksPerformance(select,ns){
   const empty={available:true,note:TOPPICKS_PERFORMANCE_NOTE,returns_label:TOPPICKS_PERFORMANCE_RETURNS_LABEL,dates:[],days:[],summary:[],max_rows_per_call:TOPPICKS_PERFORMANCE_MAX_ROWS,truncated:false};
   if(!dates.length)return empty;
   const inDates=`(${dates.map(()=>'?').join(',')})`;
-  const picks=await select(`SELECT bar_date,strategy,symbol,signal_id,score,candidates_n FROM paper_top_picks WHERE namespace=? AND state='FINAL' AND rank=1 AND bar_date IN ${inDates} ORDER BY bar_date DESC,strategy LIMIT ${PERF_LIMITS.picks}`,[ns,...dates]);
+  const picks=await select(`SELECT p.bar_date,p.strategy,p.symbol,p.signal_id,p.score,p.candidates_n,p.label,s.status AS signal_status FROM paper_top_picks p LEFT JOIN paper_signals s ON s.namespace=p.namespace AND s.id=p.signal_id WHERE p.namespace=? AND p.state='FINAL' AND p.rank=1 AND p.bar_date IN ${inDates} ORDER BY p.bar_date DESC,p.strategy LIMIT ${PERF_LIMITS.picks}`,[ns,...dates]);
   const filled=await select(`SELECT f.id AS fill_id,s.strategy AS strategy,s.bar_date AS bar_date,s.symbol AS symbol,s.id AS signal_id,f.price AS fill_price,f.filled_at AS filled_at FROM paper_signals s JOIN paper_fills f ON f.namespace=s.namespace AND f.signal_id=s.id WHERE s.namespace=? AND s.bar_date IN ${inDates} AND s.side='BUY' ORDER BY s.bar_date DESC,s.strategy,s.id LIMIT ${PERF_LIMITS.signals}`,[ns,...dates]);
   const symbols=[...new Set(filled.map(f=>f.symbol).filter(s=>typeof s==='string'))];
   let closes=[],sells=[];
@@ -237,7 +243,16 @@ async function readToppicksPerformance(select,ns){
    const fillDates=filled.map(f=>String(f.filled_at??'').slice(0,10)).filter(d=>/^\d{4}-\d{2}-\d{2}$/.test(d));
    const minFill=fillDates.reduce((a,d)=>a===null||d<a?d:a,null),maxFill=fillDates.reduce((a,d)=>a===null||d>a?d:a,null);
    const inSymbols=`(${symbols.map(()=>'?').join(',')})`;
-   closes=await select(`SELECT symbol,trade_date,close FROM daily_ohlcv WHERE symbol IN ${inSymbols} AND trade_date>=? AND trade_date<=? ORDER BY trade_date,symbol LIMIT ${PERF_LIMITS.closes}`,[...symbols,minFill,perfShiftDay(maxFill,12)]);
+   // Explicit trade dates, not a date range: daily_ohlcv's PK is
+   // (trade_date, symbol), so a range scan reads every symbol in the
+   // window. trade_date IN (...) AND symbol IN (...) seeks each
+   // date/symbol pair instead, so rows read = rows returned.
+   if(minFill&&maxFill){
+    const tradeDates=[];
+    for(let d=minFill;d<=perfShiftDay(maxFill,12);d=perfShiftDay(d,1))tradeDates.push(d);
+    const inTradeDates=`(${tradeDates.map(()=>'?').join(',')})`;
+    closes=await select(`SELECT symbol,trade_date,close FROM daily_ohlcv WHERE trade_date IN ${inTradeDates} AND symbol IN ${inSymbols} ORDER BY trade_date,symbol LIMIT ${PERF_LIMITS.closes}`,[...tradeDates,...symbols]);
+   }
    sells=await select(`SELECT id,strategy,symbol,filled_at,realized_pnl FROM paper_fills WHERE namespace=? AND side='SELL' AND symbol IN ${inSymbols} AND filled_at>=? ORDER BY id LIMIT ${PERF_LIMITS.sells}`,[ns,...symbols,minFill]);
   }
   const truncated=filled.length===PERF_LIMITS.signals||closes.length===PERF_LIMITS.closes||sells.length===PERF_LIMITS.sells;
@@ -272,6 +287,10 @@ async function readToppicksPerformance(select,ns){
    const cell=filledByCell.get(`${strategy}|${barDate}`)??[];
    const pickRow=p.signal_id?pickFill.get(p.signal_id):undefined;
    const miss=!pickRow;
+   // No signal and a still-pending pick are shown separately from a
+   // miss (an expired unfilled pick). miss stays true for every unfilled
+   // pick, so the summary counts are unchanged.
+   const pickState=p.label==='NO_SIGNAL'?'no_signal':miss?(p.signal_status==='pending'?'pending':'miss'):'filled';
    const pickRet=miss?{h1:null,h3:null,h5:null}:returnsBySignal.get(p.signal_id)??{h1:null,h3:null,h5:null};
    const average={h1:null,h3:null,h5:null};
    for(const h of PERF_HORIZONS){
@@ -279,7 +298,7 @@ async function readToppicksPerformance(select,ns){
     average[h]=vals.length?vals.reduce((a,b)=>a+b,0)/vals.length:null;
    }
    const tooFew=(int(p.candidates_n)??0)<3;
-   return {bar_date:barDate,strategy,pick_symbol:p.symbol??null,score:num(p.score),candidates_n:int(p.candidates_n),too_few:tooFew,miss,
+   return {bar_date:barDate,strategy,pick_symbol:p.symbol??null,score:num(p.score),candidates_n:int(p.candidates_n),too_few:tooFew,miss,pick_state:pickState,
     fill_price:pickRow?num(pickRow.fill_price):null,filled_at:pickRow?.filled_at??null,pick:pickRet,average,
     closed:miss?{status:'no_fill',realized_pnl:null,closed_at:null}:closedFor(pickRow)};
   });

@@ -254,7 +254,7 @@ const PERF_PAYLOAD = {
     {strategy: 2, compared: {h1: 1, h3: 1, h5: 1}, above: {h1: 0, h3: 0, h5: 0}, avg_diff: {h1: -0.1, h3: -0.15, h5: -0.26}},
     {strategy: 3, compared: {h1: 1, h3: 0, h5: 0}, above: {h1: 0, h3: 0, h5: 0}, avg_diff: {h1: 0, h3: null, h5: null}},
   ],
-  max_rows_per_call: 1830,
+  max_rows_per_call: 7780,
   truncated: false,
 };
 const mockTopPicks = (rows = TOP_ROWS, extra = {}, perf = PERF_PAYLOAD) => {
@@ -343,13 +343,38 @@ describe('top picks panel', () => {
     expect(screen.getByText(/closed — paper result ₹200\.00/)).toBeInTheDocument();
     expect(document.querySelector('.top-picks .top-pick-performance')).not.toBeNull();
     expect(document.querySelectorAll('section')).toHaveLength(0);
+    expect(screen.queryByText('Showing the most recent days only.')).toBeNull();
+  });
+  it('tracking shows a NO_SIGNAL day as no signal, not a miss', async () => {
+    mockTopPicks(TOP_ROWS, {}, {...PERF_PAYLOAD, days: [
+      {bar_date: '2026-11-09', strategy: 1, pick_symbol: null, score: null, candidates_n: 0, too_few: false, miss: true, pick_state: 'no_signal', fill_price: null, filled_at: null, pick: {h1: null, h3: null, h5: null}, average: {h1: null, h3: null, h5: null}, closed: {status: 'no_fill', realized_pnl: null, closed_at: null}},
+    ], summary: []});
+    render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('How the top picks did');
+    expect(screen.getByText('no signal')).toBeInTheDocument();
+    expect(screen.queryByText(/miss — the pick was not filled/)).toBeNull();
+  });
+  it('tracking shows a still-pending pick as pending, not a miss', async () => {
+    mockTopPicks(TOP_ROWS, {}, {...PERF_PAYLOAD, days: [
+      {bar_date: '2026-11-09', strategy: 2, pick_symbol: 'BBB-EQ', score: 70, candidates_n: 4, too_few: false, miss: true, pick_state: 'pending', fill_price: null, filled_at: null, pick: {h1: null, h3: null, h5: null}, average: {h1: 0.1, h3: 0.2, h5: 0.25}, closed: {status: 'no_fill', realized_pnl: null, closed_at: null}},
+    ], summary: []});
+    render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('How the top picks did');
+    expect(screen.getByText(/pending — the pick has not filled yet/)).toBeInTheDocument();
+    expect(screen.queryByText(/miss — the pick was not filled/)).toBeNull();
+  });
+  it('tracking shows one calm line when the payload is truncated', async () => {
+    mockTopPicks(TOP_ROWS, {}, {...PERF_PAYLOAD, truncated: true});
+    render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('How the top picks did');
+    expect(screen.getByText('Showing the most recent days only.')).toBeInTheDocument();
   });
   it('tracking empty and unavailable states are honest', async () => {
     mockTopPicks(TOP_ROWS, {}, {available: false, reason: 'tracking_unavailable'});
     const {rerender} = render(<TopPicksPanel refreshKey={0} />);
     await screen.findByText('One top pick per strategy');
     await screen.findByText('Top pick tracking is not available yet');
-    mockTopPicks(TOP_ROWS, {}, {available: true, note: 'Information only. Very few days, so differences can be luck.', returns_label: 'gross, price move only', dates: [], days: [], summary: [], max_rows_per_call: 1830, truncated: false});
+    mockTopPicks(TOP_ROWS, {}, {available: true, note: 'Information only. Very few days, so differences can be luck.', returns_label: 'gross, price move only', dates: [], days: [], summary: [], max_rows_per_call: 7780, truncated: false});
     rerender(<TopPicksPanel refreshKey={1} />);
     await screen.findByText('No finished top pick days yet');
   });

@@ -509,6 +509,7 @@ class EngineCliTests(unittest.TestCase):
                 mock.patch.object(sys, 'argv',
                                   ['engine.py', 'retention', *args]), \
                 mock.patch.object(engine, 'now', return_value=now), \
+                mock.patch.object(engine, 'NS', 'paper_v2'), \
                 contextlib.redirect_stdout(buf):
             try:
                 engine.main()
