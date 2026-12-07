@@ -36,7 +36,7 @@ IND_COLS = {'atr10': 1.0, 'final_upper': 98.0, 'rsi14': 30.0,
 
 
 def frame_for(symbols, end='2026-11-09', close=100.0, volume=3000000.0,
-              closes=None, volumes=None):
+              closes=None, volumes=None, last_closes=None):
     dates = pd.bdate_range(end=end, periods=300).strftime('%Y-%m-%d')
     if dates[-1] != end:
         # A non-business-day end (e.g. the Muhurat session) is appended.
@@ -47,6 +47,16 @@ def frame_for(symbols, end='2026-11-09', close=100.0, volume=3000000.0,
         v = (volumes or {}).get(sym, volume)
         f = pd.DataFrame({'trade_date': dates, 'open': c, 'high': c + 1.0,
                           'low': c - 1.0, 'close': c, 'volume': v})
+        if last_closes and sym in last_closes:
+            # Move only the last bar's close: S1 strength is
+            # (last close - prior 20-day high) / ATR14, so the strength
+            # order follows the last-close order. The whole last bar
+            # moves (open too) so the row stays OHLC-consistent.
+            lc = float(last_closes[sym])
+            f.loc[f.index[-1], 'open'] = lc
+            f.loc[f.index[-1], 'close'] = lc
+            f.loc[f.index[-1], 'high'] = lc + 1.0
+            f.loc[f.index[-1], 'low'] = lc - 1.0
         f['symbol'] = sym
         frames.append(f)
     return pd.concat(frames, ignore_index=True)
@@ -207,6 +217,123 @@ class TopPickScanTests(unittest.TestCase):
         symbols = [r['symbol'] for r in s1]
         self.assertEqual(symbols, ['AAA-EQ', 'EEE-EQ', 'DDD-EQ'])
         self.assertEqual([r['rank'] for r in s1], [1, 2, 3])
+
+    def test_two_provisional_scans_with_more_than_three_candidates_match_full_ranking(self):
+        # M1 acceptance test. Scan 1 (08:50 Tue): AAA/BBB/CCC/DDD have
+        # Monday bars, EEE/FFF do not -> 4 candidates, PROVISIONAL.
+        # Scan 2 (08:50 Tue, still before 09:10): EEE now has its Monday
+        # bar, FFF still missing -> still PROVISIONAL. The stored top 3
+        # of scan 1 must not lose DDD: the merged ranking must equal one
+        # full ranking of all five candidates.
+        rel = {'AAA-EQ': 0.30, 'BBB-EQ': 0.20, 'CCC-EQ': 0.10,
+               'DDD-EQ': 0.05, 'EEE-EQ': 0.01}
+        last = {'AAA-EQ': 105.0, 'BBB-EQ': 104.0, 'CCC-EQ': 103.0,
+                'DDD-EQ': 102.0, 'EEE-EQ': 106.0}
+        rows2 = self._run_two_provisional_scans(rel, last)
+        s1 = [r for r in rows2 if r['strategy'] == 1]
+        self.assertEqual(len(s1), 3)
+        self.assertEqual(s1[0]['state'], 'PROVISIONAL')
+        self.assertEqual(s1[0]['missing_n'], 4)
+        # Expected: one full ranking of the union of all five raw inputs,
+        # computed the same way the scan computes them.
+        inputs = []
+        for sym in ('AAA-EQ', 'BBB-EQ', 'CCC-EQ', 'DDD-EQ', 'EEE-EQ'):
+            f = frame_for([sym], end='2026-11-09', last_closes=last)
+            gate = {'status': 'PASS', 'relative63': rel[sym],
+                    'volume_ratio': 1.3}
+            inp = tp.compute_inputs(1, f, gate, '2026-11-09')
+            self.assertIsNone(tp.apply_filters(
+                inp, f, 200000000, 50000, lookback=20,
+                excluded_sessions=frozenset()), sym)
+            # The scan adds symbol/signal_id around the computed inputs.
+            inputs.append({'symbol': sym, 'signal_id': 'sig-' + sym,
+                           **inp})
+        ranked = tp.rank_candidates(
+            inputs, {'strength': 50, 'relative63': 30, 'volume': 20})
+        expected = tp.rows_for_strategy(
+            1, '2026-11-09', ranked, signals_n=5, missing_n=4,
+            excluded=[], limit_inr=15000.0, ranking_version='top_pick_v1',
+            state='PROVISIONAL', created_at='2026-11-11T08:50:00+05:30')
+        self.assertEqual(s1[0]['symbol'], expected[0]['symbol'])
+        self.assertAlmostEqual(s1[0]['score'], expected[0]['score'])
+        self.assertEqual(s1[0]['candidates_n'], 5)
+        self.assertEqual(s1[0]['signals_n'], 5)
+        self.assertEqual([r['symbol'] for r in s1],
+                         [r['symbol'] for r in expected])
+        self.assertEqual([r['score'] for r in s1],
+                         [r['score'] for r in expected])
+
+    def test_missing_stored_list_falls_back_to_rank_rows(self):
+        # Back-compat: a rank-1 row written before the full list was
+        # stored (no 'candidates' key) still re-ranks from the stored
+        # top-3 rows, and does not crash. The merged set is then the
+        # top 3 of scan 1 plus scan 2's new candidate.
+        rel = {'AAA-EQ': 0.30, 'BBB-EQ': 0.20, 'CCC-EQ': 0.10,
+               'DDD-EQ': 0.05, 'EEE-EQ': 0.01}
+        last = {'AAA-EQ': 105.0, 'BBB-EQ': 104.0, 'CCC-EQ': 103.0,
+                'DDD-EQ': 102.0, 'EEE-EQ': 106.0}
+        rows2 = self._run_two_provisional_scans(rel, last,
+                                                strip_stored_list=True)
+        s1 = [r for r in rows2 if r['strategy'] == 1]
+        self.assertEqual(len(s1), 3)
+        self.assertEqual(s1[0]['state'], 'PROVISIONAL')
+        # Expected: one full ranking of the stored top 3 plus EEE.
+        inputs = []
+        for sym in ('AAA-EQ', 'BBB-EQ', 'CCC-EQ', 'EEE-EQ'):
+            f = frame_for([sym], end='2026-11-09', last_closes=last)
+            gate = {'status': 'PASS', 'relative63': rel[sym],
+                    'volume_ratio': 1.3}
+            # The scan adds symbol/signal_id around the computed inputs.
+            inputs.append({'symbol': sym, 'signal_id': 'sig-' + sym,
+                           **tp.compute_inputs(1, f, gate, '2026-11-09')})
+        ranked = tp.rank_candidates(
+            inputs, {'strength': 50, 'relative63': 30, 'volume': 20})
+        expected = tp.rows_for_strategy(
+            1, '2026-11-09', ranked, signals_n=4, missing_n=4,
+            excluded=[], limit_inr=15000.0, ranking_version='top_pick_v1',
+            state='PROVISIONAL', created_at='2026-11-11T08:50:00+05:30')
+        self.assertEqual(s1[0]['symbol'], expected[0]['symbol'])
+        self.assertAlmostEqual(s1[0]['score'], expected[0]['score'])
+        self.assertEqual(s1[0]['candidates_n'], 4)
+        self.assertEqual(s1[0]['signals_n'], 4)
+
+    def _run_two_provisional_scans(self, rel, last, strip_stored_list=False):
+        """Scan 1 with 4 candidates (EEE/FFF/GGG missing), then scan 2 with
+        EEE added (FFF/GGG still missing); both PROVISIONAL. Scan 1 is
+        majority-missing (3 missing of 7), so watermarks do not move and
+        scan 2 can still queue EEE's BUY. Returns the strategy-1 pick
+        rows after scan 2."""
+        for sym in ('AAA-EQ', 'BBB-EQ', 'CCC-EQ', 'DDD-EQ', 'EEE-EQ',
+                    'FFF-EQ', 'GGG-EQ', 'HHH-EQ', 'III-EQ'):
+            self.watermark(1, sym, '2026-11-08')
+        frame1 = pd.concat([
+            frame_for(['AAA-EQ', 'BBB-EQ', 'CCC-EQ', 'DDD-EQ'],
+                      end='2026-11-09', last_closes=last),
+            frame_for(['EEE-EQ', 'FFF-EQ', 'GGG-EQ', 'HHH-EQ', 'III-EQ'],
+                      end='2026-11-06')], ignore_index=True)
+        r1 = self.run_scan(frame1, target_strategy=1, clock=WED_0850,
+                           relative63=rel)
+        self.assertEqual(r1['signals_queued'], 4)
+        rows1 = self.pick_rows('2026-11-09')
+        self.assertEqual(len(rows1), 3)
+        self.assertEqual(rows1[0]['state'], 'PROVISIONAL')
+        self.assertEqual(rows1[0]['candidates_n'], 4)
+        if strip_stored_list:
+            comp = json.loads(rows1[0]['components_json'])
+            comp.pop('candidates', None)
+            self.db.batch([(
+                "UPDATE paper_top_picks SET components_json=? WHERE "
+                "namespace=? AND bar_date=? AND strategy=? AND rank=1",
+                (json.dumps(comp), e.NS, '2026-11-09', 1))])
+        frame2 = pd.concat([
+            frame_for(['AAA-EQ', 'BBB-EQ', 'CCC-EQ', 'DDD-EQ', 'EEE-EQ'],
+                      end='2026-11-09', last_closes=last),
+            frame_for(['FFF-EQ', 'GGG-EQ', 'HHH-EQ', 'III-EQ'],
+                      end='2026-11-06')], ignore_index=True)
+        r2 = self.run_scan(frame2, target_strategy=1, clock=WED_0850,
+                           relative63=rel)
+        self.assertEqual(r2['signals_queued'], 1)
+        return self.pick_rows('2026-11-09')
 
     def test_final_stamp_on_complete_scan(self):
         self.watermark(1, 'AAA-EQ')

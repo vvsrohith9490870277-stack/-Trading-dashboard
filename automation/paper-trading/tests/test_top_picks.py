@@ -435,6 +435,69 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(merged2[0]['symbol'], 'AAA')
 
 
+class StoredCandidatesTests(unittest.TestCase):
+    """M1: the rank-1 row stores every candidate's raw inputs, not
+    only the top 3 rank rows, so a later provisional scan re-ranks the
+    full group."""
+
+    def test_rows_for_strategy_stores_all_candidates_on_rank1(self):
+        w = {'strength': 50, 'relative63': 30, 'volume': 20}
+        cands = [cand('AAA', strength=5.0, relative63=0.30, volume_ratio=1.0),
+                 cand('BBB', strength=4.0, relative63=0.20, volume_ratio=1.0),
+                 cand('CCC', strength=3.0, relative63=0.10, volume_ratio=1.0),
+                 cand('DDD', strength=2.0, relative63=0.05, volume_ratio=1.0),
+                 cand('EEE', strength=1.0, relative63=0.01, volume_ratio=1.0)]
+        ranked = tp.rank_candidates(cands, w)
+        rows = tp.rows_for_strategy(1, BAR, ranked, signals_n=5, missing_n=0,
+                                    excluded=[], limit_inr=15000.0,
+                                    ranking_version='top_pick_v1',
+                                    state='PROVISIONAL', created_at='2026-11-09T10:00:00+05:30')
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]['candidates_n'], 5)
+        comp1 = json.loads(rows[0]['components_json'])
+        stored = comp1.get('candidates')
+        self.assertIsNotNone(stored)
+        self.assertEqual(len(stored), 5)
+        self.assertEqual({c['symbol'] for c in stored},
+                         {'AAA', 'BBB', 'CCC', 'DDD', 'EEE'})
+        # Raw inputs only: no percentiles or scores are persisted.
+        for c in stored:
+            self.assertNotIn('pct_strength', c)
+            self.assertNotIn('pct_relative63', c)
+            self.assertNotIn('pct_volume', c)
+            self.assertNotIn('score', c)
+            self.assertIn('signal_id', c)
+            self.assertIn('strength', c)
+            self.assertIn('relative63', c)
+            self.assertIn('volume_ratio', c)
+            self.assertIn('ref_close', c)
+            self.assertIn('missing_inputs', c)
+        # Ranks 2-3 stay display rows without the full list.
+        for r in rows[1:]:
+            self.assertNotIn('candidates', json.loads(r['components_json']))
+
+    def test_stored_full_candidates_parses_and_rejects_bad_shapes(self):
+        good = {'candidates': [
+            {'symbol': 'AAA', 'signal_id': 's1', 'strength': 1.0,
+             'relative63': 0.1, 'volume_ratio': 1.0,
+             'prefilter_volume_ratio': 1.3, 'ref_close': 100.0,
+             'missing_inputs': [], 'strength_name': 'donchian_breakout_atr'},
+            {'symbol': 'BBB', 'signal_id': 's2', 'strength': None,
+             'relative63': None, 'volume_ratio': None,
+             'prefilter_volume_ratio': None, 'ref_close': None,
+             'missing_inputs': ['strength'], 'strength_name': None}]}
+        out = tp.stored_full_candidates(good)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]['symbol'], 'AAA')
+        self.assertIsNone(out[1]['strength'])
+        self.assertEqual(out[1]['missing_inputs'], ['strength'])
+        for bad in ({}, {'candidates': None}, {'candidates': 'nope'},
+                    {'candidates': [{'symbol': 'AAA'}]},
+                    {'candidates': [{'signal_id': 's1'}]},
+                    {'candidates': [42]}):
+            self.assertEqual(tp.stored_full_candidates(bad), [])
+
+
 class PolicyTests(unittest.TestCase):
     def _policy(self, **over):
         d = {'version': 'top_pick_v1', 'real_money_limit_inr': 15000,

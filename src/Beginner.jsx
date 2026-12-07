@@ -95,6 +95,50 @@ function TopPickCard({strategy, rows}) {
     <p className="top-pick-honest">Scores are relative to today’s signals from this strategy only. They do not say a stock is strong in absolute terms.</p>
   </article>;
 }
+const HORIZON_LABELS = {h1: '1 session', h3: '3 sessions', h5: '5 sessions'};
+const HORIZONS = ['h1', 'h3', 'h5'];
+const perfPct = v => v === null || v === undefined ? '—' : `${v < 0 ? '-' : '+'}${(Math.abs(v) * 100).toFixed(1)}%`;
+function TopPicksPerformance({refreshKey}) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const c = new AbortController();
+    setData(null);
+    setError('');
+    fetch('/api/dashboard?view=toppicks-performance&refresh=1', {signal: c.signal, cache: 'no-store'})
+      .then(async r => { if (!r.ok) throw new Error('Top pick tracking could not be loaded.'); return r.json(); })
+      .then(d => { setData(d); setError(''); })
+      .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
+    return () => c.abort();
+  }, [refreshKey]);
+  if (error) return <p className="top-pick-empty">Top pick tracking is not available right now</p>;
+  if (!data) return <p className="top-pick-empty">Reading top pick tracking…</p>;
+  if (data.available === false) return <p className="top-pick-empty">Top pick tracking is not available yet</p>;
+  return <div className="top-pick-performance">
+    <h3>How the top picks did</h3>
+    <p className="top-pick-performance-note">{data.note}</p>
+    <p className="top-pick-performance-note">{data.returns_label}</p>
+    {data.truncated && <p className="top-pick-performance-note">Showing the most recent days only.</p>}
+    {!(data.days ?? []).length && <p className="top-pick-empty">No finished top pick days yet</p>}
+    {(data.summary ?? []).length > 0 && <div className="top-pick-perf-summary">{data.summary.map(s => <div className="top-pick-perf-summary-row" key={s.strategy}>
+      <strong>Strategy {s.strategy} · {names[s.strategy - 1]}</strong>
+      {HORIZONS.map(h => <span key={h}>{HORIZON_LABELS[h]}: {s.compared[h] === 0 ? 'no compared days yet' : `above on ${s.above[h]} of ${s.compared[h]} day${s.compared[h] === 1 ? '' : 's'}${s.avg_diff[h] === null || s.avg_diff[h] === undefined ? '' : ` (average difference ${perfPct(s.avg_diff[h])})`}`}</span>)}
+    </div>)}</div>}
+    <div className="top-pick-perf-days">{(data.days ?? []).map((d, i) => <div className="top-pick-perf-day" key={`${d.bar_date}-${d.strategy}-${i}`}>
+      <h4>{d.bar_date} · {names[d.strategy - 1]} — {String(d.pick_symbol ?? '').replace(/-EQ$/, '') || 'no pick'}</h4>
+      {d.pick_state === 'no_signal'
+        ? <p className="top-pick-perf-miss">no signal</p>
+        : d.pick_state === 'pending'
+        ? <p className="top-pick-perf-miss">pending — the pick has not filled yet</p>
+        : d.miss
+        ? <p className="top-pick-perf-miss">miss — the pick was not filled</p>
+        : HORIZONS.map(h => <p key={h}>{HORIZON_LABELS[h]}: {d.pick[h] === 'not yet' ? 'not yet' : `pick ${perfPct(d.pick[h])} · average ${perfPct(d.average[h])}`}</p>)}
+      {d.too_few && <p className="top-pick-perf-too-few">too few signals to compare</p>}
+      {d.closed?.status === 'closed' && <p>closed — paper result {money(d.closed.realized_pnl)}</p>}
+      {d.closed?.status === 'open' && <p>open</p>}
+    </div>)}</div>
+  </div>;
+}
 export function TopPicksPanel({refreshKey}) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -116,6 +160,7 @@ export function TopPicksPanel({refreshKey}) {
   return <div className="top-picks">
     <div className="calm-heading"><div><span className="eyebrow">TOP PICKS</span><h2>One top pick per strategy</h2><p>Each strategy’s best of today’s new paper signals, plus two backups. Paper trading still takes every signal — these picks are for watching only.</p></div>{data.bar_date && <Badge>{data.bar_date}</Badge>}</div>
     <div className="top-picks-grid">{[1, 2, 3, 4, 5, 6, 7].map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} />)}</div>
+    <TopPicksPerformance refreshKey={refreshKey} />
   </div>;
 }
 export default function Beginner({live,error,refreshKey}){const status=todayStatus(live,error),[page,setPage]=useState(1),[positions,setPositions]=useState(null),[positionError,setPositionError]=useState('');const total=live?.totals.openPositions??0;const hp=live?.cappedLedger?.headline_net_pnl_paise,headline=hp===null||hp===undefined?null:hp/100;

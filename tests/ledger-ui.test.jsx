@@ -236,8 +236,30 @@ const TOP_ROWS = [
   pickRow({strategy: 6, symbol: 'HDFCBANK-EQ', name: 'HDFC Bank Ltd.', signal_id: 'sig-6', score: 65, outcome: 'NOT FILLED', outcome_reason: 'SLEEVE_SLOT_FULL', sector_cap_sector: 'Financial Services'}),
   pickRow({strategy: 7, symbol: 'ABB-EQ', name: 'ABB India Ltd.', signal_id: 'sig-7', score: 55, outcome: 'PENDING'}),
 ];
-const mockTopPicks = (rows = TOP_ROWS, extra = {}) => {
+const PERF_PAYLOAD = {
+  available: true,
+  note: 'Information only. Very few days, so differences can be luck.',
+  returns_label: 'gross, price move only',
+  horizons: ['h1', 'h3', 'h5'],
+  dates: ['2026-11-09', '2026-11-06'],
+  days: [
+    {bar_date: '2026-11-09', strategy: 1, pick_symbol: 'AAA-EQ', score: 80, candidates_n: 5, too_few: false, miss: false, fill_price: 100, filled_at: '2026-11-10T09:20:00+05:30', pick: {h1: 0.1, h3: 0.2, h5: 0.3}, average: {h1: 0.0333, h3: 0.07, h5: 0.2}, closed: {status: 'open', realized_pnl: null, closed_at: null}},
+    {bar_date: '2026-11-09', strategy: 2, pick_symbol: 'DDD-EQ', score: 70, candidates_n: 4, too_few: false, miss: false, fill_price: 100, filled_at: '2026-11-10T09:20:00+05:30', pick: {h1: -0.1, h3: -0.15, h5: -0.12}, average: {h1: 0, h3: 0, h5: 0.14}, closed: {status: 'open', realized_pnl: null, closed_at: null}},
+    {bar_date: '2026-11-06', strategy: 1, pick_symbol: 'GGG-EQ', score: 60, candidates_n: 3, too_few: false, miss: true, fill_price: null, filled_at: null, pick: {h1: null, h3: null, h5: null}, average: {h1: 0.1, h3: 0.2, h5: 0.25}, closed: {status: 'no_fill', realized_pnl: null, closed_at: null}},
+    {bar_date: '2026-11-06', strategy: 3, pick_symbol: 'III-EQ', score: 75, candidates_n: 3, too_few: false, miss: false, fill_price: 100, filled_at: '2026-11-13T09:20:00+05:30', pick: {h1: 0, h3: 'not yet', h5: 'not yet'}, average: {h1: 0, h3: null, h5: null}, closed: {status: 'open', realized_pnl: null, closed_at: null}},
+    {bar_date: '2026-11-06', strategy: 4, pick_symbol: 'FFF-EQ', score: 65, candidates_n: 2, too_few: true, miss: false, fill_price: 100, filled_at: '2026-11-09T09:20:00+05:30', pick: {h1: 0.05, h3: 0.1, h5: 0.15}, average: {h1: 0.05, h3: 0.1, h5: 0.15}, closed: {status: 'closed', realized_pnl: 200, closed_at: '2026-11-12T15:15:00+05:30'}},
+  ],
+  summary: [
+    {strategy: 1, compared: {h1: 1, h3: 1, h5: 1}, above: {h1: 1, h3: 1, h5: 1}, avg_diff: {h1: 0.0667, h3: 0.13, h5: 0.1}},
+    {strategy: 2, compared: {h1: 1, h3: 1, h5: 1}, above: {h1: 0, h3: 0, h5: 0}, avg_diff: {h1: -0.1, h3: -0.15, h5: -0.26}},
+    {strategy: 3, compared: {h1: 1, h3: 0, h5: 0}, above: {h1: 0, h3: 0, h5: 0}, avg_diff: {h1: 0, h3: null, h5: null}},
+  ],
+  max_rows_per_call: 7780,
+  truncated: false,
+};
+const mockTopPicks = (rows = TOP_ROWS, extra = {}, perf = PERF_PAYLOAD) => {
   vi.stubGlobal('fetch', vi.fn(async url => {
+    if (String(url).includes('view=toppicks-performance')) return {ok: true, json: async () => perf};
     if (String(url).includes('view=toppicks')) return {ok: true, json: async () => ({available: true, bar_date: '2026-11-09', bar_dates: ['2026-11-09'], total: rows.length, page: 1, limit: 25, rows, ...extra})};
     return {ok: true, json: async () => ({rows: []})};
   }));
@@ -303,6 +325,58 @@ describe('top picks panel', () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network down'); }));
     rerender(<TopPicksPanel refreshKey={2} />);
     await screen.findByText('Top picks are not available right now');
+  });
+  it('tracking shows pick vs average, misses, not-yet horizons and too-few days inside the same section', async () => {
+    mockTopPicks();
+    render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('One top pick per strategy');
+    await screen.findByText('How the top picks did');
+    expect(screen.getByText('Information only. Very few days, so differences can be luck.')).toBeInTheDocument();
+    expect(screen.getByText('gross, price move only')).toBeInTheDocument();
+    expect(screen.getAllByText(/\+10\.0%/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/\+3\.3%/)).toBeInTheDocument();
+    expect(screen.getAllByText(/miss/)).toHaveLength(1);
+    expect(screen.getAllByText(/not yet/)).toHaveLength(2);
+    expect(screen.getByText('too few signals to compare')).toBeInTheDocument();
+    expect(screen.getAllByText(/above on 1 of 1 day/)).toHaveLength(3);
+    expect(screen.getAllByText(/above on 0 of 1 day/)).toHaveLength(4);
+    expect(screen.getByText(/closed — paper result ₹200\.00/)).toBeInTheDocument();
+    expect(document.querySelector('.top-picks .top-pick-performance')).not.toBeNull();
+    expect(document.querySelectorAll('section')).toHaveLength(0);
+    expect(screen.queryByText('Showing the most recent days only.')).toBeNull();
+  });
+  it('tracking shows a NO_SIGNAL day as no signal, not a miss', async () => {
+    mockTopPicks(TOP_ROWS, {}, {...PERF_PAYLOAD, days: [
+      {bar_date: '2026-11-09', strategy: 1, pick_symbol: null, score: null, candidates_n: 0, too_few: false, miss: true, pick_state: 'no_signal', fill_price: null, filled_at: null, pick: {h1: null, h3: null, h5: null}, average: {h1: null, h3: null, h5: null}, closed: {status: 'no_fill', realized_pnl: null, closed_at: null}},
+    ], summary: []});
+    render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('How the top picks did');
+    expect(screen.getByText('no signal')).toBeInTheDocument();
+    expect(screen.queryByText(/miss — the pick was not filled/)).toBeNull();
+  });
+  it('tracking shows a still-pending pick as pending, not a miss', async () => {
+    mockTopPicks(TOP_ROWS, {}, {...PERF_PAYLOAD, days: [
+      {bar_date: '2026-11-09', strategy: 2, pick_symbol: 'BBB-EQ', score: 70, candidates_n: 4, too_few: false, miss: true, pick_state: 'pending', fill_price: null, filled_at: null, pick: {h1: null, h3: null, h5: null}, average: {h1: 0.1, h3: 0.2, h5: 0.25}, closed: {status: 'no_fill', realized_pnl: null, closed_at: null}},
+    ], summary: []});
+    render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('How the top picks did');
+    expect(screen.getByText(/pending — the pick has not filled yet/)).toBeInTheDocument();
+    expect(screen.queryByText(/miss — the pick was not filled/)).toBeNull();
+  });
+  it('tracking shows one calm line when the payload is truncated', async () => {
+    mockTopPicks(TOP_ROWS, {}, {...PERF_PAYLOAD, truncated: true});
+    render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('How the top picks did');
+    expect(screen.getByText('Showing the most recent days only.')).toBeInTheDocument();
+  });
+  it('tracking empty and unavailable states are honest', async () => {
+    mockTopPicks(TOP_ROWS, {}, {available: false, reason: 'tracking_unavailable'});
+    const {rerender} = render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('One top pick per strategy');
+    await screen.findByText('Top pick tracking is not available yet');
+    mockTopPicks(TOP_ROWS, {}, {available: true, note: 'Information only. Very few days, so differences can be luck.', returns_label: 'gross, price move only', dates: [], days: [], summary: [], max_rows_per_call: 7780, truncated: false});
+    rerender(<TopPicksPanel refreshKey={1} />);
+    await screen.findByText('No finished top pick days yet');
   });
   it('panel source has no forbidden wording', () => {
     const src = readFileSync('src/Beginner.jsx', 'utf8');

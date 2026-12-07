@@ -461,6 +461,56 @@ def merge_provisional(existing, new_candidates, weights):
     return rank_candidates(list(by_id.values()), weights)
 
 
+def _raw_candidate_inputs(r):
+    """Raw ranking inputs of one ranked candidate, without the
+    recomputed percentiles/score. Stored on the rank-1 row so a later
+    provisional scan re-ranks the full group, not only the stored top
+    3 rank rows (M1)."""
+    return {'symbol': r.get('symbol'), 'signal_id': r.get('signal_id'),
+            'strength': r.get('strength'),
+            'relative63': r.get('relative63'),
+            'volume_ratio': r.get('volume_ratio'),
+            'prefilter_volume_ratio': r.get('prefilter_volume_ratio'),
+            'ref_close': r.get('ref_close'),
+            'missing_inputs': list(r.get('missing_inputs') or []),
+            'strength_name': r.get('strength_name')}
+
+
+def stored_full_candidates(components):
+    """Full candidate raw inputs stored on a rank-1 row (M1), or [].
+
+    Validates shape defensively: entries without a usable
+    signal_id/symbol are skipped; a missing or malformed list yields
+    [], and the caller falls back to the stored rank rows. Percentiles
+    are never stored; rank_candidates recomputes them."""
+    raw = (components or {}).get('candidates') \
+        if isinstance(components, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for c in raw:
+        if not isinstance(c, dict):
+            continue
+        sid = c.get('signal_id')
+        sym = c.get('symbol')
+        if not isinstance(sid, str) or not sid:
+            continue
+        if not isinstance(sym, str) or not sym:
+            continue
+        missing = c.get('missing_inputs')
+        out.append({'symbol': sym, 'signal_id': sid,
+                    'strength': _as_float(c.get('strength')),
+                    'relative63': _as_float(c.get('relative63')),
+                    'volume_ratio': _as_float(c.get('volume_ratio')),
+                    'prefilter_volume_ratio':
+                        _as_float(c.get('prefilter_volume_ratio')),
+                    'ref_close': _as_float(c.get('ref_close')),
+                    'missing_inputs': list(missing)
+                    if isinstance(missing, list) else [],
+                    'strength_name': c.get('strength_name')})
+    return out
+
+
 def display_values(ref_close, limit_inr):
     """(shares_at_limit, not_affordable) for one stored row. The
     limit is a display flag only: it never removes a stock from the
@@ -514,6 +564,12 @@ def rows_for_strategy(strategy, bar_date, ranked, *, signals_n, missing_n,
                       'pct_volume': r.get('pct_volume'),
                       'measure_name': r.get('strength_name'),
                       'missing_inputs': list(r.get('missing_inputs') or [])}
+        if rank == 1:
+            # M1: keep every candidate's raw inputs on the rank-1 row,
+            # not only the top `candidates_kept` rank rows, so a later
+            # provisional scan re-ranks the full group.
+            components['candidates'] = [_raw_candidate_inputs(x)
+                                        for x in ranked]
         row = dict(base)
         row.update({'rank': rank,
                     'label': 'TOP_PICK' if rank == 1 else 'BACKUP',
