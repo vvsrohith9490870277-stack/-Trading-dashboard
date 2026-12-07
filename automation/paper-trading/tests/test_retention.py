@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT))
 
 import read_budget_indexes as rbi
 import retention as rt
+import engine
 
 IST = ZoneInfo('Asia/Kolkata')
 NOW = datetime(2026, 12, 5, 18, 40, tzinfo=IST)      # Saturday, after hours
@@ -461,24 +462,16 @@ class ArchiveDirTests(unittest.TestCase):
 
 
 class EngineCliTests(unittest.TestCase):
-    """engine.py retention end to end in render mode on a local test DB."""
+    """engine.py retention end to end in render mode on a local test DB.
 
-    def _run(self, db, tmp, *args, allow=False):
-        import subprocess
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('TURSO_', 'PAPER_', 'RENDER_'))}
-        env.update({'PAPER_RUNTIME': 'render', 'RENDER_MODE': 'live',
-                    'PAPER_TEST_DATABASE': str(db), 'PAPER_STATE_DIR': tmp,
-                    'PAPER_SESSIOND_DISABLE': '1'})
-        if allow:
-            env['PAPER_RETENTION_ALLOW_EPHEMERAL_ARCHIVE'] = '1'
-        r = subprocess.run([sys.executable, 'engine.py', 'retention', *args],
-                           capture_output=True, text=True, env=env,
-                           timeout=300, cwd=str(ROOT))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        return json.loads(r.stdout.strip().splitlines()[-1])
+    Drives engine.main in-process with engine.now pinned, so the CLI uses
+    the same frozen clock as the unit tests (test-only: no production
+    change). The render-mode env and the runner guard are still exercised:
+    PAPER_RUNTIME=render, RENDER_MODE=live, PAPER_TEST_DATABASE and the
+    active_runner flag are set exactly as the old subprocess version did.
+    """
 
-    def test_cli_dry_run_then_guarded_delete(self):
+    def _make_db(self):
         import render_state as rs
         db = ROOT / 'tests' / 'test_retention_cli.sqlite'
         db.unlink(missing_ok=True)
@@ -495,11 +488,42 @@ class EngineCliTests(unittest.TestCase):
             ' value=excluded.value',
             ('paper_v2', 'active_runner', 'render', '2026-11-19T00:00:00'))
         store.close()
+        return db
+
+    def _del_db(self, db):
+        for suffix in ('', '-wal', '-shm', '-journal'):
+            Path(str(db) + suffix).unlink(missing_ok=True)
+
+    def _run(self, db, tmp, *args, allow=False, now=NOW):
+        import contextlib
+        import io
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(('TURSO_', 'PAPER_', 'RENDER_'))}
+        env.update({'PAPER_RUNTIME': 'render', 'RENDER_MODE': 'live',
+                    'PAPER_TEST_DATABASE': str(db), 'PAPER_STATE_DIR': tmp,
+                    'PAPER_SESSIOND_DISABLE': '1'})
+        if allow:
+            env['PAPER_RETENTION_ALLOW_EPHEMERAL_ARCHIVE'] = '1'
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sys, 'argv',
+                                  ['engine.py', 'retention', *args]), \
+                mock.patch.object(engine, 'now', return_value=now), \
+                contextlib.redirect_stdout(buf):
+            try:
+                engine.main()
+            except SystemExit as ex:
+                self.assertEqual(ex.code, 0, buf.getvalue())
+        return json.loads(buf.getvalue().strip().splitlines()[-1])
+
+    def test_cli_dry_run_then_guarded_delete(self):
+        db = self._make_db()
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 out = self._run(db, tmp, '--dry-run')
                 self.assertEqual(out['status'], 'dry_run', out)
                 self.assertEqual(out['namespace'], 'paper_v2')
+                self.assertEqual(out['cutoff'], CUTOFF)
                 c = sqlite3.connect(db)
                 expect = c.execute(
                     "SELECT COUNT(*) FROM paper_quote_audit WHERE namespace="
@@ -521,20 +545,34 @@ class EngineCliTests(unittest.TestCase):
                                " namespace='paper_v1'").fetchone()[0]
                 c.close()
                 self.assertEqual(v1, 68)
-                if out['status'] == 'refused':      # clock inside 09:00-16:00
-                    self.assertEqual(out['reason'], 'market_hours')
-                    self.assertEqual(left, 62)
-                else:
-                    self.assertEqual(out['status'], 'ok', out)
-                    self.assertEqual(left, 21)
-                    arch = Path(out['tables']['paper_quote_audit']['archive'])
-                    self.assertTrue(str(arch).startswith(tmp))
-                    self.assertEqual(len(read_archive(arch)), 41)
-                    again = self._run(db, tmp, allow=True)
-                    self.assertEqual(again['status'], 'not_due', again)
+                # NOW is 18:40 IST, after hours, so the market-hours branch
+                # must not trigger; the run takes the 'ok' path.
+                self.assertEqual(out['status'], 'ok', out)
+                self.assertEqual(left, 21)
+                arch = Path(out['tables']['paper_quote_audit']['archive'])
+                self.assertTrue(str(arch).startswith(tmp))
+                self.assertEqual(len(read_archive(arch)), 41)
+                again = self._run(db, tmp, allow=True)
+                self.assertEqual(again['status'], 'not_due', again)
         finally:
-            for suffix in ('', '-wal', '-shm', '-journal'):
-                Path(str(db) + suffix).unlink(missing_ok=True)
+            self._del_db(db)
+
+    def test_different_frozen_now_moves_cutoff(self):
+        """The CLI cutoff follows the injected clock, not the wall clock."""
+        db = self._make_db()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                other = datetime(2026, 12, 20, 18, 40, tzinfo=IST)
+                out = self._run(db, tmp, '--dry-run', now=other)
+                self.assertEqual(out['status'], 'dry_run', out)
+                self.assertEqual(out['cutoff'], '2026-10-21')
+                # The 2026-10-06 rows are old under the new cutoff too:
+                # 62 old rows + 3 cutoff-day quotes = 65.
+                self.assertEqual(
+                    out['tables']['paper_quote_audit']['older_than_cutoff'],
+                    65)
+        finally:
+            self._del_db(db)
 
 
 if __name__ == '__main__':
