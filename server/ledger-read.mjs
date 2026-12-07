@@ -12,7 +12,7 @@ export const RUN_KINDS=['monitor','scan','bootstrap','probe','init','pnl','statu
 export const FEE_KEYS=['brokerage','exchange','sebi','ipft','clearing','stt','stamp','gst','dp','dp_gst'];
 export const EXECUTION_PATHS=['LTP_LEGACY','FEED_OPEN','AUCTION_CAPTURE','FALLBACK_OPEN'];
 export const STOP_EXIT_REASONS=['trail_gap','trail_touch','observed_LTP_below_close_highwater_stop'];
-export const LEDGER_VIEWS=['trades','costs','credits','dataaudit','events','toppicks'];
+export const LEDGER_VIEWS=['trades','costs','credits','dataaudit','events','toppicks','toppicks-performance'];
 export const STRATEGY_VIEWS=['fills','positions','signals','trades','costs','credits','events'];
 
 const num=v=>{if(v===null||v===undefined||v==='')return null;const n=Number(v);return Number.isFinite(n)?n:null;};
@@ -200,7 +200,102 @@ export async function readLedgerView(options,select,day,publicRows){
    return page(options,[{total:rows.length}],rows,{available:true,bar_date:target,bar_dates:recent.slice(0,10)});
   }catch(e){if(missingTable(e))return page(options,[{total:0}],[],{available:false,reason:'top_picks_unavailable'});throw e;}
  }
+ if(options.view==='toppicks-performance')return readToppicksPerformance(select,ns);
  throw new Error('BAD_REQUEST');
+}
+
+// Top-pick tracking: the rank-1 pick vs the average of the filled paper
+// signals of the same strategy and bar date, over the last 10 FINAL bar
+// dates. Information only. Returns are gross, price move only:
+// close / fill_price - 1 at the close of the 1st/3rd/5th session counting
+// the fill session as 1st, from daily_ohlcv closes. A pick that never
+// filled is a miss, never a zero and never counted as below. Days with
+// fewer than 3 candidates are shown but left out of the summary counts.
+// Same stock on two strategies is two independent rows.
+// Read budget (worst case, sum of LIMITs): 10 dates + 70 picks + 350
+// filled signals + 1050 closes + 350 closing fills = 1830 rows per call.
+export const TOPPICKS_PERFORMANCE_NOTE='Information only. Very few days, so differences can be luck.';
+export const TOPPICKS_PERFORMANCE_RETURNS_LABEL='gross, price move only';
+const PERF_LIMITS={dates:10,picks:70,signals:350,closes:1050,sells:350};
+export const TOPPICKS_PERFORMANCE_MAX_ROWS=PERF_LIMITS.dates+PERF_LIMITS.picks+PERF_LIMITS.signals+PERF_LIMITS.closes+PERF_LIMITS.sells;
+const PERF_HORIZONS=['h1','h3','h5'];
+const PERF_OFFSETS={h1:0,h3:2,h5:4};
+const perfShiftDay=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
+async function readToppicksPerformance(select,ns){
+ const unavailable=()=>({available:false,reason:'tracking_unavailable',note:TOPPICKS_PERFORMANCE_NOTE,returns_label:TOPPICKS_PERFORMANCE_RETURNS_LABEL,dates:[],days:[],summary:[],max_rows_per_call:TOPPICKS_PERFORMANCE_MAX_ROWS,truncated:false});
+ try{
+  const dateRows=await select(`SELECT DISTINCT bar_date FROM paper_top_picks WHERE namespace=? AND state='FINAL' ORDER BY bar_date DESC LIMIT ${PERF_LIMITS.dates}`,[ns]);
+  const dates=dateRows.map(r=>r.bar_date).filter(d=>typeof d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(d));
+  const empty={available:true,note:TOPPICKS_PERFORMANCE_NOTE,returns_label:TOPPICKS_PERFORMANCE_RETURNS_LABEL,dates:[],days:[],summary:[],max_rows_per_call:TOPPICKS_PERFORMANCE_MAX_ROWS,truncated:false};
+  if(!dates.length)return empty;
+  const inDates=`(${dates.map(()=>'?').join(',')})`;
+  const picks=await select(`SELECT bar_date,strategy,symbol,signal_id,score,candidates_n FROM paper_top_picks WHERE namespace=? AND state='FINAL' AND rank=1 AND bar_date IN ${inDates} ORDER BY bar_date DESC,strategy LIMIT ${PERF_LIMITS.picks}`,[ns,...dates]);
+  const filled=await select(`SELECT f.id AS fill_id,s.strategy AS strategy,s.bar_date AS bar_date,s.symbol AS symbol,s.id AS signal_id,f.price AS fill_price,f.filled_at AS filled_at FROM paper_signals s JOIN paper_fills f ON f.namespace=s.namespace AND f.signal_id=s.id WHERE s.namespace=? AND s.bar_date IN ${inDates} AND s.side='BUY' ORDER BY s.bar_date DESC,s.strategy,s.id LIMIT ${PERF_LIMITS.signals}`,[ns,...dates]);
+  const symbols=[...new Set(filled.map(f=>f.symbol).filter(s=>typeof s==='string'))];
+  let closes=[],sells=[];
+  if(symbols.length){
+   const fillDates=filled.map(f=>String(f.filled_at??'').slice(0,10)).filter(d=>/^\d{4}-\d{2}-\d{2}$/.test(d));
+   const minFill=fillDates.reduce((a,d)=>a===null||d<a?d:a,null),maxFill=fillDates.reduce((a,d)=>a===null||d>a?d:a,null);
+   const inSymbols=`(${symbols.map(()=>'?').join(',')})`;
+   closes=await select(`SELECT symbol,trade_date,close FROM daily_ohlcv WHERE symbol IN ${inSymbols} AND trade_date>=? AND trade_date<=? ORDER BY trade_date,symbol LIMIT ${PERF_LIMITS.closes}`,[...symbols,minFill,perfShiftDay(maxFill,12)]);
+   sells=await select(`SELECT id,strategy,symbol,filled_at,realized_pnl FROM paper_fills WHERE namespace=? AND side='SELL' AND symbol IN ${inSymbols} AND filled_at>=? ORDER BY id LIMIT ${PERF_LIMITS.sells}`,[ns,...symbols,minFill]);
+  }
+  const truncated=filled.length===PERF_LIMITS.signals||closes.length===PERF_LIMITS.closes||sells.length===PERF_LIMITS.sells;
+  // Closes per symbol, in session order. daily_ohlcv holds one row per
+  // session per symbol, so the 1st/3rd/5th session after the fill session
+  // is the row at offset 0/2/4. A missing fill-date bar makes every
+  // horizon "not yet" rather than shifting the offsets.
+  const closesBySymbol=new Map();
+  for(const c of closes){const close=num(c.close);if(close===null||close<=0)continue;const list=closesBySymbol.get(c.symbol)??[];list.push({date:c.trade_date,close});closesBySymbol.set(c.symbol,list);}
+  const horizon=(symbol,fillPrice,fillDate)=>{
+   const out={h1:null,h3:null,h5:null};
+   const list=closesBySymbol.get(symbol)??[];
+   const start=list.findIndex(b=>b.date>=fillDate);
+   if(start<0||list[start].date!==fillDate)return {h1:'not yet',h3:'not yet',h5:'not yet'};
+   for(const h of PERF_HORIZONS){const b=list[start+PERF_OFFSETS[h]];out[h]=b?b.close/fillPrice-1:'not yet';}
+   return out;
+  };
+  const returnsBySignal=new Map();
+  for(const f of filled){const fp=num(f.fill_price);returnsBySignal.set(f.signal_id,fp!==null&&fp>0?horizon(f.symbol,fp,String(f.filled_at??'').slice(0,10)):{h1:null,h3:null,h5:null});}
+  const filledByCell=new Map();
+  for(const f of filled){const k=`${f.strategy}|${f.bar_date}`;const list=filledByCell.get(k)??[];list.push(f);filledByCell.set(k,list);}
+  const pickFill=new Map(filled.map(f=>[f.signal_id,f]));
+  const sellsByKey=new Map();
+  for(const s of sells){const k=`${s.strategy}|${s.symbol}`;const list=sellsByKey.get(k)??[];list.push(s);sellsByKey.set(k,list);}
+  const closedFor=buy=>{
+   const list=sellsByKey.get(`${buy.strategy}|${buy.symbol}`)??[];
+   const sell=list.find(s=>Number(s.id)>Number(buy.fill_id)&&(!buy.filled_at||!s.filled_at||String(s.filled_at)>String(buy.filled_at)));
+   return sell?{status:'closed',realized_pnl:num(sell.realized_pnl),closed_at:sell.filled_at??null}:{status:'open',realized_pnl:null,closed_at:null};
+  };
+  const days=picks.map(p=>{
+   const strategy=int(p.strategy),barDate=p.bar_date;
+   const cell=filledByCell.get(`${strategy}|${barDate}`)??[];
+   const pickRow=p.signal_id?pickFill.get(p.signal_id):undefined;
+   const miss=!pickRow;
+   const pickRet=miss?{h1:null,h3:null,h5:null}:returnsBySignal.get(p.signal_id)??{h1:null,h3:null,h5:null};
+   const average={h1:null,h3:null,h5:null};
+   for(const h of PERF_HORIZONS){
+    const vals=cell.map(f=>returnsBySignal.get(f.signal_id)?.[h]).filter(v=>typeof v==='number');
+    average[h]=vals.length?vals.reduce((a,b)=>a+b,0)/vals.length:null;
+   }
+   const tooFew=(int(p.candidates_n)??0)<3;
+   return {bar_date:barDate,strategy,pick_symbol:p.symbol??null,score:num(p.score),candidates_n:int(p.candidates_n),too_few:tooFew,miss,
+    fill_price:pickRow?num(pickRow.fill_price):null,filled_at:pickRow?.filled_at??null,pick:pickRet,average,
+    closed:miss?{status:'no_fill',realized_pnl:null,closed_at:null}:closedFor(pickRow)};
+  });
+  const byStrategy=new Map();
+  for(const d of days){
+   const s=byStrategy.get(d.strategy)??{strategy:d.strategy,compared:{h1:0,h3:0,h5:0},above:{h1:0,h3:0,h5:0},diffs:{h1:[],h3:[],h5:[]}};
+   if(!d.too_few&&!d.miss)for(const h of PERF_HORIZONS){
+    const pv=d.pick[h],av=d.average[h];
+    if(typeof pv==='number'&&typeof av==='number'){s.compared[h]++;if(pv>av)s.above[h]++;s.diffs[h].push(pv-av);}
+   }
+   byStrategy.set(d.strategy,s);
+  }
+  const summary=[...byStrategy.values()].sort((a,b)=>a.strategy-b.strategy).map(s=>({strategy:s.strategy,compared:s.compared,above:s.above,
+   avg_diff:{h1:s.diffs.h1.length?s.diffs.h1.reduce((a,b)=>a+b,0)/s.diffs.h1.length:null,h3:s.diffs.h3.length?s.diffs.h3.reduce((a,b)=>a+b,0)/s.diffs.h3.length:null,h5:s.diffs.h5.length?s.diffs.h5.reduce((a,b)=>a+b,0)/s.diffs.h5.length:null}}));
+  return {available:true,note:TOPPICKS_PERFORMANCE_NOTE,returns_label:TOPPICKS_PERFORMANCE_RETURNS_LABEL,dates,days,summary,max_rows_per_call:TOPPICKS_PERFORMANCE_MAX_ROWS,truncated};
+ }catch(e){if(missingTable(e))return unavailable();throw e;}
 }
 
 // Engine-health strip for the Engine runs tab: latest run of each kind and the newest accepted quote.

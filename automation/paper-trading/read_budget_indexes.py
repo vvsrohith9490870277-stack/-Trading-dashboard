@@ -32,6 +32,12 @@ READ_BUDGET_INDEXES = (
     ('paper_quote_audit_ns_symbol_idx',
      'CREATE INDEX IF NOT EXISTS paper_quote_audit_ns_symbol_idx'
      ' ON paper_quote_audit(namespace,symbol,accepted,id)'),
+    # toppicks-performance view (server/ledger-read.mjs): filled signals
+    # of a strategy and bar date, so the read is a seek on
+    # (namespace,bar_date) instead of a scan of paper_signals.
+    ('paper_signals_ns_bar_idx',
+     'CREATE INDEX IF NOT EXISTS paper_signals_ns_bar_idx'
+     ' ON paper_signals(namespace,bar_date,strategy)'),
     # /health last good quote batch (render_health.LAST_QUOTE_SQL)
     ('paper_events_type_idx',
      'CREATE INDEX IF NOT EXISTS paper_events_type_idx'

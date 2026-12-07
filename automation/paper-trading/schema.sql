@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS paper_data_audit(namespace TEXT NOT NULL,symbol TEXT 
 CREATE TABLE IF NOT EXISTS paper_meta(namespace TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(namespace,key));
 
 CREATE INDEX IF NOT EXISTS paper_signals_pending_idx ON paper_signals(namespace,status);
+CREATE INDEX IF NOT EXISTS paper_signals_ns_bar_idx ON paper_signals(namespace,bar_date,strategy);
 CREATE INDEX IF NOT EXISTS paper_fills_day_idx ON paper_fills(namespace,filled_at);
 CREATE INDEX IF NOT EXISTS paper_positions_open_idx ON paper_positions(namespace,qty);
 CREATE TABLE IF NOT EXISTS paper_charge_policies(version TEXT PRIMARY KEY,policy_json TEXT NOT NULL);
