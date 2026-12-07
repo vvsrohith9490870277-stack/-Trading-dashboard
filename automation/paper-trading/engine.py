@@ -959,7 +959,7 @@ def _top_pick_write(db,bar_date,candidates,excluded,missing_n,now_dt):
   created_at=now_dt.isoformat()
   try:existing=db.query("SELECT * FROM paper_top_picks WHERE namespace=? AND bar_date=?",(NS,bar_date))
   except Exception:existing=[]
-  provisional={};final_strategies=set();prior_excluded={}
+  provisional={};final_strategies=set();prior_excluded={};stored_full={}
   for row in existing:
    strategy=int(row['strategy'])
    if row['state']=='FINAL':final_strategies.add(strategy)
@@ -967,8 +967,18 @@ def _top_pick_write(db,bar_date,candidates,excluded,missing_n,now_dt):
     comp=json.loads(row['components_json'] or '{}')
     provisional.setdefault(strategy,[]).append({'strategy':strategy,'symbol':row['symbol'],'signal_id':row['signal_id'],'strength':comp.get('strength'),'relative63':comp.get('relative63'),'volume_ratio':comp.get('volume_ratio'),'prefilter_volume_ratio':comp.get('prefilter_volume_ratio'),'ref_close':row['ref_close'],'missing_inputs':comp.get('missing_inputs') or [],'strength_name':comp.get('measure_name')})
     if int(row['rank'])==1:
+     try:
+      full=tp.stored_full_candidates(comp)
+      if full:stored_full[strategy]=full
+     except (ValueError,TypeError,AttributeError):pass
      try:prior_excluded[strategy]=json.loads(row['excluded_json'] or '[]')
      except (ValueError,TypeError):prior_excluded[strategy]=[]
+  # M1: prefer the full candidate list stored on the rank-1 row; the
+  # stored rank rows keep only the top 3, so re-ranking from them
+  # alone would drop candidates 4+. Fall back to the rank rows when
+  # the list is missing (rows written before this change).
+  for strategy,full in stored_full.items():
+   provisional[strategy]=[dict(c,strategy=strategy) for c in full]
   by_strategy={}
   for c in candidates or []:by_strategy.setdefault(int(c['strategy']),[]).append(c)
   excluded_by_strategy={}
