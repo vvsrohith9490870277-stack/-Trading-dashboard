@@ -4,7 +4,13 @@ Turso bills every row a statement scans, so the hot reads of the big
 append-only tables must be index seeks. Every index here is
 CREATE INDEX IF NOT EXISTS (additive, never alters a table) and is
 also listed in schema.sql (engine init) or render_schema.sql (render
-tables), so a fresh database gets them from either path.
+tables), so a fresh database gets them from either path — except
+daily_ohlcv_symbol_trade_date_idx, whose table neither schema file
+creates (daily_ohlcv comes from the sync/cutover path). Listing it
+in either file would break fresh-DB boot/init (CREATE INDEX on a
+missing table raises, and both schema files run as one batch); its
+only creation path is ensure_read_indexes() via render_state.migrate(),
+retried on every supervisor boot.
 
 ensure_read_indexes() is called by render_state.migrate() because the
 Render supervisor never runs the engine's init: it creates each index
@@ -60,6 +66,14 @@ READ_BUDGET_INDEXES = (
     ('paper_decisions_signal_idx',
      'CREATE INDEX IF NOT EXISTS paper_decisions_signal_idx'
      ' ON paper_decisions(namespace,signal_id,decision_type)'),
+    # daily_ohlcv history reads (fix/turso-read-quota-daily-ohlcv):
+    # the table's PK is (trade_date, symbol), so the batched
+    # symbol-IN history query (engine.read_history) and the
+    # symbol-first lookups scan the whole 421K-row table. This
+    # index turns them into per-symbol seeks.
+    ('daily_ohlcv_symbol_trade_date_idx',
+     'CREATE INDEX IF NOT EXISTS daily_ohlcv_symbol_trade_date_idx'
+     ' ON daily_ohlcv(symbol, trade_date)'),
 )
 
 

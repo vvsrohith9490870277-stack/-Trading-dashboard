@@ -371,12 +371,27 @@ describe('top picks panel', () => {
   });
   it('tracking empty and unavailable states are honest', async () => {
     mockTopPicks(TOP_ROWS, {}, {available: false, reason: 'tracking_unavailable'});
-    const {rerender} = render(<TopPicksPanel refreshKey={0} />);
+    const {unmount} = render(<TopPicksPanel refreshKey={0} />);
     await screen.findByText('One top pick per strategy');
     await screen.findByText('Top pick tracking is not available yet');
+    // The tracking view fetches once on load, not on auto-refresh, so a
+    // new payload is only picked up by a fresh load (remount here).
     mockTopPicks(TOP_ROWS, {}, {available: true, note: 'Information only. Very few days, so differences can be luck.', returns_label: 'gross, price move only', dates: [], days: [], summary: [], max_rows_per_call: 7780, truncated: false});
-    rerender(<TopPicksPanel refreshKey={1} />);
+    unmount();
+    render(<TopPicksPanel refreshKey={0} />);
     await screen.findByText('No finished top pick days yet');
+  });
+  it('tracking does not refetch on auto-refresh, but the picks do', async () => {
+    mockTopPicks();
+    const {rerender} = render(<TopPicksPanel refreshKey={0} />);
+    await screen.findByText('How the top picks did');
+    const calls = view => vi.mocked(global.fetch).mock.calls.filter(([u]) => String(u).includes(view));
+    expect(calls('view=toppicks-performance')).toHaveLength(1);
+    expect(calls('view=toppicks&')).toHaveLength(1);
+    rerender(<TopPicksPanel refreshKey={1} />);
+    await screen.findByText('One top pick per strategy');
+    expect(calls('view=toppicks-performance')).toHaveLength(1);
+    expect(calls('view=toppicks&')).toHaveLength(2);
   });
   it('panel source has no forbidden wording', () => {
     const src = readFileSync('src/Beginner.jsx', 'utf8');

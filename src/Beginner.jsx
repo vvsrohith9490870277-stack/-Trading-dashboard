@@ -98,19 +98,7 @@ function TopPickCard({strategy, rows}) {
 const HORIZON_LABELS = {h1: '1 session', h3: '3 sessions', h5: '5 sessions'};
 const HORIZONS = ['h1', 'h3', 'h5'];
 const perfPct = v => v === null || v === undefined ? '—' : `${v < 0 ? '-' : '+'}${(Math.abs(v) * 100).toFixed(1)}%`;
-function TopPicksPerformance({refreshKey}) {
-  const [data, setData] = useState(null);
-  const [error, setError] = useState('');
-  useEffect(() => {
-    const c = new AbortController();
-    setData(null);
-    setError('');
-    fetch('/api/dashboard?view=toppicks-performance&refresh=1', {signal: c.signal, cache: 'no-store'})
-      .then(async r => { if (!r.ok) throw new Error('Top pick tracking could not be loaded.'); return r.json(); })
-      .then(d => { setData(d); setError(''); })
-      .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
-    return () => c.abort();
-  }, [refreshKey]);
+function TopPicksPerformance({data, error}) {
   if (error) return <p className="top-pick-empty">Top pick tracking is not available right now</p>;
   if (!data) return <p className="top-pick-empty">Reading top pick tracking…</p>;
   if (data.available === false) return <p className="top-pick-empty">Top pick tracking is not available yet</p>;
@@ -142,6 +130,8 @@ function TopPicksPerformance({refreshKey}) {
 export function TopPicksPanel({refreshKey}) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
+  const [perf, setPerf] = useState(null);
+  const [perfError, setPerfError] = useState('');
   useEffect(() => {
     const c = new AbortController();
     setData(null);
@@ -152,6 +142,19 @@ export function TopPicksPanel({refreshKey}) {
       .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
     return () => c.abort();
   }, [refreshKey]);
+  // Tracking is fetched once per panel mount, not on every dashboard
+  // auto-refresh: it only gains a new finished day once a day (after
+  // EOD), and a refetch costs up to ~7,780 rows per call
+  // (fix/turso-read-quota-daily-ohlcv). The data lives in panel state,
+  // so the picks refresh blanking the cards does not refetch it.
+  useEffect(() => {
+    const c = new AbortController();
+    fetch('/api/dashboard?view=toppicks-performance&refresh=1', {signal: c.signal, cache: 'no-store'})
+      .then(async r => { if (!r.ok) throw new Error('Top pick tracking could not be loaded.'); return r.json(); })
+      .then(d => { setPerf(d); setPerfError(''); })
+      .catch(e => { if (e.name !== 'AbortError') setPerfError(e.message); });
+    return () => c.abort();
+  }, []);
   if (error) return <div className="top-picks"><Empty title="Top picks are not available right now" text={error} /></div>;
   if (!data) return <div className="top-picks"><Empty title="Reading top picks…" text="One pick per strategy, from today’s new paper signals." /></div>;
   if (data.available === false) return <div className="top-picks"><Empty title="Top picks are not available yet" text="The scan has not recorded any top picks for this bar date." /></div>;
@@ -160,7 +163,7 @@ export function TopPicksPanel({refreshKey}) {
   return <div className="top-picks">
     <div className="calm-heading"><div><span className="eyebrow">TOP PICKS</span><h2>One top pick per strategy</h2><p>Each strategy’s best of today’s new paper signals, plus two backups. Paper trading still takes every signal — these picks are for watching only.</p></div>{data.bar_date && <Badge>{data.bar_date}</Badge>}</div>
     <div className="top-picks-grid">{[1, 2, 3, 4, 5, 6, 7].map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} />)}</div>
-    <TopPicksPerformance refreshKey={refreshKey} />
+    <TopPicksPerformance data={perf} error={perfError} />
   </div>;
 }
 export default function Beginner({live,error,refreshKey}){const status=todayStatus(live,error),[page,setPage]=useState(1),[positions,setPositions]=useState(null),[positionError,setPositionError]=useState('');const total=live?.totals.openPositions??0;const hp=live?.cappedLedger?.headline_net_pnl_paise,headline=hp===null||hp===undefined?null:hp/100;
