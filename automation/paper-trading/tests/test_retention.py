@@ -63,6 +63,10 @@ def conn():
     c.executescript((ROOT / 'schema.sql').read_text())
     c.executescript((ROOT / 'render_schema.sql').read_text())
     for _name, sql in rbi.READ_BUDGET_INDEXES:
+        if _name == 'daily_ohlcv_symbol_trade_date_idx':
+            # daily_ohlcv is not created by either schema file
+            # (sync/cutover path); the index is created by migrate().
+            continue
         c.execute(sql)
     return c
 

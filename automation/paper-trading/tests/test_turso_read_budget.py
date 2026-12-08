@@ -95,10 +95,22 @@ def _store(tmp, engine=True):
 
 # ---------------------------------------------------------------------------
 class IndexTests(unittest.TestCase):
+    # Indexes on tables no schema file creates are the exception:
+    # daily_ohlcv is created outside both schema files (sync/cutover
+    # path), so listing its index there would break fresh-DB boot/init
+    # (CREATE INDEX on a missing table raises). Its creation path is
+    # ensure_read_indexes() via render_state.migrate(), retried on
+    # every boot.
+    SCHEMA_EXCEPTION_INDEXES = {'daily_ohlcv_symbol_trade_date_idx'}
+
     def test_every_helper_index_is_in_a_schema_file(self):
         text = (ROOT / 'schema.sql').read_text() + \
             (ROOT / 'render_schema.sql').read_text()
         for name, sql in rbi.READ_BUDGET_INDEXES:
+            if name in self.SCHEMA_EXCEPTION_INDEXES:
+                self.assertNotIn('CREATE INDEX IF NOT EXISTS ' + name,
+                                 text, name)
+                continue
             self.assertIn('CREATE INDEX IF NOT EXISTS ' + name, text, name)
             self.assertTrue(sql.startswith('CREATE INDEX IF NOT EXISTS'))
 
@@ -110,8 +122,14 @@ class IndexTests(unittest.TestCase):
             names = {r['name'] for r in store.execute(
                 "SELECT name FROM sqlite_master WHERE type='index'")}
             for name, _ in rbi.READ_BUDGET_INDEXES:
+                if name == 'daily_ohlcv_symbol_trade_date_idx':
+                    # schema.sql does not create daily_ohlcv (sync/cutover
+                    # path), so migrate skips this one until the table exists.
+                    continue
                 self.assertIn(name, names)
-            self.assertEqual(out['indexes']['skipped'], {})
+            self.assertEqual(
+                out['indexes']['skipped'],
+                {'daily_ohlcv_symbol_trade_date_idx': 'missing_table'})
             store.close()
 
     def test_migrate_on_bare_db_skips_missing_tables_without_raising(self):
@@ -132,6 +150,116 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(out['created_or_present'], [])
         self.assertTrue(all(v == 'RuntimeError' for v in out['skipped'].values()))
         self.assertNotIn('secret', json.dumps(out))
+
+
+# ---------------------------------------------------------------------------
+class DailyOhlcvTests(PlanAssertions, unittest.TestCase):
+    """fix/turso-read-quota-daily-ohlcv: daily_ohlcv(symbol, trade_date).
+
+    The table's PK is (trade_date, symbol), so the batched symbol-IN
+    history query (engine.read_history) and the symbol-first lookups
+    scan the whole table. The new index turns them into seeks.
+    Local SQLite only: no Turso, no Fyers, no network, no credentials.
+    """
+
+    def _ohlcv_conn(self, symbols=200, days=250):
+        c = sqlite3.connect(':memory:')
+        c.execute('CREATE TABLE daily_ohlcv('
+                  'trade_date TEXT NOT NULL, symbol TEXT NOT NULL,'
+                  ' open REAL, high REAL, low REAL, close REAL,'
+                  ' volume INTEGER, turnover REAL, source TEXT,'
+                  ' loaded_at TEXT, PRIMARY KEY(trade_date, symbol))')
+        base = date(2025, 1, 1)
+        rows = []
+        for s in range(symbols):
+            sym = 'SYM%03d-EQ' % s
+            for d in range(days):
+                day = (base + timedelta(days=d)).isoformat()
+                rows.append((day, sym, 100.0, 101.0, 99.0, 100.5,
+                             1000, 100500.0, 'TEST', '2025-01-01T10:00:00'))
+        c.executemany('INSERT INTO daily_ohlcv VALUES(?,?,?,?,?,?,?,?,?,?)',
+                      rows)
+        c.execute('ANALYZE')
+        c.commit()
+        return c
+
+    def _batch_history_sql(self, n):
+        return ('SELECT symbol,trade_date,open,high,low,close,volume'
+                ' FROM daily_ohlcv WHERE symbol IN ('
+                + ','.join('?' * n)
+                + ') AND trade_date<=? ORDER BY symbol,trade_date')
+
+    def _index_sql(self):
+        return dict(rbi.READ_BUDGET_INDEXES)[
+            'daily_ohlcv_symbol_trade_date_idx']
+
+    def test_index_is_registered(self):
+        names = dict(rbi.READ_BUDGET_INDEXES)
+        self.assertIn('daily_ohlcv_symbol_trade_date_idx', names)
+        self.assertTrue(names['daily_ohlcv_symbol_trade_date_idx']
+                        .startswith('CREATE INDEX IF NOT EXISTS'))
+        self.assertIn('ON daily_ohlcv(symbol, trade_date)',
+                      names['daily_ohlcv_symbol_trade_date_idx'])
+
+    def test_migrate_creates_index_when_table_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = rs.SqliteStore(Path(tmp) / 'c.sqlite')
+            store.conn.execute('CREATE TABLE daily_ohlcv('
+                               'trade_date TEXT NOT NULL,'
+                               ' symbol TEXT NOT NULL,'
+                               ' PRIMARY KEY(trade_date, symbol))')
+            store.conn.commit()
+            out = rs.migrate(store)
+            self.assertIn('daily_ohlcv_symbol_trade_date_idx',
+                          out['indexes']['created_or_present'])
+            self.assertNotIn('daily_ohlcv_symbol_trade_date_idx',
+                             out['indexes']['skipped'])
+            store.close()
+
+    def test_migrate_skips_index_when_table_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = rs.SqliteStore(Path(tmp) / 'd.sqlite')
+            out = rs.migrate(store)
+            self.assertEqual(
+                out['indexes']['skipped']
+                ['daily_ohlcv_symbol_trade_date_idx'],
+                'missing_table')
+            store.close()
+
+    def test_batched_history_uses_index_not_scan(self):
+        c = self._ohlcv_conn()
+        syms = ['SYM%03d-EQ' % s for s in range(25)]
+        sql = self._batch_history_sql(25)
+        before = plan(c, sql, syms + ['2025-09-01'])
+        # No usable index: the planner range-scans the PK on
+        # trade_date<=? (every row up to the target) and sorts.
+        self.assertFalse(any('daily_ohlcv_symbol_trade_date_idx' in l
+                             for l in before), before)
+        self.assertTrue(any('TEMP B-TREE' in l for l in before), before)
+        c.execute(self._index_sql())
+        after = plan(c, sql, syms + ['2025-09-01'])
+        self.assertTrue(any('daily_ohlcv_symbol_trade_date_idx' in l
+                            for l in after), after)
+        self.assertFalse(any(l.startswith('SCAN daily_ohlcv')
+                             for l in after), after)
+        self.assertFalse(any('TEMP B-TREE' in l for l in after), after)
+
+    def test_coverage_and_point_lookup_use_index(self):
+        c = self._ohlcv_conn()
+        c.execute(self._index_sql())
+        cov = plan(c, 'SELECT symbol,MAX(trade_date) AS dmax'
+                      ' FROM daily_ohlcv GROUP BY symbol')
+        self.assertTrue(any('daily_ohlcv_symbol_trade_date_idx' in l
+                            for l in cov), cov)
+        self.assertFalse(any(l == 'SCAN daily_ohlcv' for l in cov), cov)
+        # A point lookup is already a 1-row seek on the PK
+        # (trade_date, symbol); the new index is not needed there.
+        pt = plan(c, 'SELECT close FROM daily_ohlcv'
+                     ' WHERE symbol=? AND trade_date=?',
+                  ('SYM000-EQ', '2025-06-01'))
+        self.assertTrue(any('SEARCH daily_ohlcv USING INDEX' in l
+                            for l in pt), pt)
+        self.assertFalse(any(l.startswith('SCAN') for l in pt), pt)
 
 
 # ---------------------------------------------------------------------------

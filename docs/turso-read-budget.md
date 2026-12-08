@@ -34,6 +34,48 @@ time and never fails the boot.
 - `paper_job_runs(namespace,session_day)`, `render_job_runs(namespace,trade_date)`
 - `paper_price_bands(trade_date)`
 - `paper_decisions(namespace,recorded_at)`, `paper_decisions(namespace,signal_id,decision_type)`
+- `daily_ohlcv(symbol, trade_date)` (fix/turso-read-quota-daily-ohlcv, 8 Dec 2026 — see below)
+
+## 8 Dec 2026: daily_ohlcv index (read quota at 92%)
+
+On 8 Dec 2026 the paper_v2 database was at 460,282,409 rows read = 92% of the
+500 M free monthly quota, with the quota resetting on 1 Jan 2027. At 100%
+Turso blocks the whole account until the reset. The dominant reader was the
+engine's history reads: `daily_ohlcv` had grown to 421,120 rows (Dec 2024–
+Dec 2026, 905 symbols) with PK `(trade_date, symbol)`, and the batched
+history query (`engine.read_history`: `WHERE symbol IN (...) AND
+trade_date<=? ORDER BY symbol,trade_date`) could not seek on symbol.
+
+EXPLAIN QUERY PLAN on a production-shaped local copy (420,825 rows), without
+planner stats (production Turso has none — nothing runs ANALYZE there):
+
+| Query | Before | After |
+|---|---|---|
+| Batched history (25 syms) | `SEARCH ... USING INDEX sqlite_autoindex_daily_ohlcv_1 (trade_date<?)` + temp B-tree sort; visits every row up to the target date (~421 k per batch) | `SEARCH ... USING INDEX daily_ohlcv_symbol_trade_date_idx (symbol=? AND trade_date<?)`, no sort; visits only the 25 symbols' rows (~11.6 k per batch) |
+| Sync coverage `GROUP BY symbol, MAX(trade_date)` | full `SCAN` + temp B-tree | `SCAN ... USING COVERING INDEX daily_ohlcv_symbol_trade_date_idx`, no sort |
+| Turnover / exit-plan symbol-first reads | PK range scan + sort | seek on the new index |
+
+Per morning scan (2 passes × 692 symbols / 10 per batch = 140 batches):
+before ≈ 140 × 421 k ≈ **59 M rows**, after ≈ 140 × 11.6 k ≈ **1.6 M rows** —
+about **57 M rows saved per scan**. These are estimates from the plan, not
+measured production numbers (engine children are not counted in
+`/health.store_rows_read`). Building the index reads the table once (~0.4 M
+rows) and writes ~0.4 M index entries.
+
+Placement exception: this index is deliberately NOT listed in `schema.sql`
+or `render_schema.sql`. `daily_ohlcv` is created outside both files (the
+sync/cutover path), so a listing would break fresh-DB boot/init (`CREATE
+INDEX` on a missing table raises, and both files run as one batch — verified
+by a failing test on 8 Dec 2026). Its only creation path is
+`read_budget_indexes.ensure_read_indexes()` via `render_state.migrate()`,
+retried on every supervisor boot and tolerant of a missing table. The
+pinning test in `test_turso_read_budget.py` records the exception.
+
+The same branch also stops the top-picks tracking view
+(`toppicks-performance`, worst case ~7,780 rows/call) from refetching on
+every 5-minute dashboard auto-refresh: the panel now fetches it once per
+panel mount and keeps it in panel state, so the picks refresh blanking the
+cards does not refetch it. The picks themselves still refresh every cycle.
 
 ## Retention (item 8)
 
