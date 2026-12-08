@@ -10,10 +10,19 @@ from this host). 403/429 are retried with backoff; 404 is a no-session day (not 
 failure). The TradDt inside the zip must match the requested session (a holiday URL can return
 the previous session's file).
 
+Database (--db, default local): the archive is written to the local SQLite file
+(state/adaptive.sqlite) unless --db turso is given, in which case it is written
+straight to Turso with the engine's DB wrapper (same .batch()/.query() interface
+as the local file, persistent helper connection). --db turso needs
+TURSO_DATABASE_URL + TURSO_AUTH_TOKEN (RW token) where db.mjs reads them; it
+fails fast with a clear error when they are missing. The local file is NOT
+filled in turso mode. No credential value is ever printed.
+
 Usage:
   bhavcopy_backfill.py --from YYYY-MM-DD --to YYYY-MM-DD
   bhavcopy_backfill.py --probe --dates 2026-11-06,2026-11-09 --scratch-dir DIR --no-ingest
   bhavcopy_backfill.py --from YYYY-MM-DD --to YYYY-MM-DD --offline-dir DIR --no-ingest
+  bhavcopy_backfill.py --from YYYY-MM-DD --to YYYY-MM-DD --db turso
 """
 import argparse, csv, io, json, os, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request, zipfile
 from datetime import date, datetime, timedelta
@@ -90,6 +99,64 @@ def gate_open(day_list):
         raise RuntimeError('backfill_outside_policy_window')
     if day_list and min(day_list) < BF['udiff_first_session']:
         raise RuntimeError('pre_udiff_era_not_supported')
+
+
+def _turso_env_file():
+    """The env file db.mjs would read (PAPER_ENV_FILE or the box default)."""
+    return Path(os.environ.get('PAPER_ENV_FILE') or '/workspace/sahil-fyers-turso/.env')
+
+
+def _read_env_file(path):
+    """KEY=VALUE lines from an env file (db.mjs parsing: # comments skipped, quotes stripped)."""
+    found = {}
+    try:
+        text = path.read_text()
+    except OSError:
+        return found
+    for line in text.split('\n'):
+        if line.startswith('#'):
+            continue
+        p = line.find('=')
+        if p > 0:
+            found[line[:p].strip()] = line[p + 1:].strip().strip('\'"')
+    return found
+
+
+def _turso_env_present():
+    """True when db.mjs can find TURSO_DATABASE_URL + TURSO_AUTH_TOKEN.
+
+    Mirrors db.mjs exactly: when the env file exists it wins and process
+    env is ignored; otherwise process env is used. A file that lacks the
+    keys therefore does NOT fall back to process env."""
+    ef = _turso_env_file()
+    if ef.exists():
+        found = _read_env_file(ef)
+        return bool(found.get('TURSO_DATABASE_URL') and found.get('TURSO_AUTH_TOKEN'))
+    return bool(os.environ.get('TURSO_DATABASE_URL') and os.environ.get('TURSO_AUTH_TOKEN'))
+
+
+def _make_engine_db():
+    """Engine DB wrapper (imported lazily so local-mode runs never import engine)."""
+    from engine import DB
+    return DB()
+
+
+def open_turso_db():
+    """Open the Turso DB with the engine's DB wrapper (same .batch()/.query()
+    interface as LocalDB, persistent helper connection). Fails fast with a
+    clear error when credentials are missing or Turso is unreachable.
+    Creates the archive tables (IF NOT EXISTS). Never prints credential values."""
+    if not _turso_env_present():
+        raise RuntimeError('turso_credentials_missing: set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN (RW token) in the environment or PAPER_ENV_FILE')
+    db = _make_engine_db()
+    db.enable_helper()
+    try:
+        db.query('SELECT 1 AS ok')
+    except Exception as ex:
+        raise RuntimeError('turso_unavailable: Turso probe failed; check TURSO_DATABASE_URL and TURSO_AUTH_TOKEN') from ex
+    pit.init(db)
+    cb.init(db)
+    return db
 
 
 def _curl_get(url, dest, timeout, extra=None):
@@ -577,6 +644,8 @@ def main(argv=None):
     a.add_argument('--retry-missing', action='store_true',
                    help='re-attempt only dates without a valid local file or archive rows; dates NSE already 404\'d are recorded under state/ and skipped; a second run is a no-op when nothing is missing')
     a.add_argument('--probe', action='store_true', help='scratch-only; skip EOD/window gates; never ingest')
+    a.add_argument('--db', choices=['local', 'turso'], default='local',
+                   help='where the archive is written: local SQLite file (default) or Turso (needs TURSO_DATABASE_URL + TURSO_AUTH_TOKEN RW token)')
     a = a.parse_args(argv)
 
     if a.dates:
@@ -599,7 +668,7 @@ def main(argv=None):
     retries = int(BF.get('fetch_retries') or 3)
     fails = 0
     out = []
-    db = None if a.no_ingest else ad.open_adaptive_db()
+    db = None if a.no_ingest else (open_turso_db() if a.db == 'turso' else ad.open_adaptive_db())
     if a.retry_missing:
         # R9: skip dates already recorded as no_session (NSE 404'd every
         # form) — a second --retry-missing run makes no fetch calls for them.
