@@ -614,15 +614,45 @@ def load_local_ohlcv(trade_date):
     return {r[0]: {'open': r[1], 'high': r[2], 'low': r[3], 'close': r[4], 'volume': r[5]} for r in rows}
 
 
-def date_is_missing(trade_date, raw_dir, db=None):
+def filled_trade_dates(db):
+    """Set of trade_dates that already have archive rows, in ONE query, or None.
+
+    Used by --retry-missing so a restart does not run one COUNT query per
+    date (and does not re-parse every local file). The DISTINCT is served
+    by the archive's (trade_date, series, symbol) index. Returns None when
+    there is no DB or the query fails, so the caller falls back to the
+    per-date check exactly as before.
+    """
+    if db is None:
+        return None
+    try:
+        rows = db.query('SELECT DISTINCT trade_date FROM bhavcopy_series_archive')
+    except Exception:
+        return None
+    return {str(r['trade_date']) for r in rows}
+
+
+def date_is_missing(trade_date, raw_dir, db=None, filled=None):
     """True only when a date has no valid local official file and (when a DB is
-    available) no archive rows for it. Used by --retry-missing."""
+    available) no archive rows for it. Used by --retry-missing.
+
+    When filled is a set (from filled_trade_dates), the archive side is
+    answered from it: a date in the set is not missing without any
+    per-date query or local parse, and a date outside it is checked
+    against the local files only (a corrupt/partial local file still
+    counts as missing — the parse-based check is kept). When filled is
+    None the per-date COUNT query runs, as before.
+    """
+    if filled is not None and trade_date in filled:
+        return False
     for form, path in local_candidates(raw_dir, trade_date):
         try:
             parse_official_file(path, trade_date)
             return False
         except Exception:
             continue
+    if filled is not None:
+        return True
     if db is not None:
         try:
             n = db.query('SELECT COUNT(*) n FROM bhavcopy_series_archive WHERE trade_date=?', (trade_date,))[0]['n']
@@ -674,7 +704,10 @@ def main(argv=None):
         # form) — a second --retry-missing run makes no fetch calls for them.
         known = load_no_session_dates()
         skipped_known = [d for d in days if d in known]
-        days = [d for d in days if d not in known and date_is_missing(d, raw_dir, db)]
+        # One DISTINCT query for the filled set, instead of one COUNT
+        # query (plus a local zip parse) per date on every restart.
+        filled = filled_trade_dates(db)
+        days = [d for d in days if d not in known and date_is_missing(d, raw_dir, db, filled=filled)]
     else:
         skipped_known = []
     session = None if a.offline_dir else NseBrowserSession(timeout=BF['request_timeout_seconds'])
