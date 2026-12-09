@@ -59,6 +59,9 @@ class FakeTransport:
 
 class DeliveryTests(unittest.TestCase):
     def setUp(self):
+        # The in-memory delivery state is process-global: reset it
+        # per test so tests stay independent (each uses a fresh DB).
+        i22_alert._reset_delivery_state()
         self.db = sa.SupportStore(':memory:')
         self.env = {
             'ALERT_CHANNEL': 'ntfy',
@@ -139,8 +142,8 @@ class DeliveryTests(unittest.TestCase):
             self.db, NS, finding, env=self.env, transport=transport)
         self.assertTrue(first['delivered'])
         # 140 more attempts, as if 140 restarts each ran the cycle again.
-        # The helper holds no in-memory dedupe state, so even a fresh
-        # import / fresh caller against the same table must not re-send.
+        # The in-memory sent set blocks the repeats here; the delivery
+        # table is the guard for a fresh process (it reads the row).
         for _ in range(140):
             res = i22_alert.send_alert(
                 self.db, NS, finding, env=self.env, transport=transport)
@@ -181,8 +184,11 @@ class DeliveryTests(unittest.TestCase):
 
     def test_transport_failure_recorded_and_later_cycle_retries(self):
         transport = FakeTransport(failures=2)
+        # The first attempt fails at 09:15; the later cycle is 30 min
+        # later, past the 10-minute retry backoff, so it may retry.
         res = i22_alert.send_alert(
-            self.db, NS, _finding(), env=self.env, transport=transport)
+            self.db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T09:15:00+05:30')
         # One retry inside the call (2 attempts), both failed.
         self.assertEqual(res['status'], 'failed')
         self.assertFalse(res['delivered'])
@@ -190,7 +196,8 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(self._deliveries(status='failed')), 1)
         # A later cycle retries until one success is stored.
         res2 = i22_alert.send_alert(
-            self.db, NS, _finding(), env=self.env, transport=transport)
+            self.db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T09:45:00+05:30')
         self.assertTrue(res2['delivered'])
         self.assertEqual(len(self._deliveries(status='delivered')), 1)
 
@@ -284,6 +291,234 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn(NS, key)
         self.assertIn(DAY, key)
         self.assertIn('fyers_auth_or_budget_block', key)
+
+
+class _ReadsFailDB:
+    """Reads fail (Turso down), writes still work."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def query(self, sql, args=()):
+        raise RuntimeError('fake turso read down')
+
+    def batch(self, statements):
+        return self.inner.batch(statements)
+
+
+class _DeadDB:
+    """Reads and writes both fail (Turso fully down)."""
+
+    def query(self, sql, args=()):
+        raise RuntimeError('fake turso down')
+
+    def batch(self, statements):
+        raise RuntimeError('fake turso down')
+
+
+class Phase1DeliveryTests(unittest.TestCase):
+    """Phase 1 alert path: memory dedupe, throttle, reminders, RESOLVED,
+    sending when Turso is down, and redaction of DB URLs and tokens."""
+
+    def setUp(self):
+        i22_alert._reset_delivery_state()
+        self.db = sa.SupportStore(':memory:')
+        self.env = {
+            'ALERT_CHANNEL': 'ntfy',
+            'NTFY_TOPIC': 'test-topic',
+        }
+
+    def tearDown(self):
+        self.db.close()
+
+    def test_memory_dedupe_when_db_reads_fail(self):
+        # The delivery table cannot be read (Turso down), but the
+        # first send still records and the second is deduped in
+        # memory, not re-sent.
+        db = _ReadsFailDB(self.db)
+        transport = FakeTransport()
+        first = i22_alert.send_alert(
+            db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T09:15:00+05:30')
+        self.assertTrue(first['delivered'])
+        second = i22_alert.send_alert(
+            db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T09:16:00+05:30')
+        self.assertEqual(second['status'], 'already_delivered')
+        self.assertFalse(second['delivered'])
+        self.assertEqual(len(transport.calls), 1)
+        rows = self.db.query(
+            "SELECT * FROM support_alert_deliveries WHERE namespace=?",
+            (NS,))
+        self.assertEqual(len(rows), 1)
+
+    def test_send_succeeds_when_db_fully_down(self):
+        # Even when the delivery table cannot be read OR written, the
+        # alert still goes out; the result says so and names the
+        # record failure. A second cycle is deduped in memory.
+        db = _DeadDB()
+        transport = FakeTransport()
+        res = i22_alert.send_alert(
+            db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T09:15:00+05:30')
+        self.assertEqual(res['status'], 'delivered')
+        self.assertTrue(res['delivered'])
+        self.assertIn('record_error', res)
+        second = i22_alert.send_alert(
+            db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T09:16:00+05:30')
+        self.assertEqual(second['status'], 'already_delivered')
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_throttle_three_failures_per_hour_with_backoff(self):
+        transport = FakeTransport(failures=10)
+        t0 = '2026-12-04T09:15:00+05:30'
+        res = i22_alert.send_alert(
+            self.db, NS, _finding(), env=self.env, transport=transport,
+            now=t0)
+        self.assertEqual(res['status'], 'failed')
+        # One minute later: inside the 10-minute backoff, no send.
+        res = i22_alert.send_alert(
+            self.db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T09:16:00+05:30')
+        self.assertEqual(res['status'], 'throttled')
+        self.assertEqual(len(transport.calls), 2)
+        # 11 and 22 minutes later: past the backoff, two more failures.
+        for at in ('2026-12-04T09:26:00+05:30',
+                   '2026-12-04T09:37:00+05:30'):
+            res = i22_alert.send_alert(
+                self.db, NS, _finding(), env=self.env, transport=transport,
+                now=at)
+            self.assertEqual(res['status'], 'failed')
+        self.assertEqual(len(transport.calls), 6)
+        # 33 minutes later: 3 failures in the hour, throttled.
+        res = i22_alert.send_alert(
+            self.db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T09:48:00+05:30')
+        self.assertEqual(res['status'], 'throttled')
+        self.assertEqual(len(transport.calls), 6)
+        # 70 minutes after the first failure it aged out: retry allowed.
+        res = i22_alert.send_alert(
+            self.db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T10:25:00+05:30')
+        self.assertEqual(res['status'], 'failed')
+        self.assertEqual(len(transport.calls), 8)
+
+    def test_reminder_sev1_every_two_hours(self):
+        transport = FakeTransport()
+        first = i22_alert.send_alert(
+            self.db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T09:15:00+05:30')
+        self.assertTrue(first['delivered'])
+        self.assertFalse(first['reminder'])
+        one_hour = i22_alert.send_alert(
+            self.db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T10:15:00+05:30')
+        self.assertEqual(one_hour['status'], 'already_delivered')
+        reminder = i22_alert.send_alert(
+            self.db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T11:16:00+05:30')
+        self.assertTrue(reminder['delivered'])
+        self.assertTrue(reminder['reminder'])
+        self.assertIn('REMINDER', transport.calls[-1][1])
+        self.assertEqual(len(transport.calls), 2)
+        # The reminder resets the clock: one minute later, no re-send.
+        again = i22_alert.send_alert(
+            self.db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T11:17:00+05:30')
+        self.assertEqual(again['status'], 'already_delivered')
+
+    def test_reminder_sev2_every_four_hours(self):
+        transport = FakeTransport()
+        sev2 = _finding(detector='worker_down',
+                        correlation_id='worker_down:2026-12-04',
+                        finding_id='fid-worker-1', severity='SEV2',
+                        details={'first_check': '09:17:00'})
+        first = i22_alert.send_alert(
+            self.db, NS, sev2, env=self.env, transport=transport,
+            now='2026-12-04T09:15:00+05:30')
+        self.assertTrue(first['delivered'])
+        two_hours = i22_alert.send_alert(
+            self.db, NS, sev2, env=self.env, transport=transport,
+            now='2026-12-04T11:15:00+05:30')
+        self.assertEqual(two_hours['status'], 'already_delivered')
+        reminder = i22_alert.send_alert(
+            self.db, NS, sev2, env=self.env, transport=transport,
+            now='2026-12-04T13:16:00+05:30')
+        self.assertTrue(reminder['delivered'])
+        self.assertTrue(reminder['reminder'])
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_resolved_sent_once_after_alert(self):
+        transport = FakeTransport()
+        alert = i22_alert.send_alert(
+            self.db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T09:15:00+05:30')
+        self.assertTrue(alert['delivered'])
+        resolved = _finding(status='RESOLVED')
+        results = i22_alert.deliver_resolved_findings(
+            self.db, NS, DAY, [resolved], env=self.env,
+            transport=transport, now='2026-12-04T09:45:00+05:30')
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]['delivered'])
+        self.assertEqual(results[0]['status'], 'delivered')
+        self.assertIn('RESOLVED', transport.calls[-1][1])
+        self.assertTrue(
+            results[0]['dedupe_key'].endswith('|resolved'))
+        # A second cycle does not re-send the RESOLVED message.
+        again = i22_alert.deliver_resolved_findings(
+            self.db, NS, DAY, [resolved], env=self.env,
+            transport=transport, now='2026-12-04T10:15:00+05:30')
+        self.assertEqual(again[0]['status'], 'already_delivered')
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_resolved_skipped_when_never_alerted(self):
+        transport = FakeTransport()
+        resolved = _finding(status='RESOLVED')
+        results = i22_alert.deliver_resolved_findings(
+            self.db, NS, DAY, [resolved], env=self.env,
+            transport=transport, now='2026-12-04T09:45:00+05:30')
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]['status'], 'skipped')
+        self.assertEqual(transport.calls, [])
+
+    def test_resolved_sent_when_db_down_but_memory_has_alert(self):
+        db = _DeadDB()
+        transport = FakeTransport()
+        alert = i22_alert.send_alert(
+            db, NS, _finding(), env=self.env, transport=transport,
+            now='2026-12-04T09:15:00+05:30')
+        self.assertTrue(alert['delivered'])
+        resolved = _finding(status='RESOLVED')
+        results = i22_alert.deliver_resolved_findings(
+            db, NS, DAY, [resolved], env=self.env,
+            transport=transport, now='2026-12-04T09:45:00+05:30')
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]['delivered'])
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_redact_scrubs_db_url_bearer_jwt_and_tokens(self):
+        text = ('read libsql://db-abc.turso.io failed; '
+                'Authorization: Bearer abc123XYZ; '
+                'jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9'
+                '.eyJzdWIiOiIxMjM0NTY3ODkwIn0'
+                '.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c; '
+                'token=secret123')
+        out = i22_alert._redact(text, {})
+        self.assertNotIn('libsql://', out)
+        self.assertNotIn('abc123XYZ', out)
+        self.assertNotIn('SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c', out)
+        self.assertNotIn('secret123', out)
+        self.assertIn('[redacted-db-url]', out)
+        self.assertIn('Bearer [redacted]', out)
+        self.assertIn('[redacted-jwt]', out)
+        self.assertIn('token=[redacted]', out)
+        env = {'TURSO_AUTH_TOKEN': 'fake-turso-token',
+               'NTFY_TOPIC': 'test-topic'}
+        out = i22_alert._redact(
+            'failed with fake-turso-token on test-topic', env)
+        self.assertNotIn('fake-turso-token', out)
+        self.assertNotIn('test-topic', out)
 
 
 if __name__ == '__main__':

@@ -54,9 +54,23 @@ RULES = {
         'action': 'Check the Render worker state; it must be running while the session is open.'},
     'render_job_failed': {'severity': 'SEV1',
         'action': 'Check the failed Render job run and its exit code; a failed scan or EOD blocks the session.'},
+    # --- SEV1 (Good Support Agent, Phase 1 ops pass) ---
+    'turso_read_blocked': {'severity': 'SEV1',
+        'action': 'Check the Turso read quota and recent blocked reads; verify the quota reset and that reads resume before the next session.'},
+    'adaptive_blocked': {'severity': 'SEV1',
+        'action': 'Check why the adaptive EOD simulation was blocked; verify the input archive is complete before the next run.'},
+    'render_health': {'severity': 'SEV1',
+        'action': 'Check Render memory use and the worker heartbeat; verify the service recovered and memory is below the cap.'},
     # --- SEV2 ---
     'worker_down': {'severity': 'SEV2',
         'action': 'Check the worker liveness log and first monitor check time; verify the worker recovered.'},
+    # --- SEV2 (Good Support Agent, Phase 1 ops pass) ---
+    'job_slots': {'severity': 'SEV2',
+        'action': 'Check the missed job slot and its last run; verify the job runs at its next slot before the session starts.'},
+    'fyers_budget_alert': {'severity': 'SEV2',
+        'action': 'Check Fyers call usage against the daily limit; verify remaining budget before the next session.'},
+    'calendar_expiry': {'severity': 'SEV2',
+        'action': 'Check the NSE holiday calendar and charge policy dates; verify the 2027 list is loaded before the year ends.'},
     'lock_blocked_gap': {'severity': 'SEV3',
         'action': 'Check what held the engine lock during the gap; verify scans are not starving the monitor.'},
     'position_marks_stale': {'severity': 'SEV2',

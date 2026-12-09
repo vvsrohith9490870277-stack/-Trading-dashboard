@@ -27,6 +27,7 @@ import render_health as rh
 import render_state as rs
 import support_agent as sa
 import support_agent_render as sar
+import i22_alert
 
 IST = ZoneInfo('Asia/Kolkata')
 NS = 'paper_v2'
@@ -452,6 +453,10 @@ class Dec4ReplayTests(unittest.TestCase):
     across 140 repeated cycles / restarts (brief 5 Dec 2026)."""
 
     def setUp(self):
+        # Phase 1: delivery dedupe is held in process memory as well
+        # as in the table, so reset it per test; each test uses a
+        # fresh store and the same Dec 4 finding key.
+        i22_alert._reset_delivery_state()
         self.tmp = tempfile.TemporaryDirectory()
         self.store = rs.SqliteStore(
             os.path.join(self.tmp.name, 'store.sqlite'))
@@ -542,6 +547,10 @@ class DeliveryWiringTests(unittest.TestCase):
     lets a delivery failure stop the worker."""
 
     def setUp(self):
+        # Phase 1: delivery dedupe is held in process memory as well
+        # as in the table, so reset it per test; each test uses a
+        # fresh store and the same Dec 4 finding key.
+        i22_alert._reset_delivery_state()
         self.tmp = tempfile.TemporaryDirectory()
         self.store = rs.SqliteStore(
             os.path.join(self.tmp.name, 'store.sqlite'))

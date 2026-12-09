@@ -1612,7 +1612,11 @@ def main(argv=None):
 
     sar.start_agent_thread(
         store, namespace, sup.config,
-        _agent_state, lambda: sup.stopping)
+        _agent_state, lambda: sup.stopping,
+        # Good Support Agent, Phase 1: the ops pass reads the
+        # in-process /health snapshot (zero Turso reads), exactly
+        # like the monitor above. It never HTTP-calls /health.
+        health_snapshot_fn=lambda: sup.last_snapshot)
 
     # Self-keepalive: public HTTPS GET /health so the free-tier proxy
     # counts inbound traffic. No-op without RENDER_EXTERNAL_URL or

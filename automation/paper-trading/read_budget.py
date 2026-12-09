@@ -152,3 +152,56 @@ class ReadMeter:
         return {'day': day, 'rows_read_today': self._today,
                 'rows_read_source': source, 'warn_rows': self.warn_rows,
                 'over_budget': over, 'scope': 'render_supervisor_process'}
+
+
+# ---------------------------------------------------------------------------
+# Ops-pass read budget (Good Support Agent, Phase 1).
+#
+# The 15-minute ops pass (support_agent.run_ops_pass) evaluates its
+# detectors against the in-process /health snapshot, so its detection
+# reads are normally zero. The cap below bounds the pass's DETECTION
+# reads only: a detector that needs a Turso query charges one
+# statement per query and the rows it returns. Finding recording
+# (append_finding's internal reads) is the agent's standard write
+# path and is not charged, so a pass that finds several problems is
+# never cut short by its own recording. A detector that charges past
+# either cap raises OpsPassBudgetExceeded and the pass stops; the
+# findings already recorded stand and the error is stored on the
+# pass's support_detector_runs row.
+# ---------------------------------------------------------------------------
+
+OPS_PASS_MAX_ROWS = 300
+OPS_PASS_MAX_STATEMENTS = 5
+
+
+class OpsPassBudgetExceeded(RuntimeError):
+    """A detector charged more than the ops pass may read."""
+
+
+class OpsPassBudget:
+    """Counts one ops pass's detection reads (statements, rows)."""
+
+    def __init__(self, max_rows=OPS_PASS_MAX_ROWS,
+                 max_statements=OPS_PASS_MAX_STATEMENTS):
+        self.max_rows = max_rows
+        self.max_statements = max_statements
+        self.statements = 0
+        self.rows = 0
+
+    def charge(self, rows=0):
+        """Charge one detection statement returning `rows` rows."""
+        self.statements += 1
+        self.rows += int(rows)
+        if self.statements > self.max_statements:
+            raise OpsPassBudgetExceeded(
+                f'ops_read_budget_exceeded:statements={self.statements}'
+                f'>max={self.max_statements}')
+        if self.rows > self.max_rows:
+            raise OpsPassBudgetExceeded(
+                f'ops_read_budget_exceeded:rows={self.rows}'
+                f'>max={self.max_rows}')
+
+    def summary(self):
+        return {'statements': self.statements, 'rows': self.rows,
+                'max_statements': self.max_statements,
+                'max_rows': self.max_rows}
