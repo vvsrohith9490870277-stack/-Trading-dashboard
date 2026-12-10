@@ -1339,6 +1339,33 @@ def _remember_skip(day,s,r):
   for k in [k for k in _SESSION_SKIPS if k[0]!=day]:_SESSION_SKIPS.pop(k,None)
   _SESSION_SKIPS[(day,s['id'])]=r['reason']
 _FULL_NOTED=set()
+# Strategies whose sleeve was full, persisting across polls within a day:
+# (namespace, day, strategy). A sleeve-full signal is retried by fill()
+# on every poll while this is only a per-poll set, so one blocked BUY
+# writes a paper_order_attempt + order_skipped row every ~30 s (PDSL-EQ,
+# 189 rows on 2026-12-09). Keeping the set across polls makes the signal
+# hit _note_full_sleeve (one SKIP decision per signal per day) instead of
+# fill() again. An entry is dropped as soon as its sleeve has a free
+# slot, so the signal is retried when a slot frees up.
+_FULL_SLEEVES=set()
+def _refresh_full_sleeves(day, positions):
+    """Drop strategies that are no longer full, and entries from old days.
+
+    `positions` is the poll-start position list. A strategy leaves the
+    set when its open count is below max_positions_per_sleeve (a slot
+    freed), so its blocked signals are retried on the next poll.
+    """
+    for k in [k for k in _FULL_SLEEVES if k[0] != NS or k[1] != day]:
+        _FULL_SLEEVES.discard(k)
+    if not _FULL_SLEEVES:
+        return
+    counts = {}
+    for p in positions or []:
+        counts[p.get('strategy')] = counts.get(p.get('strategy'), 0) + 1
+    limit = int(cap.POLICY['max_positions_per_sleeve'])
+    for k in [k for k in _FULL_SLEEVES if k[0] == NS and k[1] == day]:
+        if counts.get(k[2], 0) < limit:
+            _FULL_SLEEVES.discard(k)
 def _note_full_sleeve(db,s,t,day):
  """A BUY passed over because its sleeve filled earlier in this poll gets one SKIP decision per session (not one per poll)."""
  key=(NS,day,s.get('id'))
@@ -1408,7 +1435,7 @@ def _monitor(db,api):
   if ok and (triggered or carried):
    actions.append({'id':stable_id(p['strategy'],p['symbol'],p['entry_at'],'pending' if carried else stop_rule),'strategy':p['strategy'],'symbol':p['symbol'],'side':'SELL','bar_date':t.date().isoformat(),'eligible_date':t.date().isoformat(),'reason':'pending_exit_carry' if carried else stop_rule,'rule':None if carried else stop_rule,'expected_entry_at':p['entry_at'],'stop':True,'pending_exit':carried,'stop_level':level})
  for i in range(0,len(position_rows),50):al.emit(sys.modules[__name__],db,'position_checks',rows=position_rows[i:i+50],count=len(position_rows[i:i+50]))
- actions+=signals;day=t.date().isoformat();actions.sort(key=lambda s:entry_priority(day,s));full_sleeves=set();sticky=0;confirmed=set()
+ actions+=signals;day=t.date().isoformat();actions.sort(key=lambda s:entry_priority(day,s));_refresh_full_sleeves(day,positions);full_sleeves={k[2] for k in _FULL_SLEEVES if k[0]==NS and k[1]==day};sticky=0;confirmed=set()
  for s in actions:
   key=(s['strategy'],s['symbol'])
   if key in used:continue
@@ -1424,8 +1451,17 @@ def _monitor(db,api):
    confirmed.add(s['symbol']);_confirm_circuit_band(api,s['symbol'],q)
   # Use the post-quotes batch clock for every fill so intra-cycle work cannot age a still-fresh quote past quote_max_age_seconds.
   r=fill(db,s,q,t)
-  if r['filled']:fills+=1;used.add(key)
-  elif r.get('reason')=='SLEEVE_SLOT_FULL':full_sleeves.add(s.get('strategy'))
+  if r['filled']:
+   fills+=1;used.add(key)
+   # A SELL fill closed a position, so a slot just freed in this poll:
+   # drop the strategy from the full set so later entries in this poll
+   # (and the next polls) are retried instead of staying quiet.
+   if s.get('side')=='SELL':
+    _FULL_SLEEVES.discard((NS,day,s.get('strategy')))
+    full_sleeves.discard(s.get('strategy'))
+  elif r.get('reason')=='SLEEVE_SLOT_FULL':
+   full_sleeves.add(s.get('strategy'))
+   _FULL_SLEEVES.add((NS,day,s.get('strategy')))
   else:_remember_skip(day,s,r)
  # C1 shadow stops: fill due shadow SELLs at the next open, next to the live
  # fills. Shadow only — fill_shadow_stops reads paper_shadow_signals and the
