@@ -292,6 +292,42 @@ class Agent:
             self.last_alert_error = last_error
         return delivered, ('i22_alert_error' if failed else None)
 
+    @staticmethod
+    def _delivery_days(day):
+        """Today and yesterday: yesterday catches 17:00-18:00 and
+        holiday findings, whose session day never gets an in-window
+        delivery of its own."""
+        days = [day]
+        try:
+            prev = (datetime.fromisoformat(str(day)).date()
+                    - timedelta(days=1)).isoformat()
+        except ValueError:
+            prev = None
+        if prev:
+            days.append(prev)
+        return days
+
+    def _deliver_for_days(self, now, days):
+        """Deliver open SEV1/SEV2 findings for each day in `days`.
+
+        Returns (delivered_count, error_or_None) and updates
+        alerts_sent_total / last_alert_at. Delivery is deduped
+        (table + process memory), so delivering a day twice is a
+        no-op; a still-open finding is only re-sent as a reminder
+        after its interval (SEV1 2 h, SEV2 4 h).
+        """
+        delivered_total = 0
+        error = None
+        for day in days:
+            delivered, day_error = self._deliver_open_findings(day, now)
+            delivered_total += delivered
+            if day_error:
+                error = day_error
+        if delivered_total:
+            self.alerts_sent_total += delivered_total
+            self.last_alert_at = now
+        return delivered_total, error
+
     def _maybe_run_ops_pass(self, now=None):
         """Run the Phase 1 ops pass when due (15 min, weekdays 07:45-18:00).
 
@@ -363,6 +399,16 @@ class Agent:
         error that fails every cycle must not mint a finding (and an
         alert) every 30 minutes. Only exception text matching a
         Turso block signal produces a finding.
+
+        Fix round 1, gap 2: the alert is sent FIRST, from the
+        in-memory finding, before any database write. The old path
+        only recorded the finding; delivery then re-read it from the
+        database (current_findings) — the very database that is
+        blocked — so the alert could never go out. Sending first
+        uses the same send-before-write order as
+        i22_alert.send_alert, so the alert goes out even when Turso
+        is down; the finding row and the delivery row are best
+        effort afterwards.
         """
         try:
             session_day = (now.date().isoformat()
@@ -373,21 +419,60 @@ class Agent:
                 return
             if finding['correlation_id'] in self._ops_blocked_reported:
                 return
+            stamp = (now.isoformat()
+                     if hasattr(now, 'isoformat') else None)
+            # Send from memory first: no DB read or write is needed
+            # to send, and the DB is the thing that is blocked. The
+            # finding_id is the same hash append_finding will use
+            # (detector + correlation_id + first_event_at), so the
+            # delivery row lines up with the finding row.
+            alert_finding = dict(finding)
+            alert_finding['session_day'] = session_day
+            alert_finding['finding_id'] = sa.finding_id(
+                finding['detector'], finding['correlation_id'], stamp)
+            sent = False
+            result = {'status': 'failed', 'delivered': False,
+                      'error': 'send_error'}
+            try:
+                import i22_alert
+                result = i22_alert.send_alert(
+                    self.adapter, self.namespace, alert_finding,
+                    transport=self.transport_fn, now=now)
+            except Exception:
+                pass
+            if result.get('delivered'):
+                sent = True
+                self.alerts_sent_total += 1
+                self.last_alert_at = now
+            elif result.get('status') == 'failed':
+                self.alerts_failed_total += 1
+                self.last_alert_error = result.get('error')
+            self._ops_blocked_reported.add(finding['correlation_id'])
             if not self._tables_ensured:
                 try:
                     ensure_support_tables(self.adapter)
                     self._tables_ensured = True
                 except Exception:
                     return
-            stamp = (now.isoformat()
-                     if hasattr(now, 'isoformat') else None)
-            sa.append_finding(
+            created = sa.append_finding(
                 self.adapter, self.namespace, finding['detector'],
                 finding['correlation_id'], stamp, session_day,
                 severity='SEV1', status='OPEN',
                 details=finding['details'], observation_only=True,
                 notified=False, recorded_at=stamp)
-            self._ops_blocked_reported.add(finding['correlation_id'])
+            if sent:
+                # Mark the finding notified, as the normal delivery
+                # path does; best effort (the DB may still be down).
+                try:
+                    sa.update_finding_evidence(
+                        self.adapter, self.namespace,
+                        created['finding_id'],
+                        {'i22_notified_at': stamp,
+                         'i22_channel': result.get('channel'),
+                         'i22_dedupe_key': result.get('dedupe_key')},
+                        recorded_at=stamp)
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -402,6 +487,21 @@ class Agent:
         self._maybe_run_ops_pass(now)
         try:
             if not in_agent_window(self.config, now):
+                # Fix round 1, gap 1: findings raised outside the
+                # agent window (the ops pass runs weekdays 07:45-
+                # 18:00) were recorded but never sent, because
+                # delivery only ran inside the window. Deliver them
+                # here too, for today and yesterday (yesterday
+                # catches 17:00-18:00 and holiday findings), while
+                # the ops pass is in its window and the support
+                # tables exist. The v3 suite still does not run
+                # outside its window (runs_total is untouched), and
+                # nothing is delivered at night (before 07:45 or
+                # after 18:00).
+                if sa.in_ops_pass_window(now) and self._tables_ensured:
+                    _delivered, delivery_error = self._deliver_for_days(
+                        now, self._delivery_days(now.date().isoformat()))
+                    self.last_error = delivery_error
                 return self.state()
             if not self._tables_ensured:
                 try:
@@ -429,11 +529,10 @@ class Agent:
             # support_alert_deliveries. Unconfigured channel means no
             # alert and no error; a delivery failure is recorded in
             # last_error but never stops the worker or the agent.
-            delivered, delivery_error = self._deliver_open_findings(
-                session_day, now)
-            self.alerts_sent_total += delivered
-            if delivered:
-                self.last_alert_at = now
+            # Today and yesterday: yesterday catches 17:00-18:00 and
+            # holiday findings (fix round 1, gap 1).
+            delivered, delivery_error = self._deliver_for_days(
+                now, self._delivery_days(session_day))
             self.last_error = delivery_error
             self._backoff = 0
         except Exception as ex:

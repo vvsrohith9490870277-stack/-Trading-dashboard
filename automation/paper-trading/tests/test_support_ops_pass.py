@@ -45,8 +45,10 @@ DAY = '2026-11-23'
 MONDAY_0700 = datetime(2026, 11, 23, 7, 0, tzinfo=IST)
 MONDAY_0744 = datetime(2026, 11, 23, 7, 44, tzinfo=IST)
 MONDAY_0745 = datetime(2026, 11, 23, 7, 45, tzinfo=IST)
+MONDAY_0800 = datetime(2026, 11, 23, 8, 0, tzinfo=IST)
 MONDAY_1030 = datetime(2026, 11, 23, 10, 30, tzinfo=IST)
 MONDAY_1645 = datetime(2026, 11, 23, 16, 45, tzinfo=IST)
+MONDAY_1730 = datetime(2026, 11, 23, 17, 30, tzinfo=IST)
 MONDAY_1800 = datetime(2026, 11, 23, 18, 0, tzinfo=IST)
 SATURDAY_1030 = datetime(2026, 11, 28, 10, 30, tzinfo=IST)
 HOLIDAY_1030 = datetime(2026, 11, 24, 10, 30, tzinfo=IST)
@@ -238,6 +240,62 @@ class SnapshotDetectorTests(unittest.TestCase):
         self.assertEqual(
             [f for f in self._run(snap, now=MONDAY_1645)
              if f['detector'] == 'job_slots'], [])
+
+    def test_job_slots_holiday_is_quiet(self):
+        # Fix round 1, gap 3: on an NSE holiday no job is expected
+        # to run, so a slot that "passed" is not a miss. Both jobs
+        # below look missed (failed, next run tomorrow, slot + grace
+        # passed) and must NOT flag on the 2026-11-24 holiday.
+        snap = _snapshot()
+        snap['schedule']['jobs']['preflight'] = _job(
+            last_status='failed',
+            last_run_at='2026-11-22T08:15:00+05:30',
+            next_run_at='2026-11-25T08:15:00+05:30')
+        snap['schedule']['jobs']['support'] = _job(
+            last_status='failed',
+            last_run_at='2026-11-22T16:45:00+05:30',
+            next_run_at='2026-11-25T09:00:00+05:30')
+        self.assertEqual(
+            [f for f in self._run(snap, now=HOLIDAY_1030)
+             if f['detector'] == 'job_slots'], [])
+
+    def test_job_slots_holiday_control_flags_on_trading_day(self):
+        # The same missed-looking jobs DO flag on a trading day.
+        snap = _snapshot()
+        snap['schedule']['jobs']['preflight'] = _job(
+            last_status='failed',
+            last_run_at='2026-11-22T08:15:00+05:30',
+            next_run_at='2026-11-25T08:15:00+05:30')
+        snap['schedule']['jobs']['support'] = _job(
+            last_status='failed',
+            last_run_at='2026-11-22T16:45:00+05:30',
+            next_run_at='2026-11-25T09:00:00+05:30')
+        missed = [f for f in self._run(snap, now=MONDAY_1030)
+                  if f['detector'] == 'job_slots']
+        self.assertEqual(len(missed), 2)
+        self.assertEqual({f['details']['job'] for f in missed},
+                         {'preflight', 'support'})
+
+    def test_job_slots_special_session_still_flags(self):
+        # A special session day IS a trading day, so missed jobs
+        # still flag even when the date is also listed as a holiday.
+        snap = _snapshot()
+        snap['schedule']['jobs']['preflight'] = _job(
+            last_status='failed',
+            last_run_at='2026-11-22T08:15:00+05:30',
+            next_run_at='2026-11-25T08:15:00+05:30')
+        snap['schedule']['jobs']['support'] = _job(
+            last_status='failed',
+            last_run_at='2026-11-22T16:45:00+05:30',
+            next_run_at='2026-11-25T09:00:00+05:30')
+        config = dict(CONFIG)
+        config['special_sessions'] = {'2026-11-24': ['14:20', '15:15']}
+        missed = [f for f in self._run(snap, now=HOLIDAY_1030,
+                                        config=config)
+                  if f['detector'] == 'job_slots']
+        self.assertEqual(len(missed), 2)
+        self.assertEqual({f['details']['job'] for f in missed},
+                         {'preflight', 'support'})
 
     def test_fyers_budget_thresholds(self):
         for used, expected in ((120, None), (2500, 'SEV2'),
@@ -584,6 +642,21 @@ class FakeTransport:
         return True
 
 
+class BlockedStore:
+    """Every read/write raises a Turso quota-block error."""
+
+    def execute(self, sql, args=()):
+        raise RuntimeError(
+            'TURSO_OPERATION_FAILED: read blocked by quota')
+
+    def execute_many(self, statements):
+        raise RuntimeError(
+            'TURSO_OPERATION_FAILED: read blocked by quota')
+
+    def close(self):
+        pass
+
+
 class AgentCounterTests(unittest.TestCase):
     def setUp(self):
         i22_alert._reset_delivery_state()
@@ -701,6 +774,164 @@ class AgentCounterTests(unittest.TestCase):
         self.assertEqual(
             [r for r in rows if r['detector'] == 'turso_read_blocked'],
             [])
+
+    def test_morning_ops_finding_delivered_before_window_opens(self):
+        # Fix round 1, gap 1: an ops-pass finding raised at 08:00
+        # (outside the 09:10-17:00 agent window) must be sent in the
+        # same cycle, not wait for the window to open.
+        transport = FakeTransport()
+        agent = self._agent(snapshot_fn=_unhealthy_snapshot,
+                            transport_fn=transport)
+        with unittest.mock.patch.dict(os.environ, self.env):
+            state = agent.cycle(MONDAY_0800)
+        self.assertEqual(state['runs_total'], 0)
+        self.assertEqual(state['alerts_sent_total'], 3)
+        self.assertEqual(state['last_alert_at'], MONDAY_0800.isoformat())
+        self.assertEqual(len(transport.calls), 3)
+
+    def test_evening_ops_finding_delivered_same_day(self):
+        # Fix round 1, gap 1: a finding raised at 17:30 (after the
+        # 17:00 window close) must go out the same evening, not wait
+        # for the next trading day (whose delivery would never look
+        # at yesterday's session day).
+        transport = FakeTransport()
+        agent = self._agent(snapshot_fn=_unhealthy_snapshot,
+                            transport_fn=transport)
+        with unittest.mock.patch.dict(os.environ, self.env):
+            state = agent.cycle(MONDAY_1730)
+            agent.cycle(MONDAY_1730)
+        self.assertEqual(state['runs_total'], 0)
+        self.assertEqual(state['alerts_sent_total'], 3)
+        self.assertEqual(len(transport.calls), 3)
+
+    def test_holiday_ops_finding_delivered(self):
+        # Fix round 1, gap 1: a finding raised on an NSE holiday
+        # (the v3 suite never runs, so its window never opens) must
+        # still be sent. And gap 3: no false job_slots finding.
+        transport = FakeTransport()
+        agent = self._agent(snapshot_fn=_unhealthy_snapshot,
+                            transport_fn=transport)
+        with unittest.mock.patch.dict(os.environ, self.env):
+            state = agent.cycle(HOLIDAY_1030)
+        self.assertEqual(state['runs_total'], 0)
+        self.assertEqual(state['alerts_sent_total'], 3)
+        self.assertEqual(len(transport.calls), 3)
+        rows = self.store.execute(
+            'SELECT detector FROM support_findings WHERE session_day=?',
+            ('2026-11-24',))
+        self.assertEqual(
+            [r for r in rows if r['detector'] == 'job_slots'], [])
+
+    def test_yesterday_evening_finding_delivered_next_morning(self):
+        # Fix round 1, gap 1: a finding recorded yesterday evening
+        # (17:00-18:00, after the window closed) is delivered by the
+        # next morning's out-of-window cycle, which also looks at
+        # yesterday's session day.
+        transport = FakeTransport()
+        agent = self._agent(snapshot_fn=_snapshot,
+                            transport_fn=transport)
+        sar.ensure_support_tables(agent.adapter)
+        sa.append_finding(
+            agent.adapter, NS, 'render_health',
+            'render_health:memory:2026-11-22',
+            '2026-11-22T17:30:00+05:30', '2026-11-22', severity='SEV1',
+            status='OPEN', details={'reason': 'memory_over_cap'},
+            observation_only=True, notified=False)
+        agent._tables_ensured = True
+        with unittest.mock.patch.dict(os.environ, self.env):
+            state = agent.cycle(MONDAY_0800)
+        self.assertEqual(state['alerts_sent_total'], 1)
+        self.assertEqual(len(transport.calls), 1)
+        _channel, message, _target = transport.calls[0]
+        self.assertIn('2026-11-22', message)
+
+    def test_no_delivery_before_ops_window(self):
+        # The out-of-window delivery runs only while the ops pass is
+        # in its window (weekdays 07:45-18:00): nothing goes out at
+        # 07:00, when no finding can be created either.
+        transport = FakeTransport()
+        agent = self._agent(snapshot_fn=_snapshot,
+                            transport_fn=transport)
+        sar.ensure_support_tables(agent.adapter)
+        sa.append_finding(
+            agent.adapter, NS, 'render_health',
+            'render_health:memory:2026-11-23',
+            '2026-11-23T06:30:00+05:30', DAY, severity='SEV1',
+            status='OPEN', details={'reason': 'memory_over_cap'},
+            observation_only=True, notified=False)
+        agent._tables_ensured = True
+        with unittest.mock.patch.dict(os.environ, self.env):
+            state = agent.cycle(MONDAY_0700)
+        self.assertEqual(state['alerts_sent_total'], 0)
+        self.assertEqual(len(transport.calls), 0)
+
+    def test_turso_blocked_alert_sent_from_memory_when_db_down(self):
+        # Fix round 1, gap 2: with Turso blocked, the alert goes out
+        # from the in-memory finding — it must not depend on reading
+        # the finding back from the blocked database.
+        transport = FakeTransport()
+        agent = sar.Agent(BlockedStore(), NS, CONFIG,
+                          transport_fn=transport)
+        agent._tables_ensured = True
+        with unittest.mock.patch.dict(os.environ, self.env):
+            agent._report_turso_read_blocked(
+                RuntimeError('TURSO_OPERATION_FAILED: read blocked '
+                             'by quota'), MONDAY_1030)
+        self.assertEqual(len(transport.calls), 1)
+        _channel, message, _target = transport.calls[0]
+        self.assertIn('SEV1', message)
+        self.assertIn('turso_read_blocked', message)
+        self.assertIn('2026-11-23', message)
+        self.assertEqual(agent.alerts_sent_total, 1)
+        self.assertEqual(agent.last_alert_at, MONDAY_1030)
+        # A second failing cycle does not send again.
+        with unittest.mock.patch.dict(os.environ, self.env):
+            agent._report_turso_read_blocked(
+                RuntimeError('TURSO_OPERATION_FAILED: read blocked '
+                             'by quota'), MONDAY_1030)
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_cycle_exception_sends_turso_blocked_alert(self):
+        # Fix round 1, gap 2, end to end: a cycle that fails on a
+        # blocked Turso read sends the SEV1 alert in the same cycle
+        # and records the finding, marked notified.
+        transport = FakeTransport()
+        agent = self._agent(snapshot_fn=_snapshot,
+                            transport_fn=transport)
+        with unittest.mock.patch(
+                'support_agent.run_v3_production_detectors',
+                side_effect=RuntimeError(
+                    'TURSO_OPERATION_FAILED: read blocked by quota')):
+            with unittest.mock.patch.dict(os.environ, self.env):
+                state = agent.cycle(MONDAY_1030)
+        self.assertEqual(state['last_error'], 'RuntimeError')
+        self.assertEqual(state['alerts_sent_total'], 1)
+        self.assertEqual(len(transport.calls), 1)
+        _channel, message, _target = transport.calls[0]
+        self.assertIn('turso_read_blocked', message)
+        rows = self.store.execute(
+            'SELECT finding_id, detector, severity, status'
+            ' FROM support_findings WHERE session_day=?', (DAY,))
+        blocked = [r for r in rows
+                   if r['detector'] == 'turso_read_blocked']
+        # One finding (two rows: the initial row plus the
+        # i22_notified_at evidence row appended by the send).
+        self.assertEqual(
+            len({r['finding_id'] for r in blocked}), 1)
+        self.assertTrue(all(r['severity'] == 'SEV1' for r in blocked))
+        self.assertTrue(all(r['status'] == 'OPEN' for r in blocked))
+        delivered = self.store.execute(
+            "SELECT * FROM support_alert_deliveries"
+            " WHERE status='delivered'", ())
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0]['finding_id'],
+                         blocked[0]['finding_id'])
+        detail_rows = self.store.execute(
+            'SELECT details_json FROM support_findings'
+            " WHERE detector='turso_read_blocked'", ())
+        self.assertTrue(any(
+            'i22_notified_at' in json.loads(r['details_json'])
+            for r in detail_rows))
 
 
 if __name__ == '__main__':

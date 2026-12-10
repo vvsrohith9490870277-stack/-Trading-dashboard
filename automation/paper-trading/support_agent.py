@@ -2221,7 +2221,7 @@ def _detect_render_health(snapshot, day, now):
     return findings
 
 
-def _detect_job_slots(snapshot, day, now):
+def _detect_job_slots(snapshot, day, now, config=None):
     """SEV2 for each fixed-time job whose slot today passed (30 min
     grace) without an ok or running run.
 
@@ -2229,11 +2229,20 @@ def _detect_job_slots(snapshot, day, now):
     next_run_at). A job whose next run is still today has not missed
     its slot; a job with no next_run_at has no fixed slot
     (record_outages) and is skipped. The scan job is excluded: the
-    v3 scan_missed detector already covers it.
+    v3 scan_missed detector already covers it. On a non-trading day
+    (NSE holiday) no job is expected to run, so nothing is flagged
+    (fix round 1, gap 3). `config` carries the calendar (holidays,
+    special_sessions); when it is None, is_trading_day falls back to
+    the repo config.json.
     """
     findings = []
     jobs = (snapshot.get('schedule') or {}).get('jobs') or {}
     today = now.astimezone(IST).date() if getattr(now, 'tzinfo', None) else now.date()
+    # Fix round 1, gap 3: on a non-trading day (NSE holiday) no job
+    # is expected to run, so a slot that "passed" is not a miss.
+    # Without this, every fixed job flags a false SEV2 on a holiday.
+    if not is_trading_day(today, cfg=config):
+        return []
     for name, job in jobs.items():
         if name == 'scan':
             continue
@@ -2352,7 +2361,7 @@ def _ops_detector_render_health(snapshot, config, day, now, budget):
 
 
 def _ops_detector_job_slots(snapshot, config, day, now, budget):
-    return _detect_job_slots(snapshot, day, now)
+    return _detect_job_slots(snapshot, day, now, config=config)
 
 
 def _ops_detector_fyers_budget(snapshot, config, day, now, budget):
