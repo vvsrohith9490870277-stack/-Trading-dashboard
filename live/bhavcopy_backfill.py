@@ -23,6 +23,12 @@ Usage:
   bhavcopy_backfill.py --probe --dates 2026-11-06,2026-11-09 --scratch-dir DIR --no-ingest
   bhavcopy_backfill.py --from YYYY-MM-DD --to YYYY-MM-DD --offline-dir DIR --no-ingest
   bhavcopy_backfill.py --from YYYY-MM-DD --to YYYY-MM-DD --db turso
+
+Exit code is 2 when the run finishes with coverage below
+archive_min_coverage (a resume loop must retry, not stop), and 0 when
+coverage meets the requirement or nothing was requested (no dates
+missing under --retry-missing). The printed JSON result carries the
+same decision in 'exit_code'.
 """
 import argparse, csv, io, json, os, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request, zipfile
 from datetime import date, datetime, timedelta
@@ -739,12 +745,21 @@ def main(argv=None):
         out = [{'date': d, 'status': 'no_session_known'} for d in skipped_known] + out
 
     ingested = [x for x in out if x.get('status') in ('ingested', 'parsed')]
+    coverage = len(ingested) / len(days) if days else 0
+    # False completion (2026-12-09 20:48 IST): a run that ingested 0 of
+    # 541 dates exited 0, so the resume loop printed "backfill completed"
+    # and stopped. Exit 2 when the run did not cover the required share
+    # of the dates it was asked for, so the loop retries instead. No
+    # days asked for (nothing missing under --retry-missing, or an empty
+    # range) means done: exit 0, never 2.
+    exit_code = 0 if (not days or coverage >= AP['archive_min_coverage']) else 2
     result = {
         'days_requested': len(days),
         'ingested_days': len([x for x in out if x.get('status') == 'ingested']),
         'parsed_days': len(ingested),
-        'coverage': len(ingested) / len(days) if days else 0,
+        'coverage': coverage,
         'required': AP['archive_min_coverage'],
+        'exit_code': exit_code,
         'retry_missing': bool(a.retry_missing),
         'skipped_known_no_session': skipped_known,
         'probe': probe,
@@ -758,4 +773,7 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    main()
+    # main() returns the result dict (tests call it directly); the
+    # process exit code comes from its exit_code so a resume loop can
+    # tell a finished run from an incomplete one.
+    sys.exit(main().get('exit_code', 0))
