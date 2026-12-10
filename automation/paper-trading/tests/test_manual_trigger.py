@@ -171,11 +171,45 @@ class DecideTests(_ManualMixin, unittest.TestCase):
 
     def test_scan_window_opens_at_slot(self):
         # The brief's scan overlap: slot+catch-up is 09:15 but the
-        # hard window closes 09:10, so a scan is triggerable once its
-        # slot has passed (09:00), not only after catch-up.
+        # hard window closes 09:10, so a scan is triggerable once
+        # its slot has passed — but only after the scheduler's own
+        # 15-minute scan-retry spacing, so a trigger at 08:45 cannot
+        # pre-empt the scheduled scan that starts at 08:45. The
+        # window therefore opens at 09:00, not at the slot.
         sup = self._sup(self.store)
         self._seed_ok('sync_history', '2026-11-19')
         d = mt.decide(sup, 'scan', now=_at(FRI, 9, 0))
+        self.assertTrue(d['ok'], d)
+        self.assertEqual(d['reason'], 'missed')
+
+    def test_scan_at_slot_is_not_missed(self):
+        # 08:45 is the scan slot itself: the scheduler starts the
+        # scan on its next 60-second tick, so the scan is not missed
+        # yet and a manual trigger must be refused.
+        sup = self._sup(self.store)
+        self._seed_ok('sync_history', '2026-11-19')
+        d = mt.decide(sup, 'scan', now=_at(FRI, 8, 45))
+        self.assertFalse(d['ok'])
+        self.assertEqual(d['reason'], 'not_missed')
+
+    def test_scan_inside_grace_is_not_missed(self):
+        # Inside the 15-minute grace after the slot the scheduler
+        # may still be about to start the scan (restart, lease
+        # handover), so the scan is still not missed.
+        sup = self._sup(self.store)
+        self._seed_ok('sync_history', '2026-11-19')
+        for minute in (50, 59):
+            d = mt.decide(sup, 'scan', now=_at(FRI, 8, minute))
+            self.assertFalse(d['ok'], minute)
+            self.assertEqual(d['reason'], 'not_missed')
+
+    def test_scan_after_grace_is_missed(self):
+        # At 09:05 the grace has passed with no ok or running row:
+        # the scan is genuinely missed and still inside the 09:10
+        # hard window, so it is triggerable.
+        sup = self._sup(self.store)
+        self._seed_ok('sync_history', '2026-11-19')
+        d = mt.decide(sup, 'scan', now=_at(FRI, 9, 5))
         self.assertTrue(d['ok'], d)
         self.assertEqual(d['reason'], 'missed')
 
@@ -403,6 +437,30 @@ class TriggerTests(_ManualMixin, unittest.TestCase):
                 self.assertEqual(res['http_status'], status, res)
                 self.assertEqual(res['payload']['reason'], reason, res)
                 self.assertEqual(self.calls, [])
+
+    def test_scan_dry_run_at_slot_would_not_run(self):
+        # A dry run at 08:45 must report the scan as not missed:
+        # the scheduler has not had its chance to start it yet.
+        sup = self._sup(self.store)
+        self._seed_ok('sync_history', '2026-11-19')
+        res = mt.trigger(sup, 'scan', reason='test', caller='tester',
+                         dry_run=True, now=_at(FRI, 8, 45))
+        self.assertEqual(res['http_status'], 200, res)
+        self.assertFalse(res['payload']['would_run'])
+        self.assertEqual(res['payload']['reason'], 'not_missed')
+        self.assertEqual(self.calls, [])
+
+    def test_scan_dry_run_after_grace_would_run(self):
+        # A dry run at 09:05 reports the scan as missed: the grace
+        # has passed, no ok or running row, still inside 09:10.
+        sup = self._sup(self.store)
+        self._seed_ok('sync_history', '2026-11-19')
+        res = mt.trigger(sup, 'scan', reason='test', caller='tester',
+                         dry_run=True, now=_at(FRI, 9, 5))
+        self.assertEqual(res['http_status'], 200, res)
+        self.assertTrue(res['payload']['would_run'])
+        self.assertEqual(res['payload']['reason'], 'missed')
+        self.assertEqual(self.calls, [])
 
     def test_second_trigger_of_day_refused(self):
         # A failed first run still consumes the day's trigger.
@@ -673,7 +731,11 @@ class SecretTests(_ManualMixin, unittest.TestCase):
         self.assertEqual(code, 404)
         self.assertEqual(payload['status'], 'not_found')
 
-    def test_bad_secret_returns_403_and_audits_without_secret(self):
+    def test_bad_secret_returns_403_and_writes_no_audit_row(self):
+        # A wrong secret is refused with 403 and must NOT write an
+        # audit row: an unauthenticated request from the internet
+        # must not be able to fill the audit table. The refusal is
+        # logged to the Render logs only, never the database.
         sup = self._sup(self.store)
         with mock.patch.dict(os.environ,
                              {'ADMIN_TRIGGER_SECRET': TEST_SECRET}):
@@ -681,12 +743,35 @@ class SecretTests(_ManualMixin, unittest.TestCase):
                 sup, {'routine': 'eod'}, 'wrong-secret')
         self.assertEqual(code, 403)
         self.assertEqual(payload['reason'], 'bad_secret')
-        rows = self._audit_rows('eod')
+        self.assertEqual(self._audit_rows(), [])
+
+    def test_many_bad_secrets_write_no_audit_rows(self):
+        # Fifty wrong-secret requests in a row — different routines,
+        # callers, and one with no routine at all — write zero audit
+        # rows and do not grow the table. Afterwards an authenticated
+        # dry run still writes exactly its own row, proving real
+        # decisions are still audited.
+        sup = self._sup(self.store)
+        with mock.patch.dict(os.environ,
+                             {'ADMIN_TRIGGER_SECRET': TEST_SECRET}):
+            for i in range(50):
+                body = {'routine': 'eod' if i % 2 else 'scan',
+                        'reason': 'flood %d' % i,
+                        'caller': 'attacker-%d' % i}
+                if i == 49:
+                    body = {}
+                code, _ = mt.handle_run_job(sup, body, 'wrong-%d' % i)
+                self.assertEqual(code, 403)
+        self.assertEqual(self._audit_rows(), [])
+        with mock.patch.dict(os.environ,
+                             {'ADMIN_TRIGGER_SECRET': TEST_SECRET}):
+            code, payload = mt.handle_run_job(
+                sup, {'routine': 'eod', 'dry_run': True},
+                TEST_SECRET)
+        self.assertEqual(code, 200)
+        rows = self._audit_rows()
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]['result'], 'refused:bad_secret')
-        blob = json.dumps([dict(r) for r in rows])
-        self.assertNotIn(TEST_SECRET, blob)
-        self.assertNotIn('wrong-secret', blob)
+        self.assertEqual(rows[0]['result'], 'dry_run')
 
     def test_good_secret_proceeds(self):
         # 'retention' is never allowed, at any time: with the right
@@ -821,6 +906,19 @@ class HttpTests(_ManualMixin, unittest.TestCase):
                 {mt.SECRET_HEADER: 'wrong'})
         self.assertEqual(code, 403)
         self.assertEqual(payload['reason'], 'bad_secret')
+
+    def test_many_bad_secrets_over_http_write_no_audit_rows(self):
+        # Ten wrong-secret POSTs over real HTTP: every one is 403
+        # and none writes an audit row.
+        with mock.patch.dict(os.environ,
+                             {'ADMIN_TRIGGER_SECRET': TEST_SECRET}):
+            for i in range(10):
+                code, payload = self._post(
+                    '/admin/run-job', {'routine': 'eod'},
+                    {mt.SECRET_HEADER: 'wrong-%d' % i})
+                self.assertEqual(code, 403)
+                self.assertEqual(payload['reason'], 'bad_secret')
+        self.assertEqual(self._audit_rows(), [])
 
     def test_dry_run_over_http(self):
         with mock.patch.dict(os.environ,

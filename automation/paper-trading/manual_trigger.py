@@ -15,9 +15,12 @@ Safety rules (all from the brief):
    'already_running'. For routines other than scan, the slot's catch-up
    window must also have passed. Scan is the one exception: its hard
    trigger window closes at 09:10, before its slot+catch-up (09:15),
-   so for scan the missed test is slot-passed only — otherwise a scan
-   could never be triggered at all. After 09:10 a scan is refused with
-   no override.
+   so for scan the missed test is slot + the scheduler's own
+   scan-retry spacing (15 minutes, SCAN_RETRY_MIN_SPACING) — the
+   scheduler starts the scan on its 60-second tick at 08:45, so a
+   trigger at 08:45 would pre-empt a run about to start. The scan
+   therefore counts as missed only from 09:00. After 09:10 a scan is
+   refused with no override.
 2. The run is claimed on the scheduler's own job-slot key
    (namespace, job, trade_date) in render_job_runs, as one atomic
    conditional upsert: it wins only when no row exists or the row is
@@ -40,7 +43,10 @@ Safety rules (all from the brief):
 8. 202 with a run id at once; the job runs in a background thread.
 9. The audit row (routine, time, reason, caller label, result) goes
    to the database and the same line to the Render logs. Never the
-   secret in either.
+   secret in either. Only authenticated decisions are audited: a
+   wrong-secret request is refused with 403 and logged to the Render
+   logs only, so an unauthenticated request from the internet cannot
+   fill the audit table.
 
 Never triggered by hand in v1: retention (deletes data), the Fyers
 token refresh/login (429 lockout risk), record_outages (runs on its
@@ -370,13 +376,26 @@ def decide(sup, routine, now=None, lock_held=False):
     # Missed: slot passed, no ok row, no live running row. The
     # catch-up window must also have passed, except for scan (its
     # hard window closes at 09:10, before slot+catch-up at 09:15).
-    # `slot` here is the datetime from above; detail['slot'] is the
-    # same value as an ISO string for the JSON result.
+    # Scan instead waits out the scheduler's own scan-retry spacing
+    # (SCAN_RETRY_MIN_SPACING, 15 minutes, from render_full_schedule):
+    # the scheduler starts the scan on its 60-second tick at 08:45,
+    # so a trigger at 08:45 would pre-empt a run that is about to
+    # start. The scan therefore counts as missed only from 09:00,
+    # leaving a real 09:00-09:10 recovery window. `slot` here is the
+    # datetime from above; detail['slot'] is the same value as an
+    # ISO string for the JSON result.
     if slot is None or now < slot:
         return {'ok': False, 'reason': 'not_missed',
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
-    if routine != 'scan' and now < slot + timedelta(minutes=catch_up):
+    if routine == 'scan':
+        missed_after = slot + rfs.SCAN_RETRY_MIN_SPACING
+        detail['missed_after'] = missed_after.isoformat()
+        if now < missed_after:
+            return {'ok': False, 'reason': 'not_missed',
+                    'detail': detail, 'job': job,
+                    'slot': detail['slot'], 'window': window_iso}
+    elif now < slot + timedelta(minutes=catch_up):
         return {'ok': False, 'reason': 'not_missed',
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
@@ -734,17 +753,15 @@ def handle_run_job(sup, body, secret_header):
         if not secret_configured():
             return 404, {'status': 'not_found'}
         if not check_secret(secret_header):
-            store = getattr(sup, 'store', None)
-            namespace = getattr(sup, 'namespace', None)
-            routine = ''
-            if isinstance(body, dict):
-                routine = str(body.get('routine') or '')
-            _audit_best_effort(store, namespace, routine,
-                               datetime.now(IST).date().isoformat(),
-                               new_run_id(routine or 'unknown',
-                                          datetime.now(IST).date()
-                                          .isoformat()),
-                               '', 'manual', 'refused:bad_secret', {})
+            # A wrong secret is refused with 403 and logged to the
+            # Render logs ONLY — never an audit row. An
+            # unauthenticated request from the internet must not be
+            # able to fill the audit table. The log line is a fixed
+            # string: the routine and caller come from the request
+            # body, so they are never written anywhere (no secret,
+            # no attacker-controlled text in the log or the DB).
+            print('manual_trigger result=refused reason=bad_secret',
+                  flush=True)
             return 403, {'status': 'forbidden',
                          'reason': 'bad_secret'}
         if not isinstance(body, dict):
