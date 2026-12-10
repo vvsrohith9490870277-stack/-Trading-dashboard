@@ -100,3 +100,5 @@ CREATE INDEX IF NOT EXISTS paper_events_type_idx ON paper_events(namespace,event
 CREATE INDEX IF NOT EXISTS paper_price_bands_date_idx ON paper_price_bands(trade_date);
 CREATE INDEX IF NOT EXISTS paper_decisions_recorded_idx ON paper_decisions(namespace,recorded_at);
 CREATE INDEX IF NOT EXISTS paper_decisions_signal_idx ON paper_decisions(namespace,signal_id,decision_type);
+CREATE TABLE IF NOT EXISTS paper_manual_trigger_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,namespace TEXT NOT NULL,routine TEXT NOT NULL,trigger_day TEXT NOT NULL,run_id TEXT NOT NULL,triggered_at TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',caller TEXT NOT NULL DEFAULT '',result TEXT NOT NULL,detail_json TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS paper_manual_trigger_audit_day_idx ON paper_manual_trigger_audit(namespace,routine,trigger_day);
