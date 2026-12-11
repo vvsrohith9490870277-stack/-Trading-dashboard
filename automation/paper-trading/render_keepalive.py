@@ -5,11 +5,12 @@ The free plan sleeps a web service after about 15 minutes without
 stop when that happens. Loopback requests do not count. Once some
 external request (cron-job.org, a dashboard visit, a manual /health)
 has woken the process, this module keeps it awake through weekday
-08:00 until 15 minutes past the last scheduled job (19:15 IST on
-today's schedule: last slot 19:00 + 15 min) by GETting the service's
-own public URL. The end is derived from render_schedule.json, so a
-later job is covered automatically; if the schedule cannot be read
-the fallback end is 19:15, never the old 18:00.
+08:00 until 15 minutes past the last scheduled job (19:35 IST on
+today's schedule: last slot 19:00 + the mirror_old_db 1200s timeout
++ 15 min) by GETting the service's own public URL. The end is derived
+from render_schedule.json, so a later job is covered automatically;
+if the schedule cannot be read the fallback end is 19:15, never the
+old 18:00.
 
 It never talks to Fyers, never places an order, never writes the
 store, and never raises into the supervisor. RENDER_EXTERNAL_URL
@@ -40,8 +41,10 @@ TIMEOUT_S = 10
 RECHECK_S = 60
 WINDOW_START = dt_time(8, 0)
 # Fallback exclusive end, used when render_schedule.json cannot be
-# read. 19:15 is 15 minutes past today's last slot (19:00); a parse
-# error must never recreate the old 18:00 bug.
+# read. 19:15 is 15 minutes past the 19:00 slot; a parse error must
+# never recreate the old 18:00 bug. (The derived end on today's
+# schedule is 19:35: the 19:00 mirror_old_db job carries a 1200s
+# timeout, so 19:00 + 20 min + 15 min margin.)
 WINDOW_END = dt_time(19, 15)
 SCHEDULE_PATH = Path(__file__).resolve().parent / 'render_schedule.json'
 URL_ENV = 'RENDER_EXTERNAL_URL'
@@ -119,9 +122,9 @@ def window_end_time(schedule=None, margin_minutes=15):
     Latest expected end among enabled jobs in the live and trial
     lists, plus the margin. Expected end is each slot in 'time' /
     'times' plus 'timeout_s' when present (else 0). On today's
-    schedule that is 19:00 + 0 + 15 min = 19:15. 'catch_up_minutes'
-    is deliberately NOT added. When the schedule cannot be read, or
-    has no usable job, returns WINDOW_END (19:15)."""
+    schedule that is 19:00 + 1200s (mirror_old_db) + 15 min = 19:35.
+    'catch_up_minutes' is deliberately NOT added. When the schedule
+    cannot be read, or has no usable job, returns WINDOW_END (19:15)."""
     latest = None
     for job in _schedule_jobs(schedule):
         if not job.get('enabled', True):
@@ -144,7 +147,7 @@ def window_end_time(schedule=None, margin_minutes=15):
 
 
 def in_window(now, config=None, schedule=None):
-    """Weekday window 08:00 to the derived end (19:15 today), IST.
+    """Weekday window 08:00 to the derived end (19:35 today), IST.
 
     Skips NSE holidays when config is given. The end is exclusive:
     08:00 is in, the derived end is out."""

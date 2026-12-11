@@ -1,7 +1,8 @@
-"""In-app Render self-keepalive: public /health pings during 08:00-19:15 IST.
+"""In-app Render self-keepalive: public /health pings during 08:00-19:35 IST.
 
-The end is derived from render_schedule.json (last slot 19:00 + 15 min),
-not hard-coded; see render_keepalive.window_end_time."""
+The end is derived from render_schedule.json (last slot 19:00 + the
+mirror_old_db 1200s timeout + 15 min), not hard-coded; see
+render_keepalive.window_end_time."""
 from __future__ import annotations
 
 import unittest
@@ -21,6 +22,9 @@ FRI_1830 = datetime(2026, 11, 27, 18, 30, tzinfo=IST)
 FRI_1914 = datetime(2026, 11, 27, 19, 14, tzinfo=IST)
 FRI_1915 = datetime(2026, 11, 27, 19, 15, tzinfo=IST)
 FRI_1916 = datetime(2026, 11, 27, 19, 16, tzinfo=IST)
+FRI_1934 = datetime(2026, 11, 27, 19, 34, tzinfo=IST)
+FRI_1935 = datetime(2026, 11, 27, 19, 35, tzinfo=IST)
+FRI_1936 = datetime(2026, 11, 27, 19, 36, tzinfo=IST)
 SAT = datetime(2026, 11, 28, 10, 0, tzinfo=IST)
 SAT_1830 = datetime(2026, 11, 28, 18, 30, tzinfo=IST)
 # 2026-11-11 is listed in config.json holidays? we'll inject our own.
@@ -141,7 +145,7 @@ class KeepaliveWindowTests(unittest.TestCase):
         self.assertTrue(rk.in_window(FRI_1759, cfg))
         self.assertTrue(rk.in_window(MON, cfg))
         self.assertFalse(rk.in_window(FRI_0759, cfg))
-        # 18:00 is now inside the window (derived end is 19:15 today).
+        # 18:00 is now inside the window (derived end is 19:35 today).
         self.assertTrue(rk.in_window(FRI_1800, cfg))
         self.assertFalse(rk.in_window(SAT, cfg))
 
@@ -155,9 +159,13 @@ class KeepaliveWindowTests(unittest.TestCase):
         cfg = _cfg()
         self.assertTrue(rk.in_window(FRI_1800, cfg))
         self.assertTrue(rk.in_window(FRI_1914, cfg))
-        # Exclusive end on today's derived 19:15.
-        self.assertFalse(rk.in_window(FRI_1915, cfg))
-        self.assertFalse(rk.in_window(FRI_1916, cfg))
+        # 19:15 is inside now: the 19:00 mirror job carries a 1200s
+        # timeout, so the derived end moved to 19:35.
+        self.assertTrue(rk.in_window(FRI_1915, cfg))
+        self.assertTrue(rk.in_window(FRI_1934, cfg))
+        # Exclusive end on today's derived 19:35.
+        self.assertFalse(rk.in_window(FRI_1935, cfg))
+        self.assertFalse(rk.in_window(FRI_1936, cfg))
 
     def test_window_off_on_weekend(self):
         rk = _import()
@@ -191,8 +199,9 @@ class KeepaliveWindowTests(unittest.TestCase):
             {'name': 'b', 'enabled': False, 'time': '23:00'},
         ]}
         self.assertEqual(rk.window_end_time(off), dt_time(18, 15))
-        # Today's real schedule derives 19:15 (last slot 19:00 + 15).
-        self.assertEqual(rk.window_end_time(), dt_time(19, 15))
+        # Today's real schedule derives 19:35 (mirror_old_db 19:00 +
+        # 1200s timeout + 15 min margin).
+        self.assertEqual(rk.window_end_time(), dt_time(19, 35))
 
     def test_window_skips_nse_holiday(self):
         rk = _import()
@@ -248,11 +257,12 @@ class KeepaliveLoopTests(unittest.TestCase):
         self.assertEqual(get.calls, [])
 
     def test_no_ping_after_window_ends(self):
-        # 19:15 is past the derived end (19:00 slot + 15 min margin).
+        # 19:35 is past the derived end (19:00 mirror slot + 1200s
+        # timeout + 15 min margin).
         get = FakeGet()
-        self._run(FRI_1915, get, stop_after_sleeps=1)
+        self._run(FRI_1935, get, stop_after_sleeps=1)
         self.assertEqual(get.calls, [])
-        self._run(FRI_1916, get, stop_after_sleeps=1)
+        self._run(FRI_1936, get, stop_after_sleeps=1)
         self.assertEqual(get.calls, [])
 
     def test_no_ping_on_holiday(self):

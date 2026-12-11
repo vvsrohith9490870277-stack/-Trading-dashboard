@@ -13,7 +13,7 @@ const testRoot=path.resolve(root,'tests')+path.sep+'test_';if(a.test_database&&(
 // box default: the legacy .env path is only read when the file exists;
 // in render mode the process env (TURSO_*) is used instead (else branch).
 const env={};if(!a.test_database){const ef=process.env.PAPER_ENV_FILE||'/workspace/sahil-fyers-turso/.env';if(fs.existsSync(ef)){for(const l of fs.readFileSync(ef,'utf8').split('\n')){const p=l.indexOf('=');if(p>0&&!l.startsWith('#'))env[l.slice(0,p).trim()]=l.slice(p+1).trim().replace(/^(['"])(.*)\1$/,'$2')}}else{for(const k of['TURSO_DATABASE_URL','TURSO_AUTH_TOKEN'])if(process.env[k])env[k]=process.env[k]}}
-const db=createClient(a.test_database?{url:'file:'+a.test_database}:{url:env.TURSO_DATABASE_URL,authToken:env.TURSO_AUTH_TOKEN});let tx;
+const db=createClient(a.test_database?{url:'file:'+a.test_database}:{url:a.database_url||env.TURSO_DATABASE_URL,authToken:a.auth_token||env.TURSO_AUTH_TOKEN});let tx;
 const rows=r=>r.rows.map(x=>Object.fromEntries(Object.entries(x).map(([k,v])=>[k,typeof v==='bigint'?Number(v):v])));
 // Tuples form of a query result (render-deploy-03 Task 1): column names
 // plus one array per row, so the Python side never builds a per-row

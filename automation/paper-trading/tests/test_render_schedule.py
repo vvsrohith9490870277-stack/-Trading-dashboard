@@ -51,17 +51,55 @@ class ScheduleTests(unittest.TestCase):
         # Per-job limits (optimised sim, measured 244 s full job, daily
         # tree peak ~401 MB): adaptive_eod carries timeout_s=1200 and
         # rss_cap_mb=407 (= 512 MB container less the ~105 MB
-        # supervisor). No other live job carries per-job limits -- they
-        # keep the defaults (timeout 1800 s, cap from
-        # RENDER_JOB_RSS_CAP_MB, default 350 MB).
+        # supervisor). mirror_old_db carries timeout_s=1200 and a
+        # 299 min catch-up (19:00 slot stays due until 23:59). No other
+        # live job carries per-job limits -- they keep the defaults
+        # (timeout 1800 s, cap from RENDER_JOB_RSS_CAP_MB, default
+        # 350 MB, 30 min catch-up).
         sched = rsch.load_schedule()
         by_name = {j['name']: j for j in sched['jobs']}
         self.assertEqual(by_name['adaptive_eod']['timeout_s'], 1200)
         self.assertEqual(by_name['adaptive_eod']['rss_cap_mb'], 407)
+        self.assertEqual(by_name['mirror_old_db']['timeout_s'], 1200)
+        self.assertEqual(by_name['mirror_old_db']['catch_up_minutes'], 300)
+        self.assertNotIn('rss_cap_mb', by_name['mirror_old_db'])
         for name, job in by_name.items():
-            if name != 'adaptive_eod':
+            if name not in ('adaptive_eod', 'mirror_old_db'):
                 self.assertNotIn('timeout_s', job, name)
                 self.assertNotIn('rss_cap_mb', job, name)
+                self.assertNotIn('catch_up_minutes', job, name)
+
+    def test_mirror_old_db_schedule(self):
+        # Nightly one-way mirror, new DB -> old DB: 19:00 IST, after the
+        # 18:40 retention job, live-mode only (never in trial mode).
+        sched = rsch.load_schedule()
+        by_name = {j['name']: j for j in sched['jobs']}
+        job = by_name['mirror_old_db']
+        self.assertEqual(job['command'], 'mirror-old-db')
+        self.assertEqual(job['time'], '19:00')
+        self.assertTrue(job['enabled'])
+        trial = {j['name'] for j in
+                 rsch.load_schedule(mode='trial')['jobs']}
+        self.assertNotIn('mirror_old_db', trial)
+
+    def test_mirror_old_db_catch_up_to_2359(self):
+        # The mirror's per-job catch-up is 300 min (19:00 -> 24:00, so a
+        # 23:59 tick still catches it). At 19:29 the mirror is due but
+        # retention (18:40 slot, 30 min window) is not; at 23:59 the
+        # mirror is still due.
+        sched = rsch.load_schedule()
+        now = datetime(2026, 11, 20, 19, 29, tzinfo=IST)
+        names = [j['name'] for j in rsch.due_jobs(sched, now)]
+        self.assertIn('mirror_old_db', names)
+        self.assertNotIn('retention', names)
+        now = datetime(2026, 11, 20, 23, 59, tzinfo=IST)
+        self.assertIn('mirror_old_db',
+                      [j['name'] for j in rsch.due_jobs(sched, now)])
+        # A 30-min job is unaffected by the mirror's per-job window: at
+        # 09:25 the scan (08:45 slot) is past its window.
+        now = datetime(2026, 11, 20, 9, 25, tzinfo=IST)
+        self.assertNotIn('scan',
+                         [j['name'] for j in rsch.due_jobs(sched, now)])
 
     def test_times_are_ist(self):
         # 08:15 IST is 02:45 UTC. The same instant given in UTC must agree.

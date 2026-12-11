@@ -90,10 +90,12 @@ def due_jobs(schedule, now=None, last_run=None):
     if not is_trading_day(now.date()):
         return []
     due = []
-    catch = timedelta(minutes=schedule.get('catch_up_minutes',
-                                           DEFAULT_CATCH_UP_MINUTES))
+    default_catch = schedule.get('catch_up_minutes', DEFAULT_CATCH_UP_MINUTES)
     last_run = last_run or {}
     for job in schedule['jobs']:
+        # A job may set its own catch_up_minutes (mirror_old_db: 300, so a
+        # 19:00 slot stays due through 23:59); otherwise the schedule default.
+        catch = timedelta(minutes=job.get('catch_up_minutes', default_catch))
         times = job.get('times') or [job['time']]
         for t in times:
             sched = datetime.combine(now.date(), _parse_time(t), tzinfo=IST)

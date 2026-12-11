@@ -100,3 +100,37 @@ CREATE INDEX IF NOT EXISTS paper_events_type_idx ON paper_events(namespace,event
 CREATE INDEX IF NOT EXISTS paper_price_bands_date_idx ON paper_price_bands(trade_date);
 CREATE INDEX IF NOT EXISTS paper_decisions_recorded_idx ON paper_decisions(namespace,recorded_at);
 CREATE INDEX IF NOT EXISTS paper_decisions_signal_idx ON paper_decisions(namespace,signal_id,decision_type);
+
+CREATE TABLE IF NOT EXISTS adaptive_candidate_daily(namespace TEXT NOT NULL, strategy INTEGER NOT NULL, trade_date TEXT NOT NULL, equity_paise INTEGER NOT NULL, mode TEXT NOT NULL, simulated INTEGER NOT NULL, recorded_at TEXT NOT NULL, PRIMARY KEY(namespace, strategy, trade_date));
+CREATE TABLE IF NOT EXISTS support_detector_runs(run_id TEXT PRIMARY KEY,namespace TEXT NOT NULL,session_day TEXT NOT NULL,ran_at TEXT NOT NULL,findings_evaluated INTEGER NOT NULL,findings_created INTEGER NOT NULL,details_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mirror_state(table_name TEXT PRIMARY KEY, watermark TEXT, last_ok_at TEXT, last_error TEXT, rows_copied_last INTEGER);
+
+-- The two code-created tables above are added here verbatim (same DDL as
+-- live/candidate_shadow.py and automation/paper-trading/support_agent.py)
+-- ONLY because the mirror's new indexes reference them: schema.sql is
+-- applied as one batch by engine.py init and by the JS fixtures, and a
+-- CREATE INDEX on a missing table fails the whole batch. They already exist
+-- on both live DBs, so IF NOT EXISTS is a no-op there. The other 16
+-- code-created tables are not referenced by any schema.sql index and stay
+-- code-created. These three CREATEs come BEFORE this comment block:
+-- live/adaptive_daily.py skips any schema.sql piece that does not start
+-- with CREATE, so a comment directly above a CREATE would hide the table
+-- from the adaptive DB and break its index.
+
+-- Nightly mirror (feat/nightly-old-db-copy): the mirror reads each table by
+-- its watermark key, so every incremental read must be an index seek, never
+-- a full scan against the Turso read budget. These single-column indexes are
+-- the seek keys for the tables whose existing indexes all start with
+-- namespace. Additive only. No semicolon may appear anywhere in this
+-- comment block: engine.py init and the JS fixtures split schema.sql on
+-- a semicolon, so one here would break the CREATE below.
+-- paper_price_bands already has paper_price_bands_date_idx (trade_date).
+CREATE INDEX IF NOT EXISTS idx_paper_events_recorded_at ON paper_events(recorded_at, namespace, event_id);
+CREATE INDEX IF NOT EXISTS idx_support_detector_runs_ran_at ON support_detector_runs(ran_at);
+CREATE INDEX IF NOT EXISTS idx_paper_prefilter_states_bar_date ON paper_prefilter_states(bar_date);
+CREATE INDEX IF NOT EXISTS idx_daily_prefilter_universe_trade_date ON daily_prefilter_universe(trade_date);
+CREATE INDEX IF NOT EXISTS idx_paper_qualifier_states_bar_date ON paper_qualifier_states(bar_date);
+CREATE INDEX IF NOT EXISTS idx_paper_signals_bar_date ON paper_signals(bar_date);
+CREATE INDEX IF NOT EXISTS idx_paper_history_gap_checks_trade_date ON paper_history_gap_checks(trade_date);
+CREATE INDEX IF NOT EXISTS idx_adaptive_daily_returns_trade_date ON adaptive_daily_returns(trade_date);
+CREATE INDEX IF NOT EXISTS idx_adaptive_candidate_daily_trade_date ON adaptive_candidate_daily(trade_date);

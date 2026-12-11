@@ -35,14 +35,23 @@ def _safe_code(code):
 class TursoWrite:
     """Write-only Turso client via node db.mjs (one process per call)."""
 
-    def __init__(self, timeout=120, test_database=None, run=subprocess.run):
+    def __init__(self, timeout=120, test_database=None, run=subprocess.run,
+                 database_url=None, auth_token=None):
         self.timeout = timeout
         self.test_database = test_database
         self.run = run
+        # Per-client Turso override (nightly mirror target DB). When unset
+        # the db.mjs default (env file, else process env) applies unchanged.
+        self.database_url = database_url
+        self.auth_token = auth_token
 
     def _call(self, req):
         if self.test_database:
             req = {**req, 'test_database': str(self.test_database)}
+        if self.database_url:
+            req = {**req, 'database_url': self.database_url}
+        if self.auth_token:
+            req = {**req, 'auth_token': self.auth_token}
         try:
             r = self.run(['node', str(DB_MJS)], input=json.dumps(req), text=True,
                          capture_output=True, timeout=self.timeout)

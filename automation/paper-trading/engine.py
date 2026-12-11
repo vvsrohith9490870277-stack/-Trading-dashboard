@@ -1533,7 +1533,7 @@ def migrate(db):
  # startup, so a deployed C6 gets its table even before any
  # untradeable.ensure() call in that process. Idempotent.
  db.batch([(ut.SCHEMA,())])
-SUPERVISION_COMMANDS = ('worker', 'ensure-monitor', 'health', 'preflight', 'ensure-session', 'guardian', 'replay-audit', 'export-logs', 'support', 'sessiond', 'ensure-sessiond', 'record-outages', 'adaptive-eod', 'retention')
+SUPERVISION_COMMANDS = ('worker', 'ensure-monitor', 'health', 'preflight', 'ensure-session', 'guardian', 'replay-audit', 'export-logs', 'support', 'sessiond', 'ensure-sessiond', 'record-outages', 'adaptive-eod', 'retention', 'mirror-old-db')
 # The engine worker exits with this code when it stopped for auth
 # (paused_auth), so the supervisor can tell an auth loop from any
 # other exit; every other worker status exits 0 exactly as before.
@@ -1569,7 +1569,7 @@ MUTATING_COMMANDS = ('worker', 'scan', 'bootstrap', 'eod', 'revalue-eod',
                      'sync-history', 'monitor-once', 'repair-history',
                      'weekly', 'sessiond', 'guardian', 'ensure-monitor',
                      'ensure-session', 'ensure-sessiond', 'adaptive-eod',
-                     'retention')
+                     'retention', 'mirror-old-db')
 
 def runner_guard(command):
  """Refuse a mutating command when another runner is active (Task 4).
@@ -1671,9 +1671,59 @@ def adaptive_eod_cli(session_day=None):
     return (report, code)
 
 
+def mirror_old_db_cli(session_day=None, dry_run=False):
+    """Run the nightly mirror (live/mirror_old_db.py) as a subprocess.
+
+    Same pattern as adaptive_eod_cli: the mirror runs as its own process so
+    its window refusal, guard and timeout apply, and a mirror crash cannot
+    take down the engine. Returns (report_dict, exit_code): 0 when the
+    mirror finished ok, was disabled (no target credentials) or refused
+    (outside the 18:45-23:59 window); 1 when it failed or stopped
+    incomplete (cap hit / soft deadline), so the supervisor records the
+    failure via exit_code. The report JSON carries the exact status.
+    """
+    day = session_day or now().date().isoformat()
+    script = ROOT.parent.parent / 'live' / 'mirror_old_db.py'
+    if not script.is_file():
+        return ({'phase': 'mirror', 'session_day': day, 'status': 'failed',
+                 'error': 'mirror_script_not_found',
+                 'script': str(script)}, 1)
+    # Inner timeout 1140 s: 60 s under the schedule's timeout_s (1200 s)
+    # for mirror_old_db, so a hung mirror fails gracefully here instead of
+    # being killed by the supervisor's outer timeout.
+    cmd = [sys.executable, str(script), '--session-day', day]
+    if dry_run:
+        cmd.append('--dry-run')
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=1140)
+    except subprocess.TimeoutExpired:
+        return ({'phase': 'mirror', 'session_day': day, 'status': 'failed',
+                 'error': 'mirror_timeout'}, 1)
+    except OSError as ex:
+        return ({'phase': 'mirror', 'session_day': day, 'status': 'failed',
+                 'error': 'mirror_spawn_failed',
+                 'script': str(script),
+                 'spawn_error': type(ex).__name__}, 1)
+    try:
+        report = json.loads(p.stdout)
+    except ValueError:
+        try:
+            report = json.loads(p.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            report = {'phase': 'mirror', 'session_day': day,
+                      'status': 'failed',
+                      'error': 'mirror_stdout_not_json',
+                      'exit_code': p.returncode,
+                      'stderr_tail': p.stderr.strip().splitlines()[-5:]}
+    status = str(report.get('status') or '')
+    code = 0 if (p.returncode == 0 and status in
+                 ('ok', 'disabled', 'refused')) else 1
+    return (report, code)
+
+
 def main():
  parser=argparse.ArgumentParser(description='Paper-only Fyers-data/Turso-ledger engine; never broker orders.')
- parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
+ parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention','mirror-old-db']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
  if not 1<=args.max_history_requests<=1100 or not 1<=args.max_history_seconds<=1080:parser.error('historical repair budget outside safe bounds')
  # retention --dry-run only reads, so the runner guard treats it as read-only.
  guard = runner_guard('retention-dry-run' if args.command=='retention' and args.dry_run else args.command)
@@ -1699,6 +1749,11 @@ def main():
     with al.scope(e,db,args.command):print(js(rt.run_cli(e,db,dry_run=args.dry_run,ignore_weekly=args.ignore_weekly)))
    elif args.command=='adaptive-eod':
     report, code = adaptive_eod_cli(args.session)
+    print(js(report))
+    if code:
+     sys.exit(1)
+   elif args.command=='mirror-old-db':
+    report, code = mirror_old_db_cli(args.session, dry_run=args.dry_run)
     print(js(report))
     if code:
      sys.exit(1)

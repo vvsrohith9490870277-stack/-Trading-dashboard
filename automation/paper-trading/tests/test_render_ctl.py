@@ -529,7 +529,9 @@ class DryRunSimTests(unittest.TestCase):
 
     def test_fake_clock_day_each_job_once(self):
         # G7c: full compressed day, test namespace, no network, each job once.
-        r = self._run('dry-run', '--fake-clock', '--minutes', '660')
+        # 700 minutes from 08:00 covers the 19:00 mirror_old_db slot
+        # (660 minutes ends at 19:00, before it can run).
+        r = self._run('dry-run', '--fake-clock', '--minutes', '700')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         d = json.loads(r.stdout)
         self.assertTrue(d['namespace'].startswith('test_'))
