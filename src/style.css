@@ -46,3 +46,122 @@
 .top-pick-perf-miss,.top-pick-perf-too-few{color:#e3c58a}
 @media(max-width:1200px){.top-picks-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:780px){.top-picks-grid{grid-template-columns:1fr}}
+
+/* Paper journal light theme (fix/journal-light-theme-2week-analytics).
+   Every rule is scoped under .journal-light, which is only on the Paper
+   journal page (Beginner.jsx). Nothing here touches the dark pages. */
+.journal-light{background:#fff;color:#1a1f1c;margin:0 -37px;padding:24px 37px 48px}
+.journal-light .calm-intro .eyebrow{color:#4a7a5c}
+.journal-light .calm-intro h1{color:#1a1f1c}
+.journal-light .calm-intro p{color:#4a554f}
+.journal-light .calm-heading .eyebrow{color:#4a7a5c}
+.journal-light .calm-heading h2{color:#1a1f1c}
+.journal-light .calm-heading p{color:#4a554f}
+.journal-light .calm-heading>svg{color:#4a7a5c}
+.journal-light .today-card{background:#fff;border-color:#d8e0d9}
+.journal-light .today-card.green{background:#eef7f0;border-color:#9dc8a8}
+.journal-light .today-card.amber{background:#fdf6e3;border-color:#d9c48a}
+.journal-light .today-icon{background:#dcefe2;color:#1a7f37}
+.journal-light .today-card.amber .today-icon{background:#f3e5b8;color:#7a5c00}
+.journal-light .today-card h2{color:#1a1f1c}
+.journal-light .today-card p{color:#4a554f}
+.journal-light .today-card small{color:#6b7684}
+.journal-light .today-card .eyebrow{color:#4a7a5c}
+.journal-light .today-card.amber h2{color:#1a1f1c}
+.journal-light .today-card.amber p{color:#4a554f}
+.journal-light .position-card,.journal-light .top-pick-card{background:#fff;border-color:#d8e0d9}
+.journal-light .position-heading h3,.journal-light .top-pick-head h3,.journal-light .top-pick-symbol h4,.journal-light .top-pick-score strong,.journal-light .top-pick-bar-row strong,.journal-light .top-pick-price strong{color:#1a1f1c}
+.journal-light .position-heading>div>span,.journal-light .price-pair small,.journal-light .top-pick-symbol span,.journal-light .top-pick-score span,.journal-light .top-pick-counts,.journal-light .top-pick-price small,.journal-light .top-pick-backup small{color:#6b7684}
+.journal-light .price-pair strong{color:#1a1f1c}
+.journal-light .price-pair>svg{color:#4a7a5c}
+.journal-light .mark-context{color:#6b7684}
+.journal-light .spark-real{color:#1a7f37}
+.journal-light .spark-real span,.journal-light .spark-empty{color:#6b7684}
+.journal-light .why-trade{border-color:#d8e0d9;color:#4a7a5c}
+.journal-light .why-trade strong{color:#2c5a3c}
+.journal-light .why-trade p,.journal-light .why-trade small{color:#4a554f}
+.journal-light .position-foot{color:#6b7684}
+.journal-light .position-pagination{color:#6b7684}
+.journal-light .position-pagination button{background:#fff;border-color:#c4cfc6;color:#1a1f1c}
+.journal-light .empty-position{background:#fff;border-color:#c4cfc6}
+.journal-light .leaf-circle{background:#eef7f0;border-color:#9dc8a8;color:#1a7f37}
+.journal-light .empty-position h3{color:#1a1f1c}
+.journal-light .empty-position p{color:#4a554f}
+.journal-light .beginner .panel,.journal-light .panel{background:#fff;border-color:#d8e0d9}
+.journal-light .panel-head .eyebrow{color:#4a7a5c}
+.journal-light .panel-head h2{color:#1a1f1c}
+.journal-light .badge{border-color:#c4cfc6;background:#f2f4f2;color:#1a1f1c}
+.journal-light .badge.green{background:#dcefe2;color:#1a7f37;border-color:#9dc8a8}
+.journal-light .badge.rose{background:#fdeceb;color:#c0392b;border-color:#e8b4b0}
+.journal-light .badge.amber{background:#fdf6e3;color:#7a5c00;border-color:#d9c48a}
+.journal-light .curve-explainer,.journal-light .gentle-note{color:#4a554f!important}
+.journal-light .simple-signals .signal-labels{color:#6b7684;border-color:#d8e0d9}
+.journal-light .simple-signal{border-color:#e3e8e3}
+.journal-light .simple-signal strong{color:#1a1f1c}
+.journal-light .simple-signal small{color:#6b7684}
+.journal-light .simple-signal time{color:#4a554f}
+.journal-light .simple-scorecard{background:#fff;border-color:#d8e0d9}
+.journal-light .simple-scorecard>div{border-color:#e3e8e3}
+.journal-light .simple-scorecard svg{color:#4a7a5c}
+.journal-light .simple-scorecard span{color:#4a554f}
+.journal-light .simple-scorecard strong{color:#1a1f1c}
+.journal-light .simple-scorecard strong.positive{color:#1a7f37}
+.journal-light .simple-scorecard strong.negative{color:#c0392b}
+.journal-light .simple-scorecard p{color:#4a554f}
+.journal-light .calm-footnote{color:#6b7684}
+.journal-light .beginner .empty h3,.journal-light .empty h3{color:#1a1f1c}
+.journal-light .beginner .empty p,.journal-light .empty p{color:#4a554f}
+.journal-light .beginner .empty svg,.journal-light .empty svg{color:#4a7a5c}
+.journal-light .top-pick-bar-row{color:#4a554f}
+.journal-light .top-pick-track{background:#e3e8e3}
+.journal-light .top-pick-track span{background:#1a7f37}
+.journal-light .top-pick-why,.journal-light .top-pick-outcome,.journal-light .top-pick-unopposed{color:#1a1f1c}
+.journal-light .top-pick-note{color:#7a5c00}
+.journal-light .top-pick-empty{color:#4a554f}
+.journal-light .top-pick-backups{border-color:#e3e8e3}
+.journal-light .top-pick-backup{color:#4a554f}
+.journal-light .top-pick-backup strong{color:#1a1f1c}
+.journal-light .top-pick-honest{color:#6b7684}
+.journal-light .top-pick-performance{border-color:#e3e8e3}
+.journal-light .top-pick-performance h3{color:#1a1f1c}
+.journal-light .top-pick-performance-note{color:#4a554f}
+.journal-light .top-pick-perf-summary-row{color:#1a1f1c}
+.journal-light .top-pick-perf-summary-row strong{color:#1a1f1c}
+.journal-light .top-pick-perf-summary-row span{color:#4a554f}
+.journal-light .top-pick-perf-day{border-color:#d8e0d9;background:#fff}
+.journal-light .top-pick-perf-day h4{color:#1a1f1c}
+.journal-light .top-pick-perf-day p{color:#4a554f}
+.journal-light .top-pick-perf-miss,.journal-light .top-pick-perf-too-few{color:#7a5c00}
+.journal-light .demo-section{border-color:#d9c48a}
+.journal-light .demo-section h3{color:#1a1f1c}
+.journal-light .manual-demo{border-color:#d9c48a;background:#fdf6e3}
+.journal-light .demo-warning{color:#7a5c00}
+.journal-light .demo-status{color:#6b7684}
+.journal-light .manual-demo .why-trade{border-color:#d9c48a}
+.journal-light .demo-recent{border-color:#d9c48a}
+.journal-light .demo-recent .eyebrow{color:#7a5c00}
+.journal-light .notice{color:#1a1f1c}
+.journal-light .notice.amber{background:#fdf6e3;border-color:#d9c48a;color:#5c4a00}
+/* Results — last 14 days. Profit green + sign, loss red − sign, so colour
+   is never the only signal. */
+.journal-light .results-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}
+.journal-light .results-summary>div{border:1px solid #d8e0d9;border-radius:12px;background:#fff;padding:16px}
+.journal-light .results-summary span{font-size:11px;color:#4a554f}
+.journal-light .results-summary strong{display:block;font-size:22px;font-weight:600;margin:8px 0;color:#1a1f1c}
+.journal-light .results-summary p{font-size:10px;color:#6b7684;margin:0;line-height:1.6}
+.journal-light .results-summary .profit,.journal-light .results-table .profit,.journal-light .results-by-strategy .profit{color:#1a7f37}
+.journal-light .results-summary .loss,.journal-light .results-table .loss,.journal-light .results-by-strategy .loss{color:#c0392b}
+.journal-light .results-summary .muted,.journal-light .results-summary .flat,.journal-light .results-table .muted,.journal-light .results-table .flat{color:#6b7684}
+.journal-light .results-by-strategy{display:flex;flex-wrap:wrap;gap:8px 16px;margin-bottom:16px;font-size:12px;color:#4a554f}
+.journal-light .results-by-strategy b{font-weight:600}
+.journal-light .results-table-wrap{overflow-x:auto}
+.journal-light .results-table{width:100%;border-collapse:collapse;font-size:12px;text-align:left}
+.journal-light .results-table th{padding:10px 12px;font-size:10px;font-weight:600;border-top:1px solid #d8e0d9;border-bottom:1px solid #d8e0d9;color:#6b7684;background:#f7f8f7;white-space:nowrap}
+.journal-light .results-table td{padding:12px;border-bottom:1px solid #e3e8e3;color:#1a1f1c;vertical-align:top;line-height:1.5}
+.journal-light .results-table td strong{font-weight:600}
+.journal-light .results-table td small{display:block;font-size:10px;color:#6b7684;margin-top:3px;line-height:1.5}
+.journal-light .results-table tr:hover td{background:#f7f8f7}
+.journal-light .results-empty{font-size:13px;color:#4a554f;margin:12px 0}
+.journal-light .results-note{font-size:11px;line-height:1.6;color:#6b7684;margin:14px 0 0}
+@media(max-width:1200px){.journal-light .results-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:780px){.journal-light{margin:0 -17px;padding:20px 17px 40px}.journal-light .results-summary{grid-template-columns:1fr}.journal-light .results-summary strong{font-size:20px}}
