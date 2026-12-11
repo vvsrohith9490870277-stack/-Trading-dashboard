@@ -2,10 +2,12 @@
 
 A restart used to re-check all 630 dates one by one: a full parse of each
 date's local zip plus one Turso COUNT query per date without a valid local
-file. Now main() fetches the filled set with ONE DISTINCT query and only
-runs the per-date local-file check for dates outside it. What counts as
-missing is unchanged: archive rows or a valid local file mean "filled";
-a corrupt/partial local file still counts as missing.
+file. Now main() fetches the filled set with ONE skip-scan query (a
+recursive CTE that seeks one index row per distinct date, ~630 rows read
+instead of scanning the whole ~1.39M-row archive the way SELECT DISTINCT
+did) and only runs the per-date local-file check for dates outside it.
+What counts as missing is unchanged: archive rows or a valid local file
+mean "filled"; a corrupt/partial local file still counts as missing.
 
 No production Turso is touched: the Turso opener is monkeypatched to a
 RecordingDB backed by a temp SQLite file. No network is used (--offline-dir
@@ -105,7 +107,7 @@ class BackfillResumeTests(unittest.TestCase):
         return '2026-07-23,2026-07-24,2026-07-27,2026-07-28,2026-07-29'
 
     def test_retry_missing_issues_one_archive_query_and_processes_only_missing(self):
-        """Restart with 2 dates filled: ONE DISTINCT query, no per-date
+        """Restart with 2 dates filled: ONE skip-scan query, no per-date
         COUNTs, and only the missing date is processed — twice in a row."""
         with tempfile.TemporaryDirectory() as t:
             td = Path(t)
@@ -125,7 +127,7 @@ class BackfillResumeTests(unittest.TestCase):
             self.assertEqual(out['days_requested'], 1)
             self.assertEqual(out['skipped_known_no_session'], ['2026-07-27'])
             self.assertEqual(len(fake.queries), 1)
-            self.assertIn('DISTINCT trade_date', fake.queries[0][0])
+            self.assertIn('WITH RECURSIVE', fake.queries[0][0])
             self.assertFalse(any('COUNT(*)' in q[0] for q in fake.queries))
             # Second run: still one query, still nothing new processed.
             fake.queries.clear()
@@ -134,7 +136,7 @@ class BackfillResumeTests(unittest.TestCase):
             self.assertEqual([(r['date'], r['status']) for r in out2['detail']],
                              [('2026-07-27', 'no_session_known'), ('2026-07-28', 'missing_offline')])
             self.assertEqual(len(fake.queries), 1)
-            self.assertIn('DISTINCT trade_date', fake.queries[0][0])
+            self.assertIn('WITH RECURSIVE', fake.queries[0][0])
 
     def test_date_is_missing_uses_filled_set_without_per_date_queries(self):
         """A filled date is answered from the set: no parse, no query.
@@ -146,7 +148,7 @@ class BackfillResumeTests(unittest.TestCase):
             filled = bb.filled_trade_dates(fake)
             self.assertEqual(filled, {'2026-07-23'})
             self.assertEqual(len(fake.queries), 1)
-            self.assertIn('DISTINCT trade_date', fake.queries[0][0])
+            self.assertIn('WITH RECURSIVE', fake.queries[0][0])
             fake.queries.clear()
             self.assertFalse(bb.date_is_missing('2026-07-23', td, fake, filled=filled))
             self.assertTrue(bb.date_is_missing('2026-07-24', td, fake, filled=filled))
@@ -181,7 +183,7 @@ class BackfillResumeTests(unittest.TestCase):
 
     def test_date_is_missing_falls_back_to_per_date_count_when_filled_is_none(self):
         """Without the filled set the old per-date COUNT query still runs
-        (the fallback when the DISTINCT query could not be made)."""
+        (the fallback when the skip-scan query could not be made)."""
         with tempfile.TemporaryDirectory() as t:
             td = Path(t)
             fake = self._fake_db(td, ['2026-07-23'])
@@ -198,6 +200,85 @@ class BackfillResumeTests(unittest.TestCase):
         empty set."""
         self.assertIsNone(bb.filled_trade_dates(None))
         self.assertIsNone(bb.filled_trade_dates(BrokenDB()))
+
+
+    def test_filled_trade_dates_uses_skip_scan_not_full_scan(self):
+        """The filled-set query must SEEK the archive index (SEARCH), not
+        scan it: EXPLAIN QUERY PLAN on the skip-scan shows a SEARCH on
+        bhavcopy_series_archive and no SCAN of that table, while the old
+        SELECT DISTINCT plan scans it. The returned set is identical."""
+        with tempfile.TemporaryDirectory() as t:
+            td = Path(t)
+            days = ['2026-07-23', '2026-07-24', '2026-07-27', '2026-07-28']
+            fake = self._fake_db(td, [])
+            # Many rows per date, so a scan would be real work, not a toy.
+            fake.batch([(ARCHIVE_INSERT,
+                         (d, 'SYM%03d-EQ' % i, 'EQ', 100.0, 101.0, 99.0, 100.5, 10, 20.0,
+                          'IN1', 'NSE_BHAVCOPY_UDIFF', 'hash', d + 'T00:00:00+00:00'))
+                        for d in days for i in range(50)])
+            fake.queries.clear()
+            sql, args = bb.filled_dates_sql()
+            plan = fake.query('EXPLAIN QUERY PLAN ' + sql, args)
+            details = [r['detail'] for r in plan]
+            self.assertTrue(any('SEARCH bhavcopy_series_archive' in d for d in details),
+                            'skip-scan plan must SEARCH the archive index: %r' % (details,))
+            self.assertFalse(any('SCAN bhavcopy_series_archive' in d for d in details),
+                             'skip-scan plan must not SCAN the archive: %r' % (details,))
+            # Control: the old DISTINCT query really does scan.
+            old_plan = fake.query('EXPLAIN QUERY PLAN SELECT DISTINCT trade_date '
+                                  'FROM bhavcopy_series_archive')
+            self.assertTrue(any('SCAN bhavcopy_series_archive' in r['detail']
+                                for r in old_plan))
+            # Same set as DISTINCT.
+            self.assertEqual(bb.filled_trade_dates(fake), set(days))
+            distinct = {r['trade_date'] for r in
+                        fake.query('SELECT DISTINCT trade_date FROM bhavcopy_series_archive')}
+            self.assertEqual(bb.filled_trade_dates(fake), distinct)
+
+    def test_filled_trade_dates_range_limit(self):
+        """With start/end, the walk stays inside the requested range: only
+        in-range dates come back, the bounds are passed as query args, and
+        the bounded plan still SEARCHes without scanning the archive."""
+        with tempfile.TemporaryDirectory() as t:
+            td = Path(t)
+            days = ['2026-07-23', '2026-07-24', '2026-07-27', '2026-07-28', '2026-07-29']
+            fake = self._fake_db(td, days)
+            got = bb.filled_trade_dates(fake, start='2026-07-24', end='2026-07-28')
+            self.assertEqual(got, {'2026-07-24', '2026-07-27', '2026-07-28'})
+            self.assertEqual(fake.queries[-1][1], ('2026-07-24', '2026-07-28'))
+            sql, args = bb.filled_dates_sql(start='2026-07-24', end='2026-07-28')
+            plan = fake.query('EXPLAIN QUERY PLAN ' + sql, args)
+            details = [r['detail'] for r in plan]
+            self.assertTrue(any('SEARCH bhavcopy_series_archive' in d for d in details))
+            self.assertFalse(any('SCAN bhavcopy_series_archive' in d for d in details))
+            # A range with no archive dates returns an empty set, not None.
+            self.assertEqual(bb.filled_trade_dates(fake, start='2026-08-03', end='2026-08-04'), set())
+
+    def test_filled_trade_dates_matches_distinct_on_many_rows(self):
+        """Skip-scan and DISTINCT return the same set on a wider archive
+        (40 dates x 50 rows), including an empty archive -> empty set."""
+        with tempfile.TemporaryDirectory() as t:
+            td = Path(t)
+            import datetime
+            d = datetime.date(2026, 7, 1)
+            days = []
+            while len(days) < 40:
+                if d.weekday() < 5:
+                    days.append(d.isoformat())
+                d += datetime.timedelta(days=1)
+            fake = self._fake_db(td, [])
+            fake.batch([(ARCHIVE_INSERT,
+                         (day, 'SYM%03d-EQ' % i, 'EQ', 100.0, 101.0, 99.0, 100.5, 10, 20.0,
+                          'IN1', 'NSE_BHAVCOPY_UDIFF', 'hash', day + 'T00:00:00+00:00'))
+                        for day in days for i in range(50)])
+            distinct = {r['trade_date'] for r in
+                        fake.query('SELECT DISTINCT trade_date FROM bhavcopy_series_archive')}
+            self.assertEqual(distinct, set(days))
+            self.assertEqual(bb.filled_trade_dates(fake), distinct)
+            # Fresh empty archive in a second temp dir.
+            with tempfile.TemporaryDirectory() as t2:
+                fake2 = self._fake_db(Path(t2), [])
+                self.assertEqual(bb.filled_trade_dates(fake2), set())
 
 
 if __name__ == '__main__':

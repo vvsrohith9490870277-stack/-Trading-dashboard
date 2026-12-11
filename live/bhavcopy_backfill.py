@@ -614,19 +614,48 @@ def load_local_ohlcv(trade_date):
     return {r[0]: {'open': r[1], 'high': r[2], 'low': r[3], 'close': r[4], 'volume': r[5]} for r in rows}
 
 
-def filled_trade_dates(db):
+def filled_dates_sql(start=None, end=None):
+    """(sql, args) for the filled-dates skip-scan.
+
+    One index seek per distinct trade_date instead of a full scan of the
+    archive: the recursive CTE walks the (trade_date, symbol) index from
+    the smallest date upwards, each step seeking the next date greater
+    than the last one found. With start/end given, the walk is bounded
+    to that range (the anchor starts at the first date >= start and the
+    step never passes end). No DISTINCT, no full-table scan.
+    """
+    anchor_where = ' WHERE trade_date>=?' if start is not None else ''
+    step_where = ' WHERE trade_date>d.t'
+    if end is not None:
+        step_where += ' AND trade_date<=?'
+    sql = (
+        'WITH RECURSIVE d(t) AS ('
+        'SELECT MIN(trade_date) FROM bhavcopy_series_archive' + anchor_where +
+        ' UNION ALL '
+        'SELECT (SELECT MIN(trade_date) FROM bhavcopy_series_archive' + step_where + ')'
+        ' FROM d WHERE d.t IS NOT NULL'
+        ') SELECT t AS trade_date FROM d WHERE t IS NOT NULL'
+    )
+    args = tuple(v for v in (start, end) if v is not None)
+    return sql, args
+
+
+def filled_trade_dates(db, start=None, end=None):
     """Set of trade_dates that already have archive rows, in ONE query, or None.
 
     Used by --retry-missing so a restart does not run one COUNT query per
-    date (and does not re-parse every local file). The DISTINCT is served
-    by the archive's (trade_date, series, symbol) index. Returns None when
-    there is no DB or the query fails, so the caller falls back to the
-    per-date check exactly as before.
+    date (and does not re-parse every local file). The skip-scan reads
+    about one index row per distinct date (~630 rows once the archive is
+    full) instead of scanning the whole archive (~1.39M rows) the way
+    SELECT DISTINCT did. Returns None when there is no DB or the query
+    fails, so the caller falls back to the per-date check exactly as
+    before.
     """
     if db is None:
         return None
     try:
-        rows = db.query('SELECT DISTINCT trade_date FROM bhavcopy_series_archive')
+        sql, args = filled_dates_sql(start, end)
+        rows = db.query(sql, args)
     except Exception:
         return None
     return {str(r['trade_date']) for r in rows}
@@ -704,9 +733,11 @@ def main(argv=None):
         # form) — a second --retry-missing run makes no fetch calls for them.
         known = load_no_session_dates()
         skipped_known = [d for d in days if d in known]
-        # One DISTINCT query for the filled set, instead of one COUNT
-        # query (plus a local zip parse) per date on every restart.
-        filled = filled_trade_dates(db)
+        # One skip-scan query for the filled set, bounded to the requested
+        # range, instead of one COUNT query (plus a local zip parse) per
+        # date on every restart.
+        filled = filled_trade_dates(db, start=min(days) if days else None,
+                                    end=max(days) if days else None)
         days = [d for d in days if d not in known and date_is_missing(d, raw_dir, db, filled=filled)]
     else:
         skipped_known = []
