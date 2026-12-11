@@ -1,0 +1,674 @@
+"""Daily database sync: mirror recent rows from the live Turso DB into
+the previous live DB (DB1), so DB1 stays in line for the 2027-01-01
+switch-back (VVS, 2026-12-11).
+
+How it works
+------------
+- Source: the DB the app currently writes to (DB2, the copy), reached
+  through the app's existing TURSO_DATABASE_URL / TURSO_AUTH_TOKEN
+  (the same per-call `node db.mjs` path the engine uses). The source
+  is only ever read, never written.
+- Target: DB1 (the old live DB), reached through NEW env vars the
+  routine reads at runtime:
+      TURSO_SYNC_TARGET_URL, TURSO_SYNC_TARGET_AUTH_TOKEN
+  VVS adds those two on Render himself; they are never in chat, code
+  or logs. A second target (DB3, when VVS introduces it) is added by
+  setting TURSO_SYNC_TARGET2_URL / TURSO_SYNC_TARGET2_AUTH_TOKEN --
+  no code change. When no target env vars are set the routine is a
+  no-op that logs "target not configured" and exits 0.
+- Window: rows changed in the last 3 days (per-table date column),
+  so one missed evening is caught up the next evening. Tables with no
+  usable date column are either copied whole when tiny ("small", with
+  a row cap) or skipped with a stated reason -- never silently
+  full-copied. A table the source has that is not in the plan is
+  skipped with reason "not in table plan".
+- Writes are idempotent (INSERT OR REPLACE on the primary key) and
+  bounded (per-table cap plus a total cap). The target is never read:
+  the routine only ever sends it INSERT batches, so DB1's exhausted
+  read quota is never touched.
+- Dry-run is the default: without --live (or DAILY_DB_SYNC_LIVE=1)
+  the routine reads the source, reports what WOULD be copied per
+  table, and writes nothing.
+- Market hours (09:15-15:30 IST) are refused with exit code 2.
+- The archive DB (tradinghistory / paper_v1) is never touched: any
+  target or source URL mentioning it is refused outright.
+
+Exit codes: 0 ok / dry-run / target-not-configured; 1 fatal error;
+2 market-hours refusal; 3 partial (a table failed, hit its cap, or
+the total cap was reached -- needs attention, not a silent pass).
+
+No engine import here: the Turso clients are `node db.mjs`
+subprocesses, so this module stays importable in bare test
+environments. Tests use local temp SQLite only.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, time as dtime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo('Asia/Kolkata')
+
+# Market-hours guard (IST): the sync never runs 09:15-15:30, the same
+# window the manual trigger refuses. The 19:00 slot is outside it;
+# this is defence in depth for manual runs.
+MARKET_OPEN = dtime(9, 15)
+MARKET_CLOSE = dtime(15, 30)
+
+WINDOW_DAYS = 3
+WINDOW_DAYS_MIN = 1
+WINDOW_DAYS_MAX = 7
+# Backstop on the whole run: the copy DB's write quota is the binding
+# constraint (36.9% used on 2026-12-11), so a runaway night must stop
+# here rather than copy the world into DB1.
+TOTAL_ROW_CAP = 150000
+# Rows per INSERT statement (multi-row VALUES): fewer round-trips
+# than one statement per row, same rows written.
+BATCH_ROWS = 200
+
+TARGET_URL_ENV = 'TURSO_SYNC_TARGET_URL'
+TARGET_TOKEN_ENV = 'TURSO_SYNC_TARGET_AUTH_TOKEN'
+TARGET2_URL_ENV = 'TURSO_SYNC_TARGET2_URL'
+TARGET2_TOKEN_ENV = 'TURSO_SYNC_TARGET2_AUTH_TOKEN'
+LIVE_ENV = 'DAILY_DB_SYNC_LIVE'
+
+# The archive DB must never be a sync source or target (paper_v1
+# history, must never be written to). Refuse any URL mentioning it.
+ARCHIVE_HOST_MARKER = 'tradinghistory'
+
+# db.mjs reads PAPER_ENV_FILE when it exists and then ignores the
+# process env. The target child must use the target env vars, never
+# the box .env file (which holds the copy-DB creds), so point it at a
+# path that cannot exist. _target_env() fails closed if it ever does.
+_TARGET_ENV_FILE = '/nonexistent-daily-db-sync-target.env'
+
+_NAME_RE = re.compile(r'^[a-z_][a-z_0-9]*$')
+
+# -- Table plan -----------------------------------------------------------
+# One entry per table the routine may copy. `col` is the date column
+# the 3-day window applies to; `bound` says whether the column holds a
+# 'YYYY-MM-DD' date ('date') or an ISO timestamp ('ts'). `extra_or`
+# is an optional OR fragment (its `?` placeholders take the same
+# window bound) for rows whose change is recorded elsewhere, e.g. a
+# signal whose status changed when its fill landed. `mode` 'small'
+# copies a tiny table whole (row-capped); 'skip' never copies it, for
+# the stated reason. Any table on the source that has no entry here is
+# skipped as "not in table plan" -- nothing is ever copied by default.
+#
+# Caps are per-table upper bounds for one run; the realistic daily
+# volume is far below them (a day is ~700 daily_ohlcv rows, ~4,800
+# qualifier-state rows, a few hundred decisions). A cap hit is
+# reported and the run exits 3 (partial), never silently short.
+_TABLE_PLAN = [
+    # -- the paper book (mutating tables use their last-change column)
+    {'table': 'paper_signals', 'mode': 'window', 'col': 'created_at',
+     'bound': 'ts', 'cap': 20000,
+     'extra_or': 'id IN (SELECT signal_id FROM paper_fills'
+                 ' WHERE filled_at >= ?)',
+     'note': 'status changes land with the fill, so signals filled'
+             ' in the window are copied even when created earlier'},
+    {'table': 'paper_positions', 'mode': 'window', 'col': 'updated_at',
+     'bound': 'ts', 'cap': 5000},
+    {'table': 'paper_fills', 'mode': 'window', 'col': 'filled_at',
+     'bound': 'ts', 'cap': 20000},
+    {'table': 'paper_watermarks', 'mode': 'window', 'col': 'bar_date',
+     'bound': 'date', 'cap': 20000},
+    {'table': 'paper_pnl', 'mode': 'window', 'col': 'day',
+     'bound': 'date', 'cap': 5000},
+    {'table': 'paper_runs', 'mode': 'window', 'col': 'at',
+     'bound': 'ts', 'cap': 20000},
+    {'table': 'paper_quote_audit', 'mode': 'window',
+     'col': 'observed_at', 'bound': 'ts', 'cap': 10000},
+    {'table': 'paper_data_audit', 'mode': 'window', 'col': 'bar_date',
+     'bound': 'date', 'cap': 20000},
+    {'table': 'paper_meta', 'mode': 'small', 'cap': 1000},
+    {'table': 'paper_charge_policies', 'mode': 'small', 'cap': 100},
+    {'table': 'paper_fill_costs', 'mode': 'window', 'col': 'day',
+     'bound': 'date', 'cap': 20000},
+    {'table': 'paper_dp_debits', 'mode': 'window', 'col': 'day',
+     'bound': 'date', 'cap': 5000},
+    {'table': 'paper_entry_cohorts', 'mode': 'window',
+     'col': 'entry_at', 'bound': 'ts', 'cap': 20000},
+    {'table': 'paper_scan_batches', 'mode': 'window', 'col': 'bar_date',
+     'bound': 'date', 'cap': 5000},
+    {'table': 'paper_qualifier_states', 'mode': 'window',
+     'col': 'bar_date', 'bound': 'date', 'cap': 20000},
+    {'table': 'paper_monitor_health', 'mode': 'skip',
+     'reason': 'process heartbeat state of this machine; recreated'
+               ' by the monitor on the target'},
+    {'table': 'paper_eod', 'mode': 'window', 'col': 'day',
+     'bound': 'date', 'cap': 5000},
+    {'table': 'paper_prefilter_policies', 'mode': 'small', 'cap': 100},
+    {'table': 'paper_prefilter_states', 'mode': 'window',
+     'col': 'bar_date', 'bound': 'date', 'cap': 20000},
+    {'table': 'paper_entry_gate_proofs', 'mode': 'window',
+     'col': 'bar_date', 'bound': 'date', 'cap': 20000},
+    {'table': 'paper_history_gap_checks', 'mode': 'window',
+     'col': 'trade_date', 'bound': 'date', 'cap': 20000},
+    {'table': 'paper_input_policies', 'mode': 'small', 'cap': 100},
+    {'table': 'paper_input_evidence', 'mode': 'small', 'cap': 100},
+    {'table': 'paper_entry_input_proofs', 'mode': 'window',
+     'col': 'bar_date', 'bound': 'date', 'cap': 20000},
+    {'table': 'paper_events', 'mode': 'window', 'col': 'session_day',
+     'bound': 'date', 'cap': 20000},
+    {'table': 'paper_guardian_health', 'mode': 'skip',
+     'reason': 'guardian heartbeat state of this machine; recreated'
+               ' on the target'},
+    {'table': 'paper_decisions', 'mode': 'window',
+     'col': 'recorded_at', 'bound': 'ts', 'cap': 50000,
+     'note': 'hash-chained: a cap hit breaks the chain on the target'
+             ' until the Jan 1 full copy, so the cap is set high and'
+             ' a hit exits 3'},
+    {'table': 'paper_shadow_positions', 'mode': 'window',
+     'col': 'updated_at', 'bound': 'ts', 'cap': 5000},
+    {'table': 'paper_shadow_costs', 'mode': 'window', 'col': 'filled_at',
+     'bound': 'ts', 'cap': 20000},
+    {'table': 'paper_shadow_signals', 'mode': 'window',
+     'col': 'created_at', 'bound': 'ts', 'cap': 20000,
+     'extra_or': 'id IN (SELECT signal_id FROM paper_shadow_costs'
+                 ' WHERE filled_at >= ?)',
+     'note': 'shadow status changes land with the shadow fill'},
+    {'table': 'paper_untradeable_flags', 'mode': 'window',
+     'col': 'last_evaluated_session', 'bound': 'date', 'cap': 5000},
+    {'table': 'paper_sector_cap_skips', 'mode': 'window',
+     'col': 'bar_date', 'bound': 'date', 'cap': 20000},
+    {'table': 'paper_top_picks', 'mode': 'window', 'col': 'bar_date',
+     'bound': 'date', 'cap': 5000},
+    {'table': 'paper_price_bands', 'mode': 'window',
+     'col': 'trade_date', 'bound': 'date', 'cap': 20000},
+    {'table': 'paper_upper_circuit_blocks', 'mode': 'window',
+     'col': 'trade_date', 'bound': 'date', 'cap': 5000},
+    {'table': 'paper_circuit_locks', 'mode': 'window',
+     'col': 'trade_date', 'bound': 'date', 'cap': 5000},
+    {'table': 'paper_corporate_actions', 'mode': 'window',
+     'col': 'ex_date', 'bound': 'date', 'cap': 5000},
+    {'table': 'paper_state_scales', 'mode': 'window', 'col': 'ex_date',
+     'bound': 'date', 'cap': 5000},
+    {'table': 'paper_cash_credits', 'mode': 'window', 'col': 'ex_date',
+     'bound': 'date', 'cap': 5000},
+    {'table': 'paper_indicator_state', 'mode': 'window',
+     'col': 'updated_at', 'bound': 'ts', 'cap': 20000},
+    {'table': 'paper_manual_reviews', 'mode': 'window', 'col': 'ex_date',
+     'bound': 'date', 'cap': 5000},
+    {'table': 'paper_equity_closes', 'mode': 'window', 'col': 'day',
+     'bound': 'date', 'cap': 5000},
+    {'table': 'paper_closed_trades', 'mode': 'window',
+     'col': 'closed_at', 'bound': 'ts', 'cap': 20000},
+    {'table': 'paper_pause_state', 'mode': 'window',
+     'col': 'updated_at', 'bound': 'ts', 'cap': 1000},
+    {'table': 'paper_pause_overrides', 'mode': 'window',
+     'col': 'recorded_at', 'bound': 'ts', 'cap': 5000},
+    # -- support agent
+    {'table': 'support_findings', 'mode': 'window',
+     'col': 'session_day', 'bound': 'date', 'cap': 20000},
+    {'table': 'support_checkpoints', 'mode': 'window',
+     'col': 'updated_at', 'bound': 'ts', 'cap': 1000},
+    # -- shared market data
+    {'table': 'daily_prefilter_universe', 'mode': 'window',
+     'col': 'trade_date', 'bound': 'date', 'cap': 20000},
+    {'table': 'bhavcopy_series_archive', 'mode': 'window',
+     'col': 'recorded_at', 'bound': 'ts', 'cap': 50000,
+     'note': 'window is on recorded_at, not trade_date: the backfill'
+             ' fills OLD dates, so only recorded_at catches newly'
+             ' filled dates whenever they land'},
+    {'table': 'daily_ohlcv', 'mode': 'window', 'col': 'trade_date',
+     'bound': 'date', 'cap': 20000},
+    # -- adaptive engine (shadow only)
+    {'table': 'adaptive_tracks', 'mode': 'window', 'col': 'updated_at',
+     'bound': 'ts', 'cap': 5000},
+    {'table': 'adaptive_spawns', 'mode': 'window', 'col': 'spawned_at',
+     'bound': 'ts', 'cap': 20000,
+     'extra_or': '(decided_at IS NOT NULL AND decided_at >= ?)',
+     'note': 'a spawn decided later in the window is copied too'},
+    {'table': 'adaptive_daily_returns', 'mode': 'window',
+     'col': 'trade_date', 'bound': 'date', 'cap': 20000},
+    {'table': 'adaptive_gate_evaluations', 'mode': 'window',
+     'col': 'decision_day', 'bound': 'date', 'cap': 20000},
+    {'table': 'adaptive_calibration_runs', 'mode': 'window',
+     'col': 'recorded_at', 'bound': 'ts', 'cap': 20000},
+    {'table': 'adaptive_holdout_vault', 'mode': 'window',
+     'col': 'updated_at', 'bound': 'ts', 'cap': 5000},
+    {'table': 'adaptive_probation', 'mode': 'window',
+     'col': 'updated_at', 'bound': 'ts', 'cap': 5000},
+    {'table': 'adaptive_decision_logs', 'mode': 'window',
+     'col': 'recorded_at', 'bound': 'ts', 'cap': 20000},
+    {'table': 'paper_outages', 'mode': 'window', 'col': 'session_day',
+     'bound': 'date', 'cap': 5000},
+    # -- scheduler / runner state (rows, not live state)
+    {'table': 'paper_job_runs', 'mode': 'window', 'col': 'session_day',
+     'bound': 'date', 'cap': 20000},
+    {'table': 'render_job_runs', 'mode': 'window', 'col': 'trade_date',
+     'bound': 'date', 'cap': 20000},
+    {'table': 'paper_runner_lease', 'mode': 'skip',
+     'reason': 'writer-lease state is per-database; the target'
+               ' acquires its own lease when it becomes live'},
+    {'table': 'paper_runtime_kv', 'mode': 'skip',
+     'reason': 'per-database runtime state (read-budget counters,'
+               ' active-runner flag); copying it would corrupt the'
+               ' target\'s own counters'},
+]
+
+
+def _validate_plan():
+    """Fail fast on a malformed plan entry (bad name, mode or cap)."""
+    for entry in _TABLE_PLAN:
+        table = entry.get('table') or ''
+        if not _NAME_RE.match(table):
+            raise ValueError('bad table name in sync plan: %r' % (table,))
+        if entry.get('mode') not in ('window', 'small', 'skip'):
+            raise ValueError('bad mode for %s' % table)
+        if entry.get('mode') in ('window', 'small'):
+            if not isinstance(entry.get('cap'), int) or entry['cap'] < 1:
+                raise ValueError('bad cap for %s' % table)
+            if entry['mode'] == 'window':
+                if not _NAME_RE.match(entry.get('col') or ''):
+                    raise ValueError('bad date column for %s' % table)
+                if entry.get('bound') not in ('date', 'ts'):
+                    raise ValueError('bad bound kind for %s' % table)
+
+
+_validate_plan()
+PLAN = {e['table']: e for e in _TABLE_PLAN}
+
+
+def window_bounds(now, window_days=WINDOW_DAYS):
+    """(date bound, timestamp bound) for `now`: the start of the
+    window, `window_days` days back. Date columns compare against the
+    date; timestamp columns against midnight at the window start.
+    Both are plain ISO strings, so lexicographic >= is correct."""
+    start = (now.astimezone(IST).date()
+             - timedelta(days=window_days))
+    return start.isoformat(), start.isoformat() + 'T00:00:00'
+
+
+def in_market_hours(now):
+    """True when `now` (IST) is inside 09:15-15:30 -- the sync must
+    never run then."""
+    t = now.astimezone(IST).time()
+    return MARKET_OPEN <= t < MARKET_CLOSE
+
+
+# -- stores ---------------------------------------------------------------
+# A source store needs .query(sql, args) -> [dict]; a target store
+# needs only .batch(statements). run_sync never calls .query on a
+# target, so the target's read quota is never touched -- and a target
+# that offers only .batch still works.
+
+
+class TursoError(RuntimeError):
+    """A Turso call failed; the message is the sanitised code only."""
+
+
+def _run_node(root, payload, env, timeout_s):
+    """One `node db.mjs` call (the engine's existing per-call path):
+    the request JSON on stdin, the response JSON on stdout. Raises
+    TursoError with the sanitised code from db.mjs, never raw output
+    (which could carry connection detail)."""
+    proc = subprocess.run(
+        ['node', 'db.mjs'], input=json.dumps(payload), text=True,
+        capture_output=True, cwd=str(root), env=env,
+        timeout=timeout_s)
+    if proc.returncode != 0:
+        code = 'turso_operation_failed'
+        try:
+            err = json.loads((proc.stderr or '').strip()
+                             .splitlines()[-1])
+            if isinstance(err, dict) and err.get('code'):
+                code = str(err['code'])
+        except Exception:
+            pass
+        raise TursoError(code)
+    try:
+        return json.loads(proc.stdout)
+    except Exception:
+        raise TursoError('turso_bad_response')
+
+
+class TursoStore:
+    """One Turso database through `node db.mjs`.
+
+    Source use: default env (the app's TURSO_*). Target use: pass
+    `env_overrides` with the target URL/token; the child env then
+    also points PAPER_ENV_FILE at a path that cannot exist, so the
+    box .env file can never redirect the target client at the live
+    DB. The constructor fails closed when the target URL is the
+    archive DB, or identical to the source URL.
+    """
+
+    def __init__(self, root=None, env_overrides=None, source_url=None,
+                 runner=None):
+        self.root = Path(root or Path(__file__).resolve().parent)
+        self.env_overrides = dict(env_overrides or {})
+        self._runner = runner or _run_node
+        if env_overrides:
+            url = self.env_overrides.get('TURSO_DATABASE_URL') or ''
+            if ARCHIVE_HOST_MARKER in url:
+                raise ValueError(
+                    'sync target must never be the archive DB')
+            if source_url and url == source_url:
+                raise ValueError(
+                    'sync target must not be the source DB')
+
+    def _env(self):
+        env = dict(os.environ)
+        env.update(self.env_overrides)
+        if self.env_overrides:
+            if Path(_TARGET_ENV_FILE).exists():
+                raise ValueError(
+                    'sync target env file unexpectedly exists')
+            env['PAPER_ENV_FILE'] = _TARGET_ENV_FILE
+        return env
+
+    def query(self, sql, args=()):
+        out = self._runner(
+            self.root, {'action': 'query', 'sql': sql,
+                        'args': list(args)},
+            self._env(), timeout_s=120)
+        if not isinstance(out, list):
+            raise TursoError('turso_bad_response')
+        return out
+
+    def batch(self, statements):
+        """statements: [{'sql': ..., 'args': [...]}]. One node call
+        per batch; db.mjs runs it as a single write transaction."""
+        if not statements:
+            return
+        self._runner(
+            self.root, {'action': 'batch', 'statements': statements},
+            self._env(), timeout_s=300)
+
+
+class WriteOnlyStore:
+    """A target store that only exposes .batch: run_sync physically
+    cannot SELECT from the target through this view."""
+
+    def __init__(self, store):
+        self._store = store
+
+    def batch(self, statements):
+        return self._store.batch(statements)
+
+
+# -- core -----------------------------------------------------------------
+
+def _read_sql(entry, bound):
+    """The SELECT for one planned table: window (or whole-table for
+    'small'), fetching cap+1 rows so a cap hit is visible."""
+    table = entry['table']
+    cap = entry['cap']
+    if entry['mode'] == 'small':
+        return ('SELECT * FROM %s LIMIT ?' % table, (cap + 1,))
+    where = '%s >= ?' % entry['col']
+    args = [bound]
+    if entry.get('extra_or'):
+        where += ' OR (%s)' % entry['extra_or']
+        args += [bound] * entry['extra_or'].count('?')
+    return ('SELECT * FROM %s WHERE %s ORDER BY %s LIMIT ?'
+            % (table, where, entry['col']),
+            tuple(args + [cap + 1]))
+
+
+def _upsert_sql(table, columns):
+    """INSERT OR REPLACE with one multi-row VALUES list; the caller
+    fills in the placeholders per chunk. Columns come from the source
+    rows themselves, so the plan never hard-codes a column list that
+    can drift from the schema."""
+    cols = ', '.join(columns)
+    return 'INSERT OR REPLACE INTO %s(%s) VALUES ' % (table, cols)
+
+
+def _chunked_upserts(table, rows, remaining):
+    """(statements, written) for `rows`, truncated to `remaining`
+    (the total-cap budget left). One statement per BATCH_ROWS rows."""
+    rows = rows[:remaining]
+    if not rows:
+        return [], 0
+    columns = list(rows[0].keys())
+    base = _upsert_sql(table, columns)
+    statements = []
+    for i in range(0, len(rows), BATCH_ROWS):
+        chunk = rows[i:i + BATCH_ROWS]
+        placeholders = ', '.join(
+            '(%s)' % ', '.join('?' * len(columns)) for _ in chunk)
+        args = []
+        for row in chunk:
+            args.extend(row[c] for c in columns)
+        statements.append({'sql': base + placeholders, 'args': args})
+    return statements, len(rows)
+
+
+def discover_source_tables(source):
+    """Table names on the source (read-only), minus sqlite internals."""
+    rows = source.query(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+        " AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    return [r['name'] for r in rows if isinstance(r.get('name'), str)]
+
+
+def sync_target(source, target, now, window_days=WINDOW_DAYS,
+                dry_run=True, total_cap=TOTAL_ROW_CAP):
+    """Mirror the window from `source` into one `target`
+    (a WriteOnlyStore). Returns the per-target report dict. Never
+    raises for a single table: a failed table is recorded and the
+    run continues, so one bad table cannot block the other 60."""
+    date_bound, ts_bound = window_bounds(now, window_days)
+    tables = {}
+    written_total = 0
+    capped = []
+    failed = []
+    total_cap_hit = False
+    try:
+        source_tables = set(discover_source_tables(source))
+    except Exception as ex:  # noqa: BLE001 - a dead source fails all
+        return {'status': 'failed', 'error': type(ex).__name__,
+                'tables': {}, 'read': 0, 'written': 0, 'skipped': 0,
+                'capped': [], 'failed': ['<source tables>']}
+    for entry in _TABLE_PLAN:
+        table = entry['table']
+        if total_cap_hit:
+            tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
+                             'reason': 'total cap reached'}
+            continue
+        if entry['mode'] == 'skip':
+            tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
+                             'reason': entry['reason']}
+            continue
+        if table not in source_tables:
+            tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
+                             'reason': 'table missing on source'}
+            failed.append(table)
+            continue
+        bound = (date_bound if entry.get('bound') == 'date'
+                 else ts_bound)
+        sql, args = _read_sql(entry, bound)
+        try:
+            rows = source.query(sql, args)
+        except Exception as ex:  # noqa: BLE001 - per-table, continue
+            tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
+                             'reason': 'read failed: %s'
+                             % type(ex).__name__}
+            failed.append(table)
+            continue
+        cap = entry['cap']
+        fetched = len(rows)
+        hit_cap = fetched > cap
+        rows = rows[:cap]
+        # Fetched cap+1 at most, so a cap hit means at least one row
+        # beyond the cap (the true total is unknown).
+        skipped = (fetched - cap) if hit_cap else 0
+        if hit_cap:
+            capped.append(table)
+        remaining = total_cap - written_total
+        if remaining <= 0:
+            total_cap_hit = True
+            tables[table] = {'read': fetched, 'written': 0,
+                             'skipped': len(rows) + skipped,
+                             'reason': 'total cap reached'}
+            continue
+        statements, n = _chunked_upserts(table, rows, remaining)
+        skipped += len(rows) - n  # truncated by the total cap
+        wrote = 0
+        write_error = None
+        if statements and not dry_run:
+            try:
+                target.batch(statements)
+                wrote = n
+            except Exception as ex:  # noqa: BLE001 - per-table
+                write_error = type(ex).__name__
+        if write_error is not None:
+            tables[table] = {'read': fetched, 'written': 0,
+                             'skipped': len(rows) + skipped,
+                             'reason': 'write failed: %s' % write_error}
+            failed.append(table)
+            continue
+        if len(rows) > n:  # truncated by the total cap
+            total_cap_hit = True
+        # Dry-run counts what WOULD be written against the same
+        # total cap, so a dry-run reports a total-cap hit too.
+        written_total += n if dry_run else wrote
+        tables[table] = {
+            'read': fetched,
+            'written': wrote,
+            'skipped': skipped,
+            'capped': hit_cap,
+            'would_write': n if dry_run else 0}
+    for table in sorted(source_tables - set(PLAN)):
+        tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
+                         'reason': 'not in table plan -- add an'
+                         ' explicit entry before copying'}
+    read = sum(t['read'] for t in tables.values())
+    written = sum(t['written'] for t in tables.values())
+    status = 'ok'
+    if failed or capped or total_cap_hit:
+        status = 'partial'
+    if dry_run and status == 'ok':
+        status = 'dry_run'
+    return {'status': status, 'tables': tables, 'read': read,
+            'written': written,
+            'skipped': sum(t['skipped'] for t in tables.values()),
+            'capped': capped, 'failed': failed,
+            'total_cap_hit': total_cap_hit}
+
+
+def target_configs(env=None):
+    """Configured targets from the env: DB1 first, DB3 (when VVS
+    introduces it) second. A target counts only when BOTH its URL
+    and its token are set; a half-set pair is reported, not used."""
+    env = os.environ if env is None else env
+    targets = []
+    half = []
+    for name, url_env, token_env in (
+            ('db1', TARGET_URL_ENV, TARGET_TOKEN_ENV),
+            ('db3', TARGET2_URL_ENV, TARGET2_TOKEN_ENV)):
+        url = (env.get(url_env) or '').strip()
+        token = (env.get(token_env) or '').strip()
+        if url and token:
+            targets.append({'name': name, 'url': url, 'token': token})
+        elif url or token:
+            half.append(name)
+    return targets, half
+
+
+def run_sync(now=None, window_days=WINDOW_DAYS, dry_run=True,
+             source=None, targets=None, env=None):
+    """Run the sync for every configured target.
+
+    `source` / `targets` are injectable stores (tests pass SQLite
+    fakes); otherwise TursoStores are built from the env. Returns
+    (report dict, exit code). Never writes the source. The report
+    carries no credential: target configs are named, never echoed.
+    """
+    now = (now or datetime.now(IST)).astimezone(IST)
+    if not WINDOW_DAYS_MIN <= window_days <= WINDOW_DAYS_MAX:
+        return ({'status': 'failed',
+                 'error': 'window_days out of range',
+                 'window_days': window_days}, 1)
+    if in_market_hours(now):
+        return ({'status': 'market_hours_refused',
+                 'at_IST': now.isoformat(),
+                 'window': '09:15-15:30 IST',
+                 'window_days': window_days}, 2)
+    date_bound, ts_bound = window_bounds(now, window_days)
+    configs, half = target_configs(env)
+    if not configs:
+        return ({'status': 'target_not_configured',
+                 'note': 'set %s and %s on Render to enable the sync'
+                         % (TARGET_URL_ENV, TARGET_TOKEN_ENV),
+                 'half_configured': half,
+                 'window_days': window_days,
+                 'window_start': date_bound}, 0)
+    if source is None:
+        source_url = (env or os.environ).get('TURSO_DATABASE_URL', '')
+        if ARCHIVE_HOST_MARKER in (source_url or ''):
+            return ({'status': 'failed',
+                     'error': 'source must never be the archive DB'},
+                    1)
+        source = TursoStore()
+    if targets is None:
+        source_url = (env or os.environ).get('TURSO_DATABASE_URL', '')
+        targets = []
+        for cfg in configs:
+            try:
+                store = TursoStore(env_overrides={
+                    'TURSO_DATABASE_URL': cfg['url'],
+                    'TURSO_AUTH_TOKEN': cfg['token']},
+                    source_url=source_url)
+            except ValueError as ex:
+                return ({'status': 'failed', 'error': str(ex),
+                         'target': cfg['name']}, 1)
+            targets.append((cfg['name'], WriteOnlyStore(store)))
+    else:
+        targets = [(name, WriteOnlyStore(t))
+                   for name, t in targets]
+    reports = {}
+    worst = 0
+    for name, target in targets:
+        rep = sync_target(source, target, now, window_days, dry_run)
+        reports[name] = rep
+        if rep['status'] == 'failed':
+            worst = max(worst, 1)
+        elif rep['status'] == 'partial':
+            worst = max(worst, 3)
+    status = ('partial' if worst == 3 else
+              ('failed' if worst == 1 else
+               ('dry_run' if dry_run else 'ok')))
+    return ({'status': status, 'window_days': window_days,
+             'window_start': date_bound,
+             'window_start_ts': ts_bound,
+             'dry_run': dry_run, 'targets': reports,
+             'half_configured': half}, worst)
+
+
+# -- CLI ------------------------------------------------------------------
+
+def run_cli(argv=None, env=None, now=None, source=None, targets=None):
+    """`engine.py db-sync` entry point. Returns (report, exit code);
+    the caller prints the report JSON and exits with the code."""
+    import argparse
+    parser = argparse.ArgumentParser(
+        description='Daily DB sync (DB2 -> DB1): dry-run by default.')
+    parser.add_argument('--live', action='store_true',
+                        help='actually write to the target DB')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='read only, report what would be copied')
+    parser.add_argument('--window-days', type=int,
+                        default=WINDOW_DAYS)
+    args = parser.parse_args(argv)
+    env = os.environ if env is None else env
+    live = (args.live or (env.get(LIVE_ENV) or '') == '1') \
+        and not args.dry_run
+    try:
+        return run_sync(now=now, window_days=args.window_days,
+                        dry_run=not live, source=source,
+                        targets=targets, env=env)
+    except Exception as ex:  # noqa: BLE001 - CLI fails closed
+        return ({'status': 'failed', 'error': type(ex).__name__}, 1)
+
+
+if __name__ == '__main__':
+    report, code = run_cli(argv=sys.argv[1:])
+    print(json.dumps(report))
+    sys.exit(code)

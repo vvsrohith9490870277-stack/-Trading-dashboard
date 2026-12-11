@@ -1533,7 +1533,7 @@ def migrate(db):
  # startup, so a deployed C6 gets its table even before any
  # untradeable.ensure() call in that process. Idempotent.
  db.batch([(ut.SCHEMA,())])
-SUPERVISION_COMMANDS = ('worker', 'ensure-monitor', 'health', 'preflight', 'ensure-session', 'guardian', 'replay-audit', 'export-logs', 'support', 'sessiond', 'ensure-sessiond', 'record-outages', 'adaptive-eod', 'retention')
+SUPERVISION_COMMANDS = ('worker', 'ensure-monitor', 'health', 'preflight', 'ensure-session', 'guardian', 'replay-audit', 'export-logs', 'support', 'sessiond', 'ensure-sessiond', 'record-outages', 'adaptive-eod', 'retention', 'db-sync')
 # The engine worker exits with this code when it stopped for auth
 # (paused_auth), so the supervisor can tell an auth loop from any
 # other exit; every other worker status exits 0 exactly as before.
@@ -1569,7 +1569,7 @@ MUTATING_COMMANDS = ('worker', 'scan', 'bootstrap', 'eod', 'revalue-eod',
                      'sync-history', 'monitor-once', 'repair-history',
                      'weekly', 'sessiond', 'guardian', 'ensure-monitor',
                      'ensure-session', 'ensure-sessiond', 'adaptive-eod',
-                     'retention')
+                     'retention', 'db-sync')
 
 def runner_guard(command):
  """Refuse a mutating command when another runner is active (Task 4).
@@ -1673,10 +1673,18 @@ def adaptive_eod_cli(session_day=None):
 
 def main():
  parser=argparse.ArgumentParser(description='Paper-only Fyers-data/Turso-ledger engine; never broker orders.')
- parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
+ parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention','db-sync']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--live',action='store_true',help='db-sync only: actually write to the sync target DB (default is dry-run)');parser.add_argument('--window-days',type=int,default=3,help='db-sync only: how many days back to copy (1-7, default 3)');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
  if not 1<=args.max_history_requests<=1100 or not 1<=args.max_history_seconds<=1080:parser.error('historical repair budget outside safe bounds')
  # retention --dry-run only reads, so the runner guard treats it as read-only.
- guard = runner_guard('retention-dry-run' if args.command=='retention' and args.dry_run else args.command)
+ # db-sync is the same: a dry run only reads the source, so the guard
+ # treats it as read-only; a live run is guarded like any mutating job.
+ _db_sync_live = (args.live or os.environ.get('DAILY_DB_SYNC_LIVE') == '1') and not args.dry_run
+ _guard_command = args.command
+ if args.command == 'retention' and args.dry_run:
+  _guard_command = 'retention-dry-run'
+ elif args.command == 'db-sync' and not _db_sync_live:
+  _guard_command = 'db-sync-dry-run'
+ guard = runner_guard(_guard_command)
  if guard is not None:
   print(js(guard));sys.exit(3)
  if args.command in SUPERVISION_COMMANDS:
@@ -1697,6 +1705,19 @@ def main():
     # Item 8 (Turso read budget): weekly, after hours, paper_v2 only; archive before delete.
     import retention as rt
     with al.scope(e,db,args.command):print(js(rt.run_cli(e,db,dry_run=args.dry_run,ignore_weekly=args.ignore_weekly)))
+   elif args.command=='db-sync':
+    # Daily DB sync (live DB -> DB1): dry-run by default; live only
+    # with --live or DAILY_DB_SYNC_LIVE=1. It never writes the source
+    # DB and never reads the target; see daily_db_sync.py. The db
+    # handle above is the source DB, opened read-only by this job.
+    import daily_db_sync as dds
+    _sync_argv = ['--window-days', str(args.window_days)]
+    if _db_sync_live:
+     _sync_argv.append('--live')
+    report, code = dds.run_cli(argv=_sync_argv, env=os.environ)
+    print(js(report))
+    if code:
+     sys.exit(code)
    elif args.command=='adaptive-eod':
     report, code = adaptive_eod_cli(args.session)
     print(js(report))
