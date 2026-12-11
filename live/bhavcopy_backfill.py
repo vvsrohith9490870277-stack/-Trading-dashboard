@@ -24,11 +24,20 @@ Usage:
   bhavcopy_backfill.py --from YYYY-MM-DD --to YYYY-MM-DD --offline-dir DIR --no-ingest
   bhavcopy_backfill.py --from YYYY-MM-DD --to YYYY-MM-DD --db turso
 
-Exit code is 2 when the run finishes with coverage below
-archive_min_coverage (a resume loop must retry, not stop), and 0 when
-coverage meets the requirement or nothing was requested (no dates
-missing under --retry-missing). The printed JSON result carries the
-same decision in 'exit_code'.
+Exit codes (the printed JSON result carries the same decision in
+'exit_code', plus 'exit_reason'):
+  0 = complete (coverage meets archive_min_coverage) or nothing was
+      requested (no dates missing under --retry-missing).
+  2 = incomplete: the run finished the requested days below coverage
+      (a resume loop retries soon).
+  3 = aborted on consecutive fetch failures (e.g. NSE 403 on every
+      request): the loop must back off (30-60 min) with a max-attempts
+      cap per night, not retry at once.
+  4 = stopped by the stop file: a human stopped the run; the loop
+      stops at once, no retry. (0 would also stop a loop, but it
+      would falsely report completion.)
+The resume loop script itself is not in this repo; it must log each
+exit code and cap attempts per night.
 """
 import argparse, csv, io, json, os, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request, zipfile
 from datetime import date, datetime, timedelta
@@ -748,11 +757,30 @@ def main(argv=None):
     coverage = len(ingested) / len(days) if days else 0
     # False completion (2026-12-09 20:48 IST): a run that ingested 0 of
     # 541 dates exited 0, so the resume loop printed "backfill completed"
-    # and stopped. Exit 2 when the run did not cover the required share
-    # of the dates it was asked for, so the loop retries instead. No
-    # days asked for (nothing missing under --retry-missing, or an empty
-    # range) means done: exit 0, never 2.
-    exit_code = 0 if (not days or coverage >= AP['archive_min_coverage']) else 2
+    # and stopped. Distinct exit codes so the loop can tell the cases
+    # apart instead of retrying forever (Grok review 2026-12-10 2.5):
+    #   0 complete (coverage met) or nothing requested (no days under
+    #     --retry-missing, or an empty range) — done, never retry.
+    #   2 incomplete — the run finished below coverage: retry soon.
+    #   3 aborted on consecutive fetch failures (e.g. NSE 403 on every
+    #     request): back off 30-60 min, max attempts per night.
+    #   4 stopped by the stop file: a human stopped the run; stop the
+    #     loop at once, no retry. (0 would also stop a loop, but it
+    #     would falsely report completion.)
+    # Completion is checked first: a run that already met coverage
+    # before it was aborted or stopped is done, not a failure.
+    stopped = any(x.get('status') == 'stopped_by_stop_file' for x in out)
+    aborted = any(x.get('status') == 'aborted_consecutive_failures' for x in out)
+    if not days:
+        exit_code, exit_reason = 0, 'nothing_requested'
+    elif coverage >= AP['archive_min_coverage']:
+        exit_code, exit_reason = 0, 'complete'
+    elif stopped:
+        exit_code, exit_reason = 4, 'stopped_by_stop_file'
+    elif aborted:
+        exit_code, exit_reason = 3, 'aborted_consecutive_failures'
+    else:
+        exit_code, exit_reason = 2, 'incomplete'
     result = {
         'days_requested': len(days),
         'ingested_days': len([x for x in out if x.get('status') == 'ingested']),
@@ -760,6 +788,7 @@ def main(argv=None):
         'coverage': coverage,
         'required': AP['archive_min_coverage'],
         'exit_code': exit_code,
+        'exit_reason': exit_reason,
         'retry_missing': bool(a.retry_missing),
         'skipped_known_no_session': skipped_known,
         'probe': probe,

@@ -386,6 +386,16 @@ def eod_catch_up(frm=None, to=None, force=False, ro=None, eod_fn=None, marked_da
     return out
 
 
+# bhavcopy_backfill exit codes: 0 complete, 2 incomplete (retry),
+# 3 aborted on consecutive fetch failures (back off), 4 stopped by
+# stop file (stop). For 2/3/4 the script still prints its JSON result,
+# so keep it instead of dropping it as REFUSED_OR_FAILED (before, a
+# partial run returned OK + result; dropping it hid the coverage and
+# detail from the caller). Any other nonzero code is still
+# REFUSED_OR_FAILED, and rc 0 keeps the strict parse as before.
+_BACKFILL_RC_STATUS = {2: 'INCOMPLETE', 3: 'ABORTED', 4: 'STOPPED'}
+
+
 def backfill(frm, to, retry_missing=False):
     """P1 minimal (UDiFF era). Guards live in bhavcopy_backfill.py; runs in a scrubbed env (no credentials needed)."""
     env = ag.scrubbed_env(); env['PYTHONPATH'] = str(LIB)
@@ -394,10 +404,16 @@ def backfill(frm, to, retry_missing=False):
         args.append('--retry-missing')
     p = subprocess.run(args, env=env, capture_output=True, text=True)
     out = {'phase': 'backfill', 'from': frm, 'to': to, 'exit_code': p.returncode}
-    if p.returncode:
-        out['status'] = 'REFUSED_OR_FAILED'; out['stderr_tail'] = p.stderr.strip().splitlines()[-3:]
-    else:
+    if p.returncode == 0:
         out['status'] = 'OK'; out['result'] = json.loads(p.stdout)
+    elif p.returncode in _BACKFILL_RC_STATUS:
+        out['status'] = _BACKFILL_RC_STATUS[p.returncode]
+        try:
+            out['result'] = json.loads(p.stdout)
+        except ValueError:
+            out['stderr_tail'] = p.stderr.strip().splitlines()[-3:]
+    else:
+        out['status'] = 'REFUSED_OR_FAILED'; out['stderr_tail'] = p.stderr.strip().splitlines()[-3:]
     return out
 
 
