@@ -774,4 +774,35 @@ class PaperTests(unittest.TestCase):
   self.assertEqual(buys[0][2],'SLEEVE_SLOT_FULL')
   self.assertFalse(buys[0][3])
   self.assertEqual(len([p for p in self.db.positions() if p['strategy']==1]),9)
+ def test_monitor_does_not_retry_a_full_sleeve_across_polls(self):
+  # PDSL-EQ on 2026-12-09: a sleeve-full BUY was retried (and logged) on
+  # every poll, ~every 30 s, 189 times. Once a sleeve is full, the signal
+  # must hit _note_full_sleeve (one SKIP decision per signal per day)
+  # instead of fill() again -- until a slot frees up.
+  symbols=['360ONE-EQ','3MINDIA-EQ','ABB-EQ','ACC-EQ','AGI-EQ','AIAENG-EQ','APLAPOLLO-EQ','ASKAUTOLTD-EQ','AUBANK-EQ']
+  for sym in symbols:self.assertTrue(e.fill(self.db,self.signal(symbol=sym,strategy=1),self.quote(),T)['filled'])
+  blocked=self.signal(symbol='PDSL-EQ',strategy=1)
+  calls=[];orig=e.fill
+  def wrapped(db,s,q,t):
+   r=orig(db,s,q,t);calls.append((s.get('side'),s['symbol'],r.get('reason'),bool(r.get('filled'))));return r
+  e.fill=wrapped
+  try:
+   class Feed:
+    def quotes(_,requested):return {sym:{'symbol':sym,'price':100,'quote_at':T.isoformat(),'provider_status':'ok'} for sym in requested}
+   e.monitor(self.db,Feed())
+   e.monitor(self.db,Feed())
+   e.monitor(self.db,Feed())
+  finally:e.fill=orig
+  buys=[c for c in calls if c[0]!='SELL']
+  # Only the first poll's attempt reaches fill(); the later polls skip
+  # the blocked signal via _note_full_sleeve instead of retrying it.
+  self.assertEqual(len(buys),1)
+  self.assertEqual(buys[0][2],'SLEEVE_SLOT_FULL')
+  self.assertFalse(buys[0][3])
+  # Exactly two SKIP decisions, and no more on later polls: one from the
+  # first fill attempt (db.mjs writes it), one from the first
+  # _note_full_sleeve note. _FULL_NOTED dedupes the note after that.
+  rows=self.db.query("SELECT decision_type,cause FROM paper_decisions WHERE namespace=? AND correlation_id=?",(e.NS,blocked['id']))
+  self.assertEqual([(r['decision_type'],r['cause']) for r in rows],[('SKIP','SLEEVE_SLOT_FULL'),('SKIP','SLEEVE_SLOT_FULL')])
+  self.assertEqual(self.db.query('SELECT status FROM paper_signals WHERE namespace=? AND id=?',(e.NS,blocked['id']))[0]['status'],'pending')
 if __name__=='__main__':unittest.main(verbosity=2)
