@@ -185,7 +185,7 @@ export function Results2Week({refreshKey}) {
     const c = new AbortController();
     setData(null);
     setError('');
-    fetch('/api/dashboard?view=results-2week&refresh=1', {signal: c.signal, cache: 'no-store'})
+    fetch('/api/dashboard?view=results-2week', {signal: c.signal})
       .then(async r => { if (!r.ok) throw new Error('Results could not be loaded.'); return r.json(); })
       .then(d => { setData(d); setError(''); })
       .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
@@ -198,7 +198,7 @@ export function Results2Week({refreshKey}) {
   const rows = data.rows ?? [];
   const pnlClass = v => v === null ? 'muted' : v > 0 ? 'profit' : v < 0 ? 'loss' : 'flat';
   return <div className="results-2week">
-    <div className="calm-heading"><div><span className="eyebrow">RESULTS · LAST 14 DAYS</span><h2>Results — {data.window?.title ?? 'last 14 days'}</h2><p>Every paper trade filled in this window, plus trades opened earlier that closed inside it. Best first, so you can compare all the stocks at a glance.</p></div>{data.window && <Badge>{data.window.start} to {data.window.end}</Badge>}</div>
+    <div className="calm-heading"><div><span className="eyebrow">RESULTS · LAST 14 DAYS</span><h2>Results — {data.window?.title ?? 'last 14 days'}</h2><p>Every paper trade filled in this window, plus trades opened earlier that closed inside it. Best first, so you can compare all the stocks at a glance. Positions opened before this window and still open are not included.</p></div>{data.window && <Badge>{data.window.start} to {data.window.end}</Badge>}</div>
     <div className="results-summary">
       <div><span>Total P&amp;L</span><strong className={pnlClass(s.total_pnl)}>{signedMoney(s.total_pnl)}</strong><p>{s.fills ?? 0} trades · {s.closed ?? 0} closed · {s.open ?? 0} open</p></div>
       <div><span>Closed-trade win rate</span><strong>{s.win_rate === null || s.win_rate === undefined ? 'Not yet' : `${number(s.win_rate * 100, 0)}%`}</strong><p>{s.wins ?? 0} wins · {s.losses ?? 0} losses, closed trades only</p></div>

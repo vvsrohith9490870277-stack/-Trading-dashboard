@@ -327,14 +327,44 @@ async function readToppicksPerformance(select,ns){
 //  - open trade: (mark_price - entry_price) * qty, the same formula as
 //    positionView in server/data.mjs, from the recorded mark in
 //    paper_positions. A missing mark gives pnl null — never a guessed price.
-// Read budget: one 1-row index lookup for the latest bar date (MAX on
-// daily_ohlcv's (trade_date, symbol) PK) + one bounded trade query
-// (LIMIT 500). No per-symbol queries. Rows read = rows returned.
+// Read budget (Turso counts rows scanned, so every query is an index range):
+//  1. MAX(trade_date) on daily_ohlcv's (trade_date, symbol) PK: 1 row.
+//  2. Fills in the window, a plain string range on paper_fills_day_idx
+//     (namespace, filled_at), UTC-safe margins, LIMIT 500. date() is NOT
+//     applied to the column in SQL, so the index is used.
+//  3. Only when a sell in the window has no buy in that range: the older
+//     fills of just those symbols, again a filled_at range (lookback 90
+//     days), LIMIT 500. A trade opened more than 90 days before the window
+//     and closed inside it is not shown (swing holds are days, not months).
+//  4. Only when the window has open trades: paper_positions marks for open
+//     positions (paper_positions_open_idx), LIMIT 500.
+// Pairing is done in code, per (strategy, symbol), in fill-id order: a SELL
+// closes the latest preceding BUY that has no sell yet. If a second BUY
+// arrives before any SELL, the earlier BUY is superseded and not listed,
+// because the single SELL's realized_pnl would otherwise be counted twice.
 const RESULTS2WEEK_DAYS=14;
 const RESULTS2WEEK_LIMIT=500;
-export const RESULTS2WEEK_MAX_ROWS=1+RESULTS2WEEK_LIMIT;
+const RESULTS2WEEK_LOOKBACK_DAYS=90;
+export const RESULTS2WEEK_MAX_ROWS=1+3*RESULTS2WEEK_LIMIT;
 const fmtDayShort=d=>{try{return new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'short',timeZone:'UTC'}).format(new Date(d+'T00:00:00Z'));}catch{return d;}};
 const shiftDay2=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
+// IST calendar date of a stored timestamp. Offset-less values are read as IST.
+const istDay=v=>{if(typeof v!=='string')return null;const s=v.trim().replace(' ','T');const t=Date.parse(/([zZ]|[+-]\d\d:?\d\d)$/.test(s)?s:s+'+05:30');return Number.isFinite(t)?new Date(t+19800000).toISOString().slice(0,10):null;};
+const FILL_COLS='id,strategy,symbol,side,qty,price,filled_at,realized_pnl';
+function pairFills(fills){
+ const groups=new Map();
+ for(const f of [...fills].sort((a,b)=>a.id-b.id)){const k=f.strategy+'|'+f.symbol;if(!groups.has(k))groups.set(k,[]);groups.get(k).push(f);}
+ const trades=[],unmatchedSells=[];
+ for(const list of groups.values()){
+  let pending=null;
+  for(const f of list){
+   if(f.side==='BUY'){pending=f;}
+   else if(f.side==='SELL'){if(pending){trades.push({buy:pending,sell:f});pending=null;}else unmatchedSells.push(f);}
+  }
+  if(pending)trades.push({buy:pending,sell:null});
+ }
+ return {trades,unmatchedSells};
+}
 export async function readResults2Week(select,ns){
  const unavailable=()=>({available:false,reason:'results_unavailable',window:null,rows:[],summary:null,max_rows_per_call:RESULTS2WEEK_MAX_ROWS,rows_read:0,truncated:false});
  try{
@@ -343,19 +373,44 @@ export async function readResults2Week(select,ns){
   if(!end)return unavailable();
   const start=shiftDay2(end,-(RESULTS2WEEK_DAYS-1));
   const window={start,end,title:`${fmtDayShort(start)} – ${fmtDayShort(end)}`};
-  const raw=await select(`SELECT b.id AS entry_fill_id,b.strategy,b.symbol,b.qty,b.price AS entry_price,b.filled_at AS opened_at,s.id AS exit_fill_id,s.price AS exit_price,s.filled_at AS closed_at,s.realized_pnl AS realized_pnl,p.mark_price,p.mark_at FROM paper_fills b LEFT JOIN paper_fills s ON s.namespace=b.namespace AND s.strategy=b.strategy AND s.symbol=b.symbol AND s.side='SELL' AND s.id>b.id AND s.id=(SELECT MIN(s2.id) FROM paper_fills s2 WHERE s2.namespace=b.namespace AND s2.strategy=b.strategy AND s2.symbol=b.symbol AND s2.side='SELL' AND s2.id>b.id) LEFT JOIN paper_positions p ON p.namespace=b.namespace AND p.strategy=b.strategy AND p.symbol=b.symbol AND p.qty>0 WHERE b.namespace=? AND b.side='BUY' AND (date(b.filled_at,'+5 hours','+30 minutes') BETWEEN ? AND ? OR date(s.filled_at,'+5 hours','+30 minutes') BETWEEN ? AND ?) ORDER BY b.filled_at DESC LIMIT ${RESULTS2WEEK_LIMIT}`,[ns,start,end,start,end]);
-  const rows=raw.map(r=>{
-   const strategy=int(r.strategy),qty=int(r.qty),entry=num(r.entry_price);
-   const closed=r.exit_fill_id!==null&&r.exit_fill_id!==undefined;
-   const mark=num(r.mark_price);
+  const inWin=v=>{const d=istDay(v);return d!==null&&d>=start&&d<=end;};
+  // Plain string bounds, one day wider on each side than the IST window, so
+  // any offset (+05:30 or Z) is covered; the exact IST date check is in code.
+  const lo=shiftDay2(start,-1),hi=shiftDay2(end,2);
+  let rowsRead=1,truncated=false;
+  const q1=await select('SELECT '+FILL_COLS+' FROM paper_fills WHERE namespace=? AND filled_at>=? AND filled_at<? ORDER BY id LIMIT '+RESULTS2WEEK_LIMIT,[ns,lo,hi]);
+  rowsRead+=q1.length;if(q1.length===RESULTS2WEEK_LIMIT)truncated=true;
+  const norm=r=>({id:int(r.id),strategy:int(r.strategy),symbol:r.symbol??null,side:r.side,qty:int(r.qty),price:num(r.price),filled_at:r.filled_at??null,realized_pnl:num(r.realized_pnl)});
+  let fills=q1.map(norm);
+  let paired=pairFills(fills);
+  const orphan=paired.unmatchedSells.filter(s=>inWin(s.filled_at));
+  if(orphan.length){
+   const symbols=[...new Set(orphan.map(s=>s.symbol))].slice(0,100);
+   const older=await select('SELECT '+FILL_COLS+' FROM paper_fills WHERE namespace=? AND filled_at>=? AND filled_at<? AND symbol IN ('+symbols.map(()=>'?').join(',')+') ORDER BY id LIMIT '+RESULTS2WEEK_LIMIT,[ns,shiftDay2(start,-RESULTS2WEEK_LOOKBACK_DAYS),lo,...symbols]);
+   rowsRead+=older.length;if(older.length===RESULTS2WEEK_LIMIT)truncated=true;
+   fills=fills.concat(older.map(norm));
+   paired=pairFills(fills);
+  }
+  const trades=paired.trades.filter(t=>inWin(t.buy.filled_at)||(t.sell&&inWin(t.sell.filled_at)));
+  let marks=new Map();
+  if(trades.some(t=>!t.sell)){
+   const pos=await select('SELECT strategy,symbol,mark_price,mark_at FROM paper_positions WHERE namespace=? AND qty>0 LIMIT '+RESULTS2WEEK_LIMIT,[ns]);
+   rowsRead+=pos.length;if(pos.length===RESULTS2WEEK_LIMIT)truncated=true;
+   marks=new Map(pos.map(p=>[int(p.strategy)+'|'+p.symbol,p]));
+  }
+  const rows=trades.map(({buy,sell})=>{
+   const closed=!!sell;
+   const m=closed?null:marks.get(buy.strategy+'|'+buy.symbol);
+   const mark=num(m?.mark_price);
+   const entry=buy.price,qty=buy.qty;
    // Open P&L: same formula as positionView (server/data.mjs). A missing
    // or non-positive mark gives null — the UI shows "—", never a guess.
-   const pnl=closed?num(r.realized_pnl):(mark!==null&&mark>0&&entry!==null&&qty!==null?(mark-entry)*qty:null);
-   return {entry_fill_id:int(r.entry_fill_id),strategy,symbol:r.symbol??null,name:r.symbol?(instruments[r.symbol]?.name??r.symbol):null,qty,entry_price:entry,opened_at:r.opened_at??null,
-    exit_price:closed?num(r.exit_price):null,closed_at:closed?(r.closed_at??null):null,
+   const pnl=closed?sell.realized_pnl:(mark!==null&&mark>0&&entry!==null&&qty!==null?(mark-entry)*qty:null);
+   return {entry_fill_id:buy.id,strategy:buy.strategy,symbol:buy.symbol,name:buy.symbol?(instruments[buy.symbol]?.name??buy.symbol):null,qty,entry_price:entry,opened_at:buy.filled_at,
+    exit_price:closed?sell.price:null,closed_at:closed?sell.filled_at:null,
     status:closed?'closed':'open',pnl,pnl_kind:closed?'realised':'unrealised',
-    realized_pnl:closed?num(r.realized_pnl):null,
-    mark_price:closed?null:mark,mark_at:closed?null:(r.mark_at??null)};
+    realized_pnl:closed?sell.realized_pnl:null,
+    mark_price:closed?null:mark,mark_at:closed?null:(m?.mark_at??null)};
   });
   // Best first; rows without a price go last.
   rows.sort((a,b)=>{if(a.pnl===null&&b.pnl===null)return 0;if(a.pnl===null)return 1;if(b.pnl===null)return -1;return b.pnl-a.pnl;});
@@ -383,7 +438,7 @@ export async function readResults2Week(select,ns){
    worst:worst?{symbol:worst.symbol,strategy:worst.strategy,pnl:worst.pnl}:null,
    per_strategy:[...byStrategy.values()].sort((a,b)=>a.strategy-b.strategy).map(s=>({strategy:s.strategy,fills:s.fills,pnl:s.priced?s.pnl:null,priced:s.priced}))
   };
-  return {available:true,window,rows,summary,max_rows_per_call:RESULTS2WEEK_MAX_ROWS,rows_read:1+raw.length,truncated:raw.length===RESULTS2WEEK_LIMIT};
+  return {available:true,window,rows,summary,max_rows_per_call:RESULTS2WEEK_MAX_ROWS,rows_read:rowsRead,truncated};
  }catch(e){if(missingTable(e))return unavailable();throw e;}
 }
 

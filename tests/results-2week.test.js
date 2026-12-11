@@ -90,15 +90,47 @@ describe('results-2week view (isolated fixture)',()=>{
   expect(r.summary.closed_pnl).toBeCloseTo(closedTotal);
   expect(r.summary.open_pnl).toBeCloseTo(openTotal);
  });
- it('uses one bounded query and no per-symbol queries',async()=>{
+ it('uses a few bounded, index-friendly queries and no per-symbol queries',async()=>{
   const db=await fixture();await seed(db);
   const seen=[];const exec=async(sql,args)=>{seen.push(sql);return (await db.execute({sql,args})).rows;};
   const out=await readDashboard(parseOptions({view:'results-2week'}),exec,new Date('2026-12-10T10:00:00Z'));
   expect(out.available).toBe(true);
-  expect(seen.length).toBe(2); // 1-row latest-bar lookup + 1 bounded trade query
-  expect(seen[0]).toMatch(/MAX\(trade_date\)/); // single-row aggregate, no LIMIT needed
-  expect(seen[1]).toMatch(/LIMIT/i); // the trade query is bounded
-  expect(seen.some(s=>/paper_fills/.test(s)&&/BETWEEN/.test(s))).toBe(true);
+  // latest-bar lookup, window fills, older fills for the one orphan sell (TCS), open-position marks
+  expect(seen.length).toBe(4);
+  expect(seen[0]).toMatch(/MAX\(trade_date\)/);
+  for(const q of seen.slice(1)){expect(q).toMatch(/LIMIT/i);expect(q).not.toMatch(/date\(/i);expect(q).not.toMatch(/\(\s*SELECT/i);}
+  expect(seen[1]).toMatch(/FROM paper_fills WHERE namespace=\? AND filled_at>=\? AND filled_at<\?/);
+  expect(out.rows_read).toBeLessThanOrEqual(RESULTS2WEEK_MAX_ROWS);
+ });
+ it('the window query uses the (namespace, filled_at) index',async()=>{
+  const db=await fixture();await seed(db);
+  const seen=[];const exec=async(sql,args)=>{seen.push({sql,args});return (await db.execute({sql,args})).rows;};
+  await readDashboard(parseOptions({view:'results-2week'}),exec,new Date('2026-12-10T10:00:00Z'));
+  const q=seen[1];
+  const plan=(await db.execute({sql:'EXPLAIN QUERY PLAN '+q.sql,args:q.args})).rows.map(r=>r.detail).join(' | ');
+  expect(plan).toMatch(/paper_fills_day_idx/);
+  expect(plan).not.toMatch(/SCAN/);
+ });
+ it('pairs one SELL with only one BUY: a second BUY before any SELL is not double counted',async()=>{
+  const db=await fixture();
+  await bar(db,'2026-12-10','ABB-EQ');
+  await fill(db,1,'d1',1,'ABB-EQ','BUY',5,100,'2026-12-03T09:15:00+05:30',0);
+  await fill(db,2,'d2',1,'ABB-EQ','BUY',5,102,'2026-12-04T09:15:00+05:30',0);
+  await fill(db,3,'d3',1,'ABB-EQ','SELL',10,110,'2026-12-08T09:15:00+05:30',80);
+  const r=await read(db,{view:'results-2week'});
+  expect(r.rows.length).toBe(1);
+  expect(r.rows[0]).toMatchObject({status:'closed',entry_fill_id:2,pnl:80});
+  expect(r.summary.total_pnl).toBe(80);
+ });
+ it('an old open BUY does not hide a later trade on the same stock',async()=>{
+  const db=await fixture();
+  await bar(db,'2026-12-10','ABB-EQ');
+  await fill(db,1,'e1',1,'ABB-EQ','BUY',5,100,'2026-12-02T09:15:00+05:30',0);
+  await fill(db,2,'e2',1,'ABB-EQ','SELL',5,90,'2026-12-03T09:15:00+05:30',-50);
+  await fill(db,3,'e3',1,'ABB-EQ','BUY',5,95,'2026-12-05T09:15:00+05:30',0);
+  await position(db,1,'ABB-EQ',5,95,'2026-12-05T09:15:00+05:30',100,'2026-12-10T15:00:00+05:30');
+  const r=await read(db,{view:'results-2week'});
+  expect(r.rows.map(x=>[x.entry_fill_id,x.status,x.pnl]).sort()).toEqual([[1,'closed',-50],[3,'open',25]]);
  });
  it('is unavailable when there is no bar date to end the window on',async()=>{
   const db=await fixture();
