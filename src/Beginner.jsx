@@ -166,12 +166,73 @@ export function TopPicksPanel({refreshKey}) {
     <TopPicksPerformance data={perf} error={perfError} />
   </div>;
 }
+function signedMoney(v){
+  if(v===null||v===undefined) return '—';
+  if(v>0) return `+${money(v)}`;
+  if(v<0) return `−${money(Math.abs(v))}`;
+  return money(0);
+}
+function shortDate(v){
+  if(!v) return '—';
+  const d=new Date(v);
+  if(Number.isNaN(d.getTime())) return '—';
+  return new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short'}).format(d);
+}
+export function Results2Week({refreshKey}) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const c = new AbortController();
+    setData(null);
+    setError('');
+    fetch('/api/dashboard?view=results-2week&refresh=1', {signal: c.signal, cache: 'no-store'})
+      .then(async r => { if (!r.ok) throw new Error('Results could not be loaded.'); return r.json(); })
+      .then(d => { setData(d); setError(''); })
+      .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
+    return () => c.abort();
+  }, [refreshKey]);
+  if (error) return <div className="results-2week"><Empty title="Results are not available right now" text={error} /></div>;
+  if (!data) return <div className="results-2week"><Empty title="Reading the last 14 days…" text="Every paper trade filled in the last 14 days, best first." /></div>;
+  if (data.available === false) return <div className="results-2week"><Empty title="Results are not available yet" text="No paper fills have been recorded for the last 14 days." /></div>;
+  const s = data.summary ?? {};
+  const rows = data.rows ?? [];
+  const pnlClass = v => v === null ? 'muted' : v > 0 ? 'profit' : v < 0 ? 'loss' : 'flat';
+  return <div className="results-2week">
+    <div className="calm-heading"><div><span className="eyebrow">RESULTS · LAST 14 DAYS</span><h2>Results — {data.window?.title ?? 'last 14 days'}</h2><p>Every paper trade filled in this window, plus trades opened earlier that closed inside it. Best first, so you can compare all the stocks at a glance.</p></div>{data.window && <Badge>{data.window.start} to {data.window.end}</Badge>}</div>
+    <div className="results-summary">
+      <div><span>Total P&amp;L</span><strong className={pnlClass(s.total_pnl)}>{signedMoney(s.total_pnl)}</strong><p>{s.fills ?? 0} trades · {s.closed ?? 0} closed · {s.open ?? 0} open</p></div>
+      <div><span>Closed-trade win rate</span><strong>{s.win_rate === null || s.win_rate === undefined ? 'Not yet' : `${number(s.win_rate * 100, 0)}%`}</strong><p>{s.wins ?? 0} wins · {s.losses ?? 0} losses, closed trades only</p></div>
+      <div><span>Best stock</span><strong className={pnlClass(s.best?.pnl ?? null)}>{s.best ? `${String(s.best.symbol).replace(/-EQ$/, '')} · ${signedMoney(s.best.pnl)}` : '—'}</strong><p>{s.best ? `Strategy ${s.best.strategy}` : 'No priced trade yet'}</p></div>
+      <div><span>Worst stock</span><strong className={pnlClass(s.worst?.pnl ?? null)}>{s.worst ? `${String(s.worst.symbol).replace(/-EQ$/, '')} · ${signedMoney(s.worst.pnl)}` : '—'}</strong><p>{s.worst ? `Strategy ${s.worst.strategy}` : 'No priced trade yet'}</p></div>
+    </div>
+    {(s.per_strategy ?? []).length > 0 && <div className="results-by-strategy">{s.per_strategy.map(p => <span key={p.strategy}>S{p.strategy} · {p.fills} trade{p.fills === 1 ? '' : 's'} · <b className={pnlClass(p.pnl)}>{signedMoney(p.pnl)}</b></span>)}</div>}
+    {rows.length === 0
+      ? <p className="results-empty">No paper trades in this window.</p>
+      : <div className="results-table-wrap"><table className="results-table"><thead><tr><th>Stock</th><th>Strategy</th><th>Opened</th><th>Entry</th><th>Last price</th><th>P&amp;L</th><th>Status</th></tr></thead><tbody>
+        {rows.map(r => <tr key={r.entry_fill_id}>
+          <td><strong>{String(r.symbol ?? '').replace(/-EQ$/, '')}</strong><small>{r.name ?? ''}</small></td>
+          <td>S{r.strategy}<small>{names[r.strategy - 1] ?? ''}</small></td>
+          <td>{shortDate(r.opened_at)}</td>
+          <td>{money(r.entry_price)}</td>
+          <td>{r.status === 'closed'
+            ? <>{money(r.exit_price)}<small>closed {shortDate(r.closed_at)}</small></>
+            : r.mark_price === null || r.mark_price === undefined
+            ? <>—<small>no price recorded</small></>
+            : <>{money(r.mark_price)}<small>as of {dateIST(r.mark_at)}</small></>}</td>
+          <td className={pnlClass(r.pnl)}><strong>{signedMoney(r.pnl)}</strong>{r.status === 'open' && r.pnl !== null && <small>unrealised, as of {dateIST(r.mark_at)}</small>}</td>
+          <td>{r.status === 'closed' ? 'Closed' : 'Open'}</td>
+        </tr>)}
+      </tbody></table></div>}
+    <p className="results-note">P&amp;L as shown in the journal. Open P&amp;L is unrealised, as of the last recorded price. No prices are estimated. A missing price shows “—”.</p>
+  </div>;
+}
 export default function Beginner({live,error,refreshKey}){const status=todayStatus(live,error),[page,setPage]=useState(1),[positions,setPositions]=useState(null),[positionError,setPositionError]=useState('');const total=live?.totals.openPositions??0;const hp=live?.cappedLedger?.headline_net_pnl_paise,headline=hp===null||hp===undefined?null:hp/100;
  useEffect(()=>{if(!live)return;const c=new AbortController();fetch(`/api/dashboard?view=positions&limit=12&page=${page}&refresh=1`,{signal:c.signal,cache:'no-store'}).then(async r=>{if(!r.ok)throw new Error('Open positions could not be loaded.');return r.json();}).then(d=>{setPositions(d);setPositionError('');}).catch(e=>{if(e.name!=='AbortError')setPositionError(e.message);});return()=>c.abort();},[page,refreshKey,live]);
- return <div className="beginner"><div className="calm-intro"><span className="eyebrow">A LITTLE CLARITY, EVERY DAY</span><h1>Your swing-trading journal.</h1><p>Follow your paper trades, understand each setup, and let the market come to you.</p></div>
+ return <div className="beginner journal-light"><div className="calm-intro"><span className="eyebrow">A LITTLE CLARITY, EVERY DAY</span><h1>Your swing-trading journal.</h1><p>Follow your paper trades, understand each setup, and let the market come to you.</p></div>
  <section id="today" className={`today-card ${status.tone}`}><div className="today-icon"><Activity size={27}/></div><div><span className="eyebrow">01 / TODAY’S STATUS</span><h2>{status.title}</h2><p>{status.text}</p>{live&&<small>Ledger checked {dateIST(live.readAt)}. {live.lastRuns[0]&&`Last engine check ${dateIST(live.lastRuns[0].at)}.`} A page refresh does not scan new candles.</small>}</div><Badge tone={status.tone}>{error?'Connection issue':!live?'Checking…':live.market.open?'Market open':'No rush'}</Badge></section>
  <section id="positions"><div className="calm-heading"><div><span className="eyebrow">02 / OPEN POSITIONS</span><h2>What you’re holding</h2><p>Separate paper positions for each stock and strategy. Prices are recorded marks, not guaranteed live quotes.</p></div>{live&&<Badge>{total} open</Badge>}</div>{positionError?<div className="notice amber">{positionError} Previously loaded positions may be outdated.</div>:null}{!live?<Empty title="Waiting for the paper ledger" text="Open positions cannot be confirmed while the connection is unavailable."/>:total===0?<div className="empty-position"><div className="leaf-circle"><Leaf size={32}/></div><h3>Room for the next good setup.</h3><p>No open paper positions. Waiting is part of swing trading — there is no need to invent a trade.</p></div>:<><div className="positions-grid">{(positions?.rows??[]).map(p=><PositionCard key={`${p.strategy}-${p.symbol}`} position={p} refreshKey={refreshKey}/>)}</div>{!positions&&<p className="gentle-note">Reading open positions…</p>}<div className="position-pagination"><span>Up to 12 positions per page · all {positions?.total??total} available</span><button disabled={page<=1} onClick={()=>setPage(page-1)}>Previous</button><span>{page}</span><button disabled={!positions||page*12>=positions.total} onClick={()=>setPage(page+1)}>Next</button></div></> }{live?.demoTrades?.length>0&&<div className="demo-section"><div className="calm-heading"><div><span className="eyebrow">ISOLATED VISIBILITY TEST</span><h3>Manual demo — not a strategy position</h3><p>Stored in Turso, separate from the real paper ledger.</p></div><Badge tone="amber">Excluded from totals</Badge></div><div className="positions-grid">{live.demoTrades.map(t=><DemoCard key={t.id} trade={t}/>)}</div></div>}</section>
  <section id="top-picks"><TopPicksPanel refreshKey={refreshKey} /></section>
+ <section id="results-2week"><Results2Week refreshKey={refreshKey} /></section>
  <section id="curve"><Panel title="Cumulative paper P&L" kicker="03 / YOUR PAPER CURVE" aside={<Badge>Not a funded equity curve</Badge>}><p className="curve-explainer">There is no starting cash balance in this one-share simulation. This shows profit or loss, not a portfolio value or investment return.</p><PortfolioLine rows={live?.dailyHistory??[]}/><p className="gentle-note">Actual daily snapshots of realized + last-known unrealized P&L. Not a sum of daily totals. Missing observations stay missing; stale marks can affect the curve.</p></Panel></section>
  <section id="signals"><Panel title="Recent setups, simply explained" kicker="04 / RECENT SIGNALS" aside={<Badge>Latest 12</Badge>}>{live?<><SimpleSignals rows={live.recentSignals??[]}/>{live.demoTrades?.length>0&&<div className="demo-recent"><span className="eyebrow">MANUAL TEST RECORD · NOT A SIGNAL</span>{live.demoTrades.map(t=><div className="simple-signal" key={t.id}><div><strong>{t.symbol.replace(/-EQ$/,'')}</strong><small>{t.strategy_label} · BUY {t.qty} @ {money(t.entry_price)}</small></div><time>{dateIST(t.entry_at)}</time><Badge tone="amber">TEST · {t.status}</Badge></div>)}</div>}</>:<Empty title="Signals are not available yet" text="Reconnect to the paper ledger before checking for new setups."/>}<p className="gentle-note">Waiting means a paper order has not filled. Completed daily-candle signals become eligible next session; the engine needs a fresh Fyers quote during an approved market session.</p></Panel></section>
  <section id="performance"><div className="calm-heading"><div><span className="eyebrow">05 / THE SIMPLE SCORECARD</span><h2>Learn from the results.</h2><p>Paper results only. No historical backtests are mixed into these numbers.</p></div><ShieldCheck size={23}/></div><div className="simple-scorecard"><div><Wallet size={19}/><span>Headline paper P&L · capped master ledger</span><strong className={headline===null?'muted':headline<0?'negative':'positive'}>{headline===null?'Unavailable':money(headline)}</strong><p>Virtual {POLICY.master} master ledger ({POLICY.sleevesWord} {POLICY.sleeve} strategy sleeves) after modeled costs: sleeve cash plus last-known marks, minus starting capital.{live?.totals.staleMarks>0?' Some marks are stale.':''}{headline===null&&live?' A missing mark or fee record makes it unavailable, not zero.':''}</p><small className="gentle-note">Before costs, closed plus open: {money(live?.totals.total)}</small></div><div><TrendingUp size={19}/><span>Closed-trade win rate</span><strong>{!live?'Unavailable':live.closedStats?.winRate==null?'Not yet':number(live.closedStats.winRate)+'%'}</strong><p>{live?.closedStats?.count?`${live.closedStats.count} closed paper trades. The percentage that finished with a strictly positive profit.`:'This becomes meaningful after a paper position closes. No closed trades means no win rate — not a loss.'}</p></div><div><Clock3 size={19}/><span>Average time in a trade</span><strong>{!live?'Unavailable':live.closedStats?.averageHoldDays==null?'Not yet':number(live.closedStats.averageHoldDays,1)+' days'}</strong><p>Calendar days between matched paper buy and sell timestamps. Closed trades only; unmatched exits are omitted.{live?.closedStats?.matchedClosures>0?` Based on ${live.closedStats.matchedClosures} matched closures.`:''}</p></div></div><div className="calm-footnote"><ShieldCheck size={15}/>Paper only · new entries target {POLICY.target} in whole shares (9 Nov positions are legacy 1-share fills) · modeled costs · no real broker orders. Historical research figures are gross, survivorship-biased and not jointly tested.</div></section>

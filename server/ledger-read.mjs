@@ -12,7 +12,7 @@ export const RUN_KINDS=['monitor','scan','bootstrap','probe','init','pnl','statu
 export const FEE_KEYS=['brokerage','exchange','sebi','ipft','clearing','stt','stamp','gst','dp','dp_gst'];
 export const EXECUTION_PATHS=['LTP_LEGACY','FEED_OPEN','AUCTION_CAPTURE','FALLBACK_OPEN'];
 export const STOP_EXIT_REASONS=['trail_gap','trail_touch','observed_LTP_below_close_highwater_stop'];
-export const LEDGER_VIEWS=['trades','costs','credits','dataaudit','events','toppicks','toppicks-performance'];
+export const LEDGER_VIEWS=['trades','costs','credits','dataaudit','events','toppicks','toppicks-performance','results-2week'];
 export const STRATEGY_VIEWS=['fills','positions','signals','trades','costs','credits','events'];
 
 const num=v=>{if(v===null||v===undefined||v==='')return null;const n=Number(v);return Number.isFinite(n)?n:null;};
@@ -201,6 +201,7 @@ export async function readLedgerView(options,select,day,publicRows){
   }catch(e){if(missingTable(e))return page(options,[{total:0}],[],{available:false,reason:'top_picks_unavailable'});throw e;}
  }
  if(options.view==='toppicks-performance')return readToppicksPerformance(select,ns);
+ if(options.view==='results-2week')return readResults2Week(select,ns);
  throw new Error('BAD_REQUEST');
 }
 
@@ -314,6 +315,75 @@ async function readToppicksPerformance(select,ns){
   const summary=[...byStrategy.values()].sort((a,b)=>a.strategy-b.strategy).map(s=>({strategy:s.strategy,compared:s.compared,above:s.above,
    avg_diff:{h1:s.diffs.h1.length?s.diffs.h1.reduce((a,b)=>a+b,0)/s.diffs.h1.length:null,h3:s.diffs.h3.length?s.diffs.h3.reduce((a,b)=>a+b,0)/s.diffs.h3.length:null,h5:s.diffs.h5.length?s.diffs.h5.reduce((a,b)=>a+b,0)/s.diffs.h5.length:null}}));
   return {available:true,note:TOPPICKS_PERFORMANCE_NOTE,returns_label:TOPPICKS_PERFORMANCE_RETURNS_LABEL,dates,days,summary,max_rows_per_call:TOPPICKS_PERFORMANCE_MAX_ROWS,truncated};
+ }catch(e){if(missingTable(e))return unavailable();throw e;}
+}
+
+// Results — last 14 days: every paper trade filled inside the window, plus
+// any trade opened earlier that closed inside the window. One row per trade,
+// labelled open or closed, sorted by P&L best first.
+// P&L reuses the journal's own numbers, nothing new is computed:
+//  - closed trade: paper_fills.realized_pnl of the exit fill (the same
+//    number the trades view returns);
+//  - open trade: (mark_price - entry_price) * qty, the same formula as
+//    positionView in server/data.mjs, from the recorded mark in
+//    paper_positions. A missing mark gives pnl null — never a guessed price.
+// Read budget: one 1-row index lookup for the latest bar date (MAX on
+// daily_ohlcv's (trade_date, symbol) PK) + one bounded trade query
+// (LIMIT 500). No per-symbol queries. Rows read = rows returned.
+const RESULTS2WEEK_DAYS=14;
+const RESULTS2WEEK_LIMIT=500;
+export const RESULTS2WEEK_MAX_ROWS=1+RESULTS2WEEK_LIMIT;
+const fmtDayShort=d=>{try{return new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'short',timeZone:'UTC'}).format(new Date(d+'T00:00:00Z'));}catch{return d;}};
+const shiftDay2=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
+export async function readResults2Week(select,ns){
+ const unavailable=()=>({available:false,reason:'results_unavailable',window:null,rows:[],summary:null,max_rows_per_call:RESULTS2WEEK_MAX_ROWS,rows_read:0,truncated:false});
+ try{
+  const latestRows=await select('SELECT MAX(trade_date) AS latest FROM daily_ohlcv');
+  const end=typeof latestRows[0]?.latest==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(latestRows[0].latest)?latestRows[0].latest:null;
+  if(!end)return unavailable();
+  const start=shiftDay2(end,-(RESULTS2WEEK_DAYS-1));
+  const window={start,end,title:`${fmtDayShort(start)} – ${fmtDayShort(end)}`};
+  const raw=await select(`SELECT b.id AS entry_fill_id,b.strategy,b.symbol,b.qty,b.price AS entry_price,b.filled_at AS opened_at,s.id AS exit_fill_id,s.price AS exit_price,s.filled_at AS closed_at,s.realized_pnl AS realized_pnl,p.mark_price,p.mark_at FROM paper_fills b LEFT JOIN paper_fills s ON s.namespace=b.namespace AND s.strategy=b.strategy AND s.symbol=b.symbol AND s.side='SELL' AND s.id>b.id AND s.id=(SELECT MIN(s2.id) FROM paper_fills s2 WHERE s2.namespace=b.namespace AND s2.strategy=b.strategy AND s2.symbol=b.symbol AND s2.side='SELL' AND s2.id>b.id) LEFT JOIN paper_positions p ON p.namespace=b.namespace AND p.strategy=b.strategy AND p.symbol=b.symbol AND p.qty>0 WHERE b.namespace=? AND b.side='BUY' AND (date(b.filled_at,'+5 hours','+30 minutes') BETWEEN ? AND ? OR date(s.filled_at,'+5 hours','+30 minutes') BETWEEN ? AND ?) ORDER BY b.filled_at DESC LIMIT ${RESULTS2WEEK_LIMIT}`,[ns,start,end,start,end]);
+  const rows=raw.map(r=>{
+   const strategy=int(r.strategy),qty=int(r.qty),entry=num(r.entry_price);
+   const closed=r.exit_fill_id!==null&&r.exit_fill_id!==undefined;
+   const mark=num(r.mark_price);
+   // Open P&L: same formula as positionView (server/data.mjs). A missing
+   // or non-positive mark gives null — the UI shows "—", never a guess.
+   const pnl=closed?num(r.realized_pnl):(mark!==null&&mark>0&&entry!==null&&qty!==null?(mark-entry)*qty:null);
+   return {entry_fill_id:int(r.entry_fill_id),strategy,symbol:r.symbol??null,name:r.symbol?(instruments[r.symbol]?.name??r.symbol):null,qty,entry_price:entry,opened_at:r.opened_at??null,
+    exit_price:closed?num(r.exit_price):null,closed_at:closed?(r.closed_at??null):null,
+    status:closed?'closed':'open',pnl,pnl_kind:closed?'realised':'unrealised',
+    realized_pnl:closed?num(r.realized_pnl):null,
+    mark_price:closed?null:mark,mark_at:closed?null:(r.mark_at??null)};
+  });
+  // Best first; rows without a price go last.
+  rows.sort((a,b)=>{if(a.pnl===null&&b.pnl===null)return 0;if(a.pnl===null)return 1;if(b.pnl===null)return -1;return b.pnl-a.pnl;});
+  const priced=rows.filter(r=>r.pnl!==null);
+  const closedRows=rows.filter(r=>r.status==='closed');
+  const openRows=rows.filter(r=>r.status==='open');
+  const closedPriced=closedRows.filter(r=>r.pnl!==null);
+  const wins=closedPriced.filter(r=>r.pnl>0).length,losses=closedPriced.filter(r=>r.pnl<0).length;
+  const byStrategy=new Map();
+  for(const r of rows){
+   const s=byStrategy.get(r.strategy)??{strategy:r.strategy,fills:0,pnl:0,priced:0};
+   s.fills++;if(r.pnl!==null){s.pnl+=r.pnl;s.priced++;}
+   byStrategy.set(r.strategy,s);
+  }
+  const best=priced[0]??null,worst=priced.length?priced[priced.length-1]:null;
+  const summary={
+   total_pnl:priced.reduce((a,r)=>a+r.pnl,0),
+   closed_pnl:closedPriced.reduce((a,r)=>a+r.pnl,0),
+   open_pnl:openRows.filter(r=>r.pnl!==null).reduce((a,r)=>a+r.pnl,0),
+   fills:rows.length,closed:closedRows.length,open:openRows.length,
+   missing_price_rows:rows.length-priced.length,
+   wins,losses,
+   win_rate:closedPriced.length?wins/closedPriced.length:null,
+   best:best?{symbol:best.symbol,strategy:best.strategy,pnl:best.pnl}:null,
+   worst:worst?{symbol:worst.symbol,strategy:worst.strategy,pnl:worst.pnl}:null,
+   per_strategy:[...byStrategy.values()].sort((a,b)=>a.strategy-b.strategy).map(s=>({strategy:s.strategy,fills:s.fills,pnl:s.priced?s.pnl:null,priced:s.priced}))
+  };
+  return {available:true,window,rows,summary,max_rows_per_call:RESULTS2WEEK_MAX_ROWS,rows_read:1+raw.length,truncated:raw.length===RESULTS2WEEK_LIMIT};
  }catch(e){if(missingTable(e))return unavailable();throw e;}
 }
 

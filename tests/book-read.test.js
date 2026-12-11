@@ -25,6 +25,7 @@ function executeFixture() {
   const execute = async (sql, args = []) => {
     calls.push({sql, args: [...args]});
     if (sql.includes('AS filled_orders')) return [{filled_orders: 0, realized: 0, closed_trades: 0, today_fills: 0}];
+    if (sql.includes('MAX(trade_date)')) return [{latest: '2026-12-10'}];
     if (sql.includes('AS watermarks')) return [{watermarks: 0, excluded_bars: 0, pending_signals: 0, signals_today: 0}];
     if (sql.includes('AS closed_count')) return [{closed_count: 0, wins: 0, average_hold_days: null, matched_closures: 0}];
     if (sql.includes('FROM paper_fill_costs WHERE namespace=?')) return [{total: 0, cashgross: 0, cashnet: 0, prior: 0, priorbuy: 0, brokerage: 0, exchange: 0, sebi: 0, ipft: 0, clearing: 0, stt: 0, stamp: 0, gst: 0, dp: 0, dp_gst: 0}];
