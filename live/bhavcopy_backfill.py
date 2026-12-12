@@ -629,9 +629,72 @@ def load_local_ohlcv(trade_date):
     return {r[0]: {'open': r[1], 'high': r[2], 'low': r[3], 'close': r[4], 'volume': r[5]} for r in rows}
 
 
-def date_is_missing(trade_date, raw_dir, db=None):
-    """True only when a date has no valid local official file and (when a DB is
-    available) no archive rows for it. Used by --retry-missing."""
+def filled_dates_sql(start=None, end=None):
+    """(sql, args) for the filled-dates skip-scan.
+
+    One index seek per distinct trade_date instead of a full scan of the
+    archive: the recursive CTE walks the (trade_date, symbol) index from
+    the smallest date upwards, each step seeking the next date greater
+    than the last one found. With start/end given, the walk is bounded
+    to that range (the anchor starts at the first date >= start and the
+    step never passes end). No DISTINCT, no full-table scan.
+    """
+    anchor_where = ' WHERE trade_date>=?' if start is not None else ''
+    step_where = ' WHERE trade_date>d.t'
+    if end is not None:
+        step_where += ' AND trade_date<=?'
+    sql = (
+        'WITH RECURSIVE d(t) AS ('
+        'SELECT MIN(trade_date) FROM bhavcopy_series_archive' + anchor_where +
+        ' UNION ALL '
+        'SELECT (SELECT MIN(trade_date) FROM bhavcopy_series_archive' + step_where + ')'
+        ' FROM d WHERE d.t IS NOT NULL'
+        ') SELECT t AS trade_date FROM d WHERE t IS NOT NULL'
+    )
+    args = tuple(v for v in (start, end) if v is not None)
+    return sql, args
+
+
+def filled_trade_dates(db, start=None, end=None):
+    """Set of trade_dates that already have archive rows, in ONE query, or None.
+
+    Used by --retry-missing so a restart does not run one COUNT query per
+    date (and does not re-parse every local file). The skip-scan reads
+    about one index row per distinct date (~630 rows once the archive is
+    full) instead of scanning the whole archive (~1.39M rows) the way
+    SELECT DISTINCT did. Returns None when there is no DB or the query
+    fails, so the caller falls back to the per-date check exactly as
+    before.
+    """
+    if db is None:
+        return None
+    try:
+        sql, args = filled_dates_sql(start, end)
+        rows = db.query(sql, args)
+    except Exception:
+        return None
+    return {str(r['trade_date']) for r in rows}
+
+
+def date_is_missing(trade_date, raw_dir, db=None, filled=None):
+    """True when a date still needs loading into the archive. Used by
+    --retry-missing.
+
+    When filled is a set (from filled_trade_dates) the DB's filled set
+    decides: a date in the set is not missing, and a date outside it is
+    missing even with a valid local official file — the file is then
+    used to ingest it, so dates whose raw files exist locally but whose
+    rows never reached the DB still get loaded. No per-date query or
+    local parse runs in this mode.
+
+    The local file is trusted alone only when no DB answer is available
+    (filled is None — no DB, or the filled-set query failed): then a
+    valid local file means not missing (a corrupt/partial one still
+    counts as missing — the parse-based check is kept), and the
+    per-date COUNT query runs as the fallback, as before.
+    """
+    if filled is not None:
+        return trade_date not in filled
     for form, path in local_candidates(raw_dir, trade_date):
         try:
             parse_official_file(path, trade_date)
@@ -657,7 +720,7 @@ def main(argv=None):
     a.add_argument('--scratch-dir', default=None)
     a.add_argument('--no-ingest', action='store_true')
     a.add_argument('--retry-missing', action='store_true',
-                   help='re-attempt only dates without a valid local file or archive rows; dates NSE already 404\'d are recorded under state/ and skipped; a second run is a no-op when nothing is missing')
+                   help='re-attempt only dates with no archive rows (with a DB available a valid local file alone no longer counts as filled — it is used to ingest the date); dates NSE already 404\'d are recorded under state/ and skipped; a second run is a no-op when nothing is missing')
     a.add_argument('--probe', action='store_true', help='scratch-only; skip EOD/window gates; never ingest')
     a.add_argument('--db', choices=['local', 'turso'], default='local',
                    help='where the archive is written: local SQLite file (default) or Turso (needs TURSO_DATABASE_URL + TURSO_AUTH_TOKEN RW token)')
@@ -689,7 +752,12 @@ def main(argv=None):
         # form) — a second --retry-missing run makes no fetch calls for them.
         known = load_no_session_dates()
         skipped_known = [d for d in days if d in known]
-        days = [d for d in days if d not in known and date_is_missing(d, raw_dir, db)]
+        # One skip-scan query for the filled set, bounded to the requested
+        # range, instead of one COUNT query (plus a local zip parse) per
+        # date on every restart.
+        filled = filled_trade_dates(db, start=min(days) if days else None,
+                                    end=max(days) if days else None)
+        days = [d for d in days if d not in known and date_is_missing(d, raw_dir, db, filled=filled)]
     else:
         skipped_known = []
     session = None if a.offline_dir else NseBrowserSession(timeout=BF['request_timeout_seconds'])
