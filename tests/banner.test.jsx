@@ -9,10 +9,10 @@ it('shows a red banner when the live read fails, with no extra read',async()=>{
  await act(async()=>{window.location.hash='journal';render(<App/>);});
  await screen.findByText(/Live read unavailable/);
  expect(screen.getByText(/The paper database could not be reached/)).toBeInTheDocument();
- // The overview read itself failed once; the banner makes no extra
+ // The overview read itself (mount read, no refresh=1 since fix/dashboard-read-burn) failed once; the banner makes no extra
  // read of its own. (The journal tab also reads toppicks on mount;
  // those are its normal reads, not the banner's.)
- expect(fetcher.mock.calls.filter(c=>c[0]==='/api/dashboard?refresh=1')).toHaveLength(1);
+ expect(fetcher.mock.calls.filter(c=>c[0]==='/api/dashboard')).toHaveLength(1);
 });
 it('shows no banner when the live read succeeds',async()=>{
  const live={readAt:new Date().toISOString(),totals:{filledOrders:0,closedTrades:0,todayFills:0,openPositions:0,realized:0,unrealized:0,total:0,daily:null,staleMarks:0,missingMarks:0,pendingSignals:0},market:{label:'NSE session closed'},coverage:{watermarks:4844,excluded_bars:2},lastRuns:[],positions:[],performance:[],recentSignals:[],recentFills:[],dailyHistory:[],latestSnapshot:null};
