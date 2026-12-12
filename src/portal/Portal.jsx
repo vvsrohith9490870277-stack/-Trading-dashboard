@@ -8,6 +8,7 @@ import {istTime} from './format';
 import {Callout, Loading} from './ui';
 import './portal.css';
 import {AUTO_REFRESH_MS, autoRefreshAllowed} from '../refreshPolicy';
+import {nextRefreshToken, refreshToken} from '../refreshToken';
 
 const PaperDesk = lazy(() => import('./PaperDesk'));
 const StrategyTester = lazy(() => import('./StrategyTester'));
@@ -23,12 +24,12 @@ export default function Portal() {
   const route = parseRoute(loc.pathname, loc.search);
   const book = bookFromSearch(loc.search);
   const {theme, toggle} = useTheme();
-  const [refreshKey, setRefreshKey] = useState(0);
+  const [refreshKey, setRefreshKey] = useState(() => refreshToken(0, false));
   const overview = useDashboard({view: 'overview'}, refreshKey);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => { const id = setInterval(() => setNow(Date.now()), 30000); return () => clearInterval(id); }, []);
   // Timer refresh only while visible and in NSE market hours (Turso read budget); the Refresh button is never gated.
-  useEffect(() => { const id = setInterval(() => { if (autoRefreshAllowed()) setRefreshKey(k => k + 1); }, AUTO_REFRESH_MS); return () => clearInterval(id); }, []);
+  useEffect(() => { const id = setInterval(() => { if (autoRefreshAllowed()) setRefreshKey(k => nextRefreshToken(k, false)); }, AUTO_REFRESH_MS); return () => clearInterval(id); }, []);
   useEffect(() => { document.title = book === ARCHIVE_BOOK ? `${TITLES[route.key]} · Atlas Desk (archive)` : `${TITLES[route.key]} · Atlas Desk`; }, [route.key, book]);
   const market = overview.data?.market;
 
@@ -41,7 +42,7 @@ export default function Portal() {
       </nav>
       <div className="ad-top-actions">
         <a className="ad-ghost" href="/#journal" title="Open the classic dashboard"><LayoutGrid size={15}/><span>Classic</span></a>
-        <button className="ad-ghost" onClick={() => setRefreshKey(k => k + 1)} disabled={overview.loading} aria-label="Refresh live paper data"><RefreshCw size={15} className={overview.loading ? 'ad-spin' : ''}/></button>
+        <button className="ad-ghost" onClick={() => setRefreshKey(k => nextRefreshToken(k, true))} disabled={overview.loading} aria-label="Refresh live paper data"><RefreshCw size={15} className={overview.loading ? 'ad-spin' : ''}/></button>
         <button className="ad-ghost" onClick={toggle} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}>{theme === 'dark' ? <Sun size={15}/> : <Moon size={15}/>}</button>
       </div>
     </header>

@@ -1,5 +1,8 @@
-import React from 'react';import {afterEach,beforeEach,describe,it,expect,vi} from 'vitest';import {render,screen,cleanup,waitFor} from '@testing-library/react';
+import React from 'react';import {afterEach,beforeEach,describe,it,expect,vi} from 'vitest';import {render,screen,cleanup,waitFor,renderHook} from '@testing-library/react';
 import Beginner,{resetHistoryCache} from '../src/Beginner';
+import {useDashboard} from '../src/portal/data';
+import {useAutomation} from '../src/useAutomation';
+import {refreshToken} from '../src/refreshToken';
 
 // Turso read budget (fix/dashboard-read-burn): rendering the open-positions
 // list must not fire one history request per card. History loads as a
@@ -48,9 +51,60 @@ describe('open positions history fan-out',()=>{
   await waitFor(()=>expect(document.querySelectorAll('.spark-real')).toHaveLength(12));
   // A routine five-minute refresh reuses the history cache: positions
   // refetch (live marks), history does not.
-  rerender(<Beginner live={live} error="" refreshKey={1}/>);
+  rerender(<Beginner live={live} error="" refreshKey={refreshToken(1,false)}/>);
   await waitFor(()=>expect(fetcher.mock.calls.filter(([u])=>String(u).includes('view=positions'))).toHaveLength(2));
   expect(historyCalls(fetcher)).toHaveLength(1);
+  // Mount and timer positions loads are automatic: no cache bypass.
+  for(const [u,o] of fetcher.mock.calls.filter(([u])=>String(u).includes('view=positions'))){
+   expect(String(u)).not.toContain('refresh=1');expect(o?.cache).not.toBe('no-store');
+  }
+ });
+ it('manual Refresh sends refresh=1/no-store; the next timer poll does not',async()=>{
+  const fetcher=stubFetch();
+  const {rerender}=render(<Beginner live={live} error="" refreshKey={refreshToken(0,false)}/>);
+  await screen.findAllByText('SYM0');
+  await waitFor(()=>expect(historyCalls(fetcher)).toHaveLength(1));
+  const before=fetcher.mock.calls.length;
+  rerender(<Beginner live={live} error="" refreshKey={refreshToken(1,true)}/>);
+  await waitFor(()=>expect(fetcher.mock.calls.slice(before).filter(([u])=>String(u).includes('view=positions'))).toHaveLength(1));
+  const manualCalls=fetcher.mock.calls.slice(before).filter(([u])=>/view=(positions|toppicks|results-2week|history-batch)/.test(String(u)));
+  expect(manualCalls.length).toBeGreaterThan(0);
+  for(const [u,o] of manualCalls){expect(String(u)).toContain('refresh=1');expect(o?.cache).toBe('no-store');}
+  const afterManual=fetcher.mock.calls.length;
+  rerender(<Beginner live={live} error="" refreshKey={refreshToken(2,false)}/>);
+  await waitFor(()=>expect(fetcher.mock.calls.slice(afterManual).filter(([u])=>String(u).includes('view=positions'))).toHaveLength(1));
+  for(const [u,o] of fetcher.mock.calls.slice(afterManual)){
+   expect(String(u)).not.toContain('refresh=1');expect(o?.cache).not.toBe('no-store');
+  }
+ });
+ it('useDashboard/useAutomation: manual token bypasses caches, mount/timer tokens do not',async()=>{
+  const fetcher=vi.fn(async()=>({ok:true,json:async()=>({available:true,rows:[],total:0})}));vi.stubGlobal('fetch',fetcher);
+  const dash=renderHook(({token})=>useDashboard({view:'overview'},token),{initialProps:{token:refreshToken(0,false)}});
+  await waitFor(()=>expect(fetcher).toHaveBeenCalledTimes(1));
+  expect(String(fetcher.mock.calls[0][0])).not.toContain('refresh=1');
+  expect(fetcher.mock.calls[0][1]?.cache).not.toBe('no-store');
+  dash.rerender({token:refreshToken(1,true)});
+  await waitFor(()=>expect(fetcher).toHaveBeenCalledTimes(2));
+  expect(String(fetcher.mock.calls[1][0])).toContain('refresh=1');
+  expect(fetcher.mock.calls[1][1]?.cache).toBe('no-store');
+  dash.rerender({token:refreshToken(2,false)});
+  await waitFor(()=>expect(fetcher).toHaveBeenCalledTimes(3));
+  expect(String(fetcher.mock.calls[2][0])).not.toContain('refresh=1');
+  expect(fetcher.mock.calls[2][1]?.cache).not.toBe('no-store');
+  dash.unmount();
+  fetcher.mockClear();
+  const auto=renderHook(({token})=>useAutomation('scan',token),{initialProps:{token:refreshToken(0,false)}});
+  await waitFor(()=>expect(fetcher).toHaveBeenCalledTimes(1));
+  expect(String(fetcher.mock.calls[0][0])).not.toContain('refresh=1');
+  auto.rerender({token:refreshToken(1,true)});
+  await waitFor(()=>expect(fetcher).toHaveBeenCalledTimes(2));
+  expect(String(fetcher.mock.calls[1][0])).toContain('refresh=1');
+  expect(fetcher.mock.calls[1][1]?.cache).toBe('no-store');
+  auto.rerender({token:refreshToken(2,false)});
+  await waitFor(()=>expect(fetcher).toHaveBeenCalledTimes(3));
+  expect(String(fetcher.mock.calls[2][0])).not.toContain('refresh=1');
+  expect(fetcher.mock.calls[2][1]?.cache).not.toBe('no-store');
+  auto.unmount();
  });
  it('routine top-picks loads do not bypass caches',async()=>{
   const fetcher=stubFetch();

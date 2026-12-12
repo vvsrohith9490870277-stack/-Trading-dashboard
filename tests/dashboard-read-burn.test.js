@@ -98,6 +98,22 @@ describe('API cache absorbs routine reads of daily views',()=>{
   const expired=res();await h(req({view:'scan'}),expired);
   expect(reader).toHaveBeenCalledTimes(3);
  });
+ it('available:false / error 200 responses are not cached and carry no-store; normal responses still cache',async()=>{
+  vi.useFakeTimers();vi.setSystemTime(new Date('2026-11-14T05:00:00Z'));
+  const payloads=[{available:false,message:'blip'},{error:{code:'READ_FAILED'}},{readAt:'read-ok'}];
+  let reads=0;const reader=vi.fn(async()=>payloads[Math.min(reads++,payloads.length-1)]);
+  const h=createHandler(reader);
+  const unavailable=res();await h(req({view:'scan'}),unavailable);
+  expect(unavailable.code).toBe(200);expect(unavailable.headers['Cache-Control']).toBe('no-store');
+  const errored=res();await h(req({view:'scan'}),errored);
+  expect(reader).toHaveBeenCalledTimes(2); // unavailable response was not cached
+  expect(errored.headers['Cache-Control']).toBe('no-store');
+  const normal=res();await h(req({view:'scan'}),normal);
+  expect(reader).toHaveBeenCalledTimes(3); // error response was not cached either
+  expect(normal.headers['Cache-Control']).toMatch(/s-maxage=600/);
+  const cached=res();await h(req({view:'scan'}),cached);
+  expect(reader).toHaveBeenCalledTimes(3);expect(cached.body.readAt).toBe('read-ok');
+ });
  it('live views keep the 20-second TTL and 60-second CDN header',async()=>{
   vi.useFakeTimers();vi.setSystemTime(new Date('2026-11-14T05:00:00Z'));
   let reads=0;const reader=vi.fn(async()=>({readAt:`read-${++reads}`}));
