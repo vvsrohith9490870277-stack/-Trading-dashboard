@@ -1354,8 +1354,10 @@ class ScheduleHealthTests(unittest.TestCase):
         self.assertEqual(sched['namespace'], 'paper_v2')
         self.assertIsNone(sched['lease_holder'])
         scan = sched['jobs']['scan']
-        self.assertEqual(set(scan), {'last_status', 'last_run_at',
-                                    'next_run_at', 'last_error_code'})
+        self.assertEqual(set(scan), {'enabled', 'last_status',
+                                    'last_run_at', 'next_run_at',
+                                    'last_error_code'})
+        self.assertTrue(scan['enabled'])
         self.assertIsNone(scan['last_status'])
         self.assertIsNone(scan['last_run_at'])
         self.assertIsNone(scan['last_error_code'])

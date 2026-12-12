@@ -95,7 +95,9 @@ def default_state(enabled=True):
             'last_findings_count': 0, 'findings_created_total': 0,
             'runs_total': 0, 'last_error': None,
             'last_session_day': None,
-            'alerts_sent_total': 0, 'last_alert_at': None}
+            'alerts_sent_total': 0, 'last_alert_at': None,
+            'last_ops_pass_at': None, 'alerts_failed_total': 0,
+            'last_alert_error': None}
 
 
 def in_agent_window(config, now):
@@ -141,6 +143,17 @@ class TursoAdapter:
     def batch(self, statements):
         return self.store.execute_many(statements)
 
+    def rows_read_total(self):
+        # Delegate the store's rows_read counter so the ops pass can
+        # measure its real read delta (read_budget.store_rows_read).
+        total_fn = getattr(self.store, 'rows_read_total', None)
+        return total_fn() if callable(total_fn) else None
+
+    def rows_read_source(self):
+        source_fn = getattr(self.store, 'rows_read_source', None)
+        return (source_fn() if callable(source_fn)
+                else 'store_has_no_read_counter')
+
 
 def ensure_support_tables(adapter):
     """CREATE TABLE IF NOT EXISTS for the box agent's support tables.
@@ -162,7 +175,8 @@ class Agent:
     """
 
     def __init__(self, store, namespace, config, now_fn=None,
-                 state_fn=None, transport_fn=None):
+                 state_fn=None, transport_fn=None,
+                 health_snapshot_fn=None):
         self.store = store
         self.adapter = TursoAdapter(store)
         # Turso read budget: incremental trading-table reads across
@@ -176,6 +190,10 @@ class Agent:
         # real urllib transport; tests inject a fake. Never required
         # for the detector pass itself.
         self.transport_fn = transport_fn
+        # Good Support Agent, Phase 1: the in-process /health snapshot
+        # the ops pass reads (zero Turso reads). None means no ops
+        # pass; on Render this is lambda: supervisor.last_snapshot.
+        self.health_snapshot_fn = health_snapshot_fn
         self.enabled = agent_enabled()
         self.interval_s = agent_interval_seconds()
         self.runs_total = 0
@@ -186,6 +204,15 @@ class Agent:
         self.last_session_day = None
         self.alerts_sent_total = 0
         self.last_alert_at = None
+        # Phase 1 /health counters: last ops pass, failed deliveries,
+        # last delivery error. last_ops_pass_at is loaded from the
+        # last support_detector_runs row on the first ops pass.
+        self.alerts_failed_total = 0
+        self.last_alert_error = None
+        self._last_ops_pass_at = None
+        self._ops_loaded = False
+        self._ops_not_before = None
+        self._ops_blocked_reported = set()
         self._backoff = 0
         self._tables_ensured = False
 
@@ -203,7 +230,12 @@ class Agent:
                 'alerts_sent_total': self.alerts_sent_total,
                 'last_alert_at': (
                     self.last_alert_at.isoformat()
-                    if self.last_alert_at is not None else None)}
+                    if self.last_alert_at is not None else None),
+                'last_ops_pass_at': (
+                    self._last_ops_pass_at.isoformat()
+                    if self._last_ops_pass_at is not None else None),
+                'alerts_failed_total': self.alerts_failed_total,
+                'last_alert_error': self.last_alert_error}
 
     def _publish(self):
         if self.state_fn is not None:
@@ -223,6 +255,11 @@ class Agent:
         marked notified append-only: an evidence row carrying
         i22_notified_at is appended (update_finding_evidence); the
         support_findings rows themselves are never UPDATED.
+
+        Phase 1: RESOLVED SEV1/SEV2 findings that were previously
+        alerted get one RESOLVED message (deliver_resolved_findings),
+        and every failed delivery is counted in alerts_failed_total
+        with the last redacted error in last_alert_error.
         """
         try:
             import i22_alert
@@ -234,13 +271,20 @@ class Agent:
             results = i22_alert.deliver_open_findings(
                 self.adapter, self.namespace, session_day, findings,
                 transport=self.transport_fn, now=now)
+            resolved = i22_alert.deliver_resolved_findings(
+                self.adapter, self.namespace, session_day, findings,
+                transport=self.transport_fn, now=now)
+            results = results + resolved
         except Exception:
             return 0, 'i22_alert_error'
         delivered = 0
-        failed = False
+        failed = 0
+        last_error = None
         for res in results:
             if res.get('status') == 'failed':
-                failed = True
+                failed += 1
+                if res.get('error'):
+                    last_error = res.get('error')
             if not res.get('delivered'):
                 continue
             delivered += 1
@@ -254,15 +298,221 @@ class Agent:
                                  if hasattr(now, 'isoformat') else None))
             except Exception:
                 pass
+        if failed:
+            self.alerts_failed_total += failed
+            self.last_alert_error = last_error
         return delivered, ('i22_alert_error' if failed else None)
+
+    @staticmethod
+    def _delivery_days(day):
+        """Today and yesterday: yesterday catches 17:00-18:00 and
+        holiday findings, whose session day never gets an in-window
+        delivery of its own."""
+        days = [day]
+        try:
+            prev = (datetime.fromisoformat(str(day)).date()
+                    - timedelta(days=1)).isoformat()
+        except ValueError:
+            prev = None
+        if prev:
+            days.append(prev)
+        return days
+
+    def _deliver_for_days(self, now, days):
+        """Deliver open SEV1/SEV2 findings for each day in `days`.
+
+        Returns (delivered_count, error_or_None) and updates
+        alerts_sent_total / last_alert_at. Delivery is deduped
+        (table + process memory), so delivering a day twice is a
+        no-op; a still-open finding is only re-sent as a reminder
+        after its interval (SEV1 2 h, SEV2 4 h).
+        """
+        delivered_total = 0
+        error = None
+        for day in days:
+            delivered, day_error = self._deliver_open_findings(day, now)
+            delivered_total += delivered
+            if day_error:
+                error = day_error
+        if delivered_total:
+            self.alerts_sent_total += delivered_total
+            self.last_alert_at = now
+        return delivered_total, error
+
+    def _maybe_run_ops_pass(self, now=None):
+        """Run the Phase 1 ops pass when due (15 min, weekdays 07:45-18:00).
+
+        Due-gated, so it is cheap to call from every cycle and from
+        the sleep loop. Returns the pass result dict, or None when the
+        pass did not run. Never raises. A pass that stopped early on
+        the read budget does not advance last_ops_pass_at (its
+        staleness is the Rule C signal) and is not retried for one
+        interval.
+        """
+        if not self.enabled or self.health_snapshot_fn is None:
+            return None
+        now = now or self.now_fn()
+        if not sa.in_ops_pass_window(now):
+            return None
+        if not self._ops_loaded:
+            self._ops_loaded = True
+            try:
+                stored = sa.last_ops_pass_at(self.adapter, self.namespace)
+                if stored:
+                    parsed = datetime.fromisoformat(str(stored))
+                    if getattr(parsed, 'tzinfo', None) is None:
+                        parsed = parsed.replace(tzinfo=IST)
+                    self._last_ops_pass_at = parsed
+            except Exception:
+                pass
+        last = self._last_ops_pass_at
+        if (last is not None
+                and now - last < timedelta(seconds=sa.OPS_PASS_INTERVAL_S)):
+            return None
+        if self._ops_not_before is not None and now < self._ops_not_before:
+            return None
+        try:
+            snapshot = self.health_snapshot_fn()
+        except Exception:
+            return None
+        if not isinstance(snapshot, dict):
+            return None
+        if not self._tables_ensured:
+            try:
+                ensure_support_tables(self.adapter)
+                self._tables_ensured = True
+            except Exception:
+                return None
+        try:
+            result = sa.run_ops_pass(self.adapter, self.namespace,
+                                     snapshot, self.config, now=now)
+        except Exception:
+            self._ops_not_before = (
+                now + timedelta(seconds=sa.OPS_PASS_INTERVAL_S))
+            return None
+        if result.get('ran'):
+            error = str(result.get('error') or '')
+            if 'ops_read_budget_exceeded' in error:
+                self._ops_not_before = (
+                    now + timedelta(seconds=sa.OPS_PASS_INTERVAL_S))
+            else:
+                self._last_ops_pass_at = now
+        else:
+            self._ops_not_before = (
+                now + timedelta(seconds=sa.OPS_PASS_INTERVAL_S))
+        self._publish()
+        return result
+
+    def _report_turso_read_blocked(self, ex, now):
+        """Record a SEV1 turso_read_blocked finding from a cycle error.
+
+        Best effort and in-memory deduped per session day: a quota
+        error that fails every cycle must not mint a finding (and an
+        alert) every 30 minutes. Only exception text matching a
+        Turso block signal produces a finding.
+
+        Fix round 1, gap 2: the alert is sent FIRST, from the
+        in-memory finding, before any database write. The old path
+        only recorded the finding; delivery then re-read it from the
+        database (current_findings) — the very database that is
+        blocked — so the alert could never go out. Sending first
+        uses the same send-before-write order as
+        i22_alert.send_alert, so the alert goes out even when Turso
+        is down; the finding row and the delivery row are best
+        effort afterwards.
+        """
+        try:
+            session_day = (now.date().isoformat()
+                           if now is not None else '')
+            finding = sa.detect_turso_read_blocked(
+                '%s: %s' % (type(ex).__name__, ex), session_day)
+            if finding is None:
+                return
+            if finding['correlation_id'] in self._ops_blocked_reported:
+                return
+            stamp = (now.isoformat()
+                     if hasattr(now, 'isoformat') else None)
+            # Send from memory first: no DB read or write is needed
+            # to send, and the DB is the thing that is blocked. The
+            # finding_id is the same hash append_finding will use
+            # (detector + correlation_id + first_event_at), so the
+            # delivery row lines up with the finding row.
+            alert_finding = dict(finding)
+            alert_finding['session_day'] = session_day
+            alert_finding['finding_id'] = sa.finding_id(
+                finding['detector'], finding['correlation_id'], stamp)
+            sent = False
+            result = {'status': 'failed', 'delivered': False,
+                      'error': 'send_error'}
+            try:
+                import i22_alert
+                result = i22_alert.send_alert(
+                    self.adapter, self.namespace, alert_finding,
+                    transport=self.transport_fn, now=now)
+            except Exception:
+                pass
+            if result.get('delivered'):
+                sent = True
+                self.alerts_sent_total += 1
+                self.last_alert_at = now
+            elif result.get('status') == 'failed':
+                self.alerts_failed_total += 1
+                self.last_alert_error = result.get('error')
+            self._ops_blocked_reported.add(finding['correlation_id'])
+            if not self._tables_ensured:
+                try:
+                    ensure_support_tables(self.adapter)
+                    self._tables_ensured = True
+                except Exception:
+                    return
+            created = sa.append_finding(
+                self.adapter, self.namespace, finding['detector'],
+                finding['correlation_id'], stamp, session_day,
+                severity='SEV1', status='OPEN',
+                details=finding['details'], observation_only=True,
+                notified=False, recorded_at=stamp)
+            if sent:
+                # Mark the finding notified, as the normal delivery
+                # path does; best effort (the DB may still be down).
+                try:
+                    sa.update_finding_evidence(
+                        self.adapter, self.namespace,
+                        created['finding_id'],
+                        {'i22_notified_at': stamp,
+                         'i22_channel': result.get('channel'),
+                         'i22_dedupe_key': result.get('dedupe_key')},
+                        recorded_at=stamp)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def cycle(self, now=None):
         """Run one detector pass. Returns the state dict. Never raises."""
         if not self.enabled:
             return self.state()
         now = now or self.now_fn()
+        # Phase 1 ops pass: runs on its own window (weekdays 07:45-18:00)
+        # even when the v3 agent window is closed, and before the v3
+        # pass so its findings are delivered in this cycle.
+        self._maybe_run_ops_pass(now)
         try:
             if not in_agent_window(self.config, now):
+                # Fix round 1, gap 1: findings raised outside the
+                # agent window (the ops pass runs weekdays 07:45-
+                # 18:00) were recorded but never sent, because
+                # delivery only ran inside the window. Deliver them
+                # here too, for today and yesterday (yesterday
+                # catches 17:00-18:00 and holiday findings), while
+                # the ops pass is in its window and the support
+                # tables exist. The v3 suite still does not run
+                # outside its window (runs_total is untouched), and
+                # nothing is delivered at night (before 07:45 or
+                # after 18:00).
+                if sa.in_ops_pass_window(now) and self._tables_ensured:
+                    _delivered, delivery_error = self._deliver_for_days(
+                        now, self._delivery_days(now.date().isoformat()))
+                    self.last_error = delivery_error
                 return self.state()
             if not self._tables_ensured:
                 try:
@@ -290,16 +540,18 @@ class Agent:
             # support_alert_deliveries. Unconfigured channel means no
             # alert and no error; a delivery failure is recorded in
             # last_error but never stops the worker or the agent.
-            delivered, delivery_error = self._deliver_open_findings(
-                session_day, now)
-            self.alerts_sent_total += delivered
-            if delivered:
-                self.last_alert_at = now
+            # Today and yesterday: yesterday catches 17:00-18:00 and
+            # holiday findings (fix round 1, gap 1).
+            delivered, delivery_error = self._deliver_for_days(
+                now, self._delivery_days(session_day))
             self.last_error = delivery_error
             self._backoff = 0
         except Exception as ex:
             self.last_error = type(ex).__name__
             self._backoff += 1
+            # Phase 1: a Turso read blocked by quota is a SEV1
+            # finding, raised from the exception text.
+            self._report_turso_read_blocked(ex, now)
         self._publish()
         return self.state()
 
@@ -318,18 +570,28 @@ class Agent:
                 break
             mult = min(2 ** self._backoff, MAX_BACKOFF_MULTIPLIER)
             total = self.interval_s * mult
-            for _ in range(total):
+            for second in range(total):
                 if stop_fn():
                     break
                 sleep_fn(1)
+                # Phase 1: the ops pass runs every 15 min between
+                # cycles, so a snapshot-only problem is caught even
+                # when the next v3 cycle is 30 min away. Due-gated,
+                # so this is a no-op when the pass is not due.
+                if (second + 1) % 60 == 0:
+                    self._maybe_run_ops_pass()
 
 
-def start_agent_thread(store, namespace, config, state_fn, stop_fn):
+def start_agent_thread(store, namespace, config, state_fn, stop_fn,
+                       health_snapshot_fn=None):
     """Start the agent in a daemon thread; returns (Agent, Thread)
-    or (None, None) when disabled. The caller owns `stop_fn`."""
+    or (None, None) when disabled. The caller owns `stop_fn`.
+    `health_snapshot_fn` is the in-process /health snapshot getter
+    (Phase 1 ops pass); None means no ops pass."""
     if not agent_enabled():
         return None, None
-    agent = Agent(store, namespace, config, state_fn=state_fn)
+    agent = Agent(store, namespace, config, state_fn=state_fn,
+                  health_snapshot_fn=health_snapshot_fn)
     thread = threading.Thread(
         target=agent.serve_forever, args=(stop_fn,), daemon=True)
     thread.start()

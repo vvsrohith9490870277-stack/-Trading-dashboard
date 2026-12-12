@@ -211,9 +211,11 @@ LEGACY_SEV_TO_SQL = {
 
 EXTENDED_SUPPORT_SCHEMA = """CREATE TABLE IF NOT EXISTS support_episodes(namespace TEXT NOT NULL,episode_id TEXT NOT NULL,session_day TEXT NOT NULL,expectation TEXT NOT NULL,detector TEXT NOT NULL,finding_id TEXT NOT NULL,base_severity TEXT NOT NULL,current_severity TEXT NOT NULL,occurrence_count INTEGER NOT NULL DEFAULT 1,cumulative_blind_seconds REAL NOT NULL DEFAULT 0,escalated INTEGER NOT NULL DEFAULT 0,informed_escalation INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL CHECK(status IN('OPEN','CLOSED')),opened_at TEXT NOT NULL,updated_at TEXT NOT NULL,closed_at TEXT,details_json TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(namespace,episode_id));
 CREATE TABLE IF NOT EXISTS support_detector_runs(run_id TEXT PRIMARY KEY,namespace TEXT NOT NULL,session_day TEXT NOT NULL,ran_at TEXT NOT NULL,findings_evaluated INTEGER NOT NULL,findings_created INTEGER NOT NULL,details_json TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS support_detector_runs_namespace_ran_idx ON support_detector_runs(namespace,ran_at);
 CREATE TABLE IF NOT EXISTS support_exports(export_id TEXT PRIMARY KEY,namespace TEXT NOT NULL,session_day TEXT NOT NULL,exported_at TEXT NOT NULL,json_path TEXT NOT NULL,markdown_path TEXT,sha256_hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS support_heartbeats(heartbeat_id INTEGER PRIMARY KEY AUTOINCREMENT,namespace TEXT NOT NULL,session_day TEXT NOT NULL,heartbeat_at TEXT NOT NULL,source TEXT NOT NULL DEFAULT 'systemd_timer',status TEXT NOT NULL DEFAULT 'ok');
-CREATE TABLE IF NOT EXISTS support_approvals(batch_id TEXT PRIMARY KEY,session_day TEXT NOT NULL,decision TEXT NOT NULL CHECK(decision IN('APPROVE','DECLINE','HOLD')),approved_changes_json TEXT NOT NULL,commit_shas_json TEXT NOT NULL,subset_tree_sha TEXT,actor TEXT NOT NULL,chat_turn_verified INTEGER NOT NULL DEFAULT 1,recorded_at TEXT NOT NULL,voided INTEGER NOT NULL DEFAULT 0,void_reason TEXT);\nCREATE TABLE IF NOT EXISTS support_alert_deliveries(id INTEGER PRIMARY KEY AUTOINCREMENT,namespace TEXT NOT NULL,dedupe_key TEXT NOT NULL,session_day TEXT NOT NULL,channel TEXT NOT NULL,delivered_at TEXT NOT NULL,finding_id TEXT NOT NULL,severity TEXT NOT NULL,status TEXT NOT NULL,error TEXT);"""
+CREATE TABLE IF NOT EXISTS support_approvals(batch_id TEXT PRIMARY KEY,session_day TEXT NOT NULL,decision TEXT NOT NULL CHECK(decision IN('APPROVE','DECLINE','HOLD')),approved_changes_json TEXT NOT NULL,commit_shas_json TEXT NOT NULL,subset_tree_sha TEXT,actor TEXT NOT NULL,chat_turn_verified INTEGER NOT NULL DEFAULT 1,recorded_at TEXT NOT NULL,voided INTEGER NOT NULL DEFAULT 0,void_reason TEXT);\nCREATE TABLE IF NOT EXISTS support_alert_deliveries(id INTEGER PRIMARY KEY AUTOINCREMENT,namespace TEXT NOT NULL,dedupe_key TEXT NOT NULL,session_day TEXT NOT NULL,channel TEXT NOT NULL,delivered_at TEXT NOT NULL,finding_id TEXT NOT NULL,severity TEXT NOT NULL,status TEXT NOT NULL,error TEXT);
+CREATE INDEX IF NOT EXISTS support_alert_deliveries_dedupe_idx ON support_alert_deliveries(namespace,dedupe_key,status);"""
 
 
 ALLOWED_WRITE_TABLES = (
@@ -459,12 +461,38 @@ def verify_findings_chain(db, namespace):
     return failures
 
 
+def _redact_details(details):
+    """Redact finding detail before it is stored or shown.
+
+    Runs every string through i22_alert._redact (lazy import: that
+    module imports this one lazily, so a top-level import would be a
+    cycle) so no DB URL, token, ntfy topic, Fyers ID or credential
+    pattern is ever written to support_findings. Non-string values
+    pass through unchanged. Redaction happens BEFORE hashing, so the
+    stored payload and the chain hash always agree, and redacting an
+    already-redacted value is a no-op.
+    """
+    import os
+
+    import i22_alert
+    if details is None:
+        return None
+    if isinstance(details, str):
+        return i22_alert._redact(details, os.environ)
+    if isinstance(details, dict):
+        return {k: _redact_details(v) for k, v in details.items()}
+    if isinstance(details, (list, tuple)):
+        return [_redact_details(v) for v in details]
+    return details
+
+
 def append_finding(db, namespace, detector, correlation_id, first_event_at, session_day, severity='WARN', status='OPEN', details=None, observation_only=True, notified=False, recorded_at=None, actor='support_agent'):
     """Append an initial OPEN finding idempotently without mutating existing rows."""
     if status not in VALID_STATUSES:
         raise ValueError('invalid_finding_status')
     if severity not in VALID_SEVERITIES:
         raise ValueError('invalid_finding_severity')
+    details = _redact_details(details)
     session_day = ist_session_day(session_day)
     # Reruns and repeated events must not mint a second finding_id just because first_event_at differs
     # (finding_id hashes detector + correlation_id + first_event_at).
@@ -526,6 +554,7 @@ def transition_finding(db, namespace, fid, new_status, note=None, recorded_at=No
         user_details['status_note'] = str(note)
     if extra_details:
         user_details.update(extra_details)
+    user_details = _redact_details(user_details)
     sev = new_severity or prev_sev
     stamp = recorded_at or _utc_now()
     obs_flag = int(latest['observation_only'])
@@ -2087,6 +2116,517 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
         'results': results,
         'not_evaluable': not_evaluable,
     }
+
+
+# ---------------------------------------------------------------------------
+# Ops pass (Good Support Agent, Phase 1).
+#
+# A light 15-minute pass that runs on weekdays 07:45-18:00 IST (NOT
+# the calendar: it must keep watching even on a holiday, when the
+# heavy v3 suite does not run). It evaluates snapshot-only detectors
+# against the in-process /health snapshot the Render supervisor
+# already holds: zero Turso reads in the normal case. Detection reads
+# are capped at 300 rows / 5 statements by read_budget.OpsPassBudget;
+# finding recording is the standard append_finding path and is not
+# charged against the detection cap. The pass records one
+# support_detector_runs row per run (run_id 'ops:...') and never
+# writes any trading table: every write goes through
+# _write_support_only. It never auto-fixes, auto-trades,
+# auto-deploys, auto-restarts, or changes any setting.
+# ---------------------------------------------------------------------------
+
+OPS_PASS_INTERVAL_S = 900
+OPS_WINDOW_START = (7, 45)
+OPS_WINDOW_END = (18, 0)
+OPS_FYERS_BUDGET_WARN = 2500
+OPS_FYERS_BUDGET_LIMIT = 4000
+OPS_RENDER_MEMORY_LIMIT_MB = 450
+OPS_HEARTBEAT_STALE_S = 600
+OPS_JOB_SLOT_GRACE_MIN = 30
+OPS_CALENDAR_EXPIRY_DAYS = 14
+
+# Substrings that mark a Turso read as BLOCKED (quota), not merely
+# failed. A bare TURSO_OPERATION_FAILED is a generic transient
+# bucket and does not match on its own.
+TURSO_BLOCK_SIGNALS = (
+    'blocked', 'quota', 'rate limit', 'ratelimit', 'too many requests',
+    '429', 'read limit', 'limit exceeded',
+)
+
+
+def in_ops_pass_window(now):
+    """True on a weekday between 07:45 and 18:00 IST (not the calendar)."""
+    if now is None:
+        return False
+    local = now.astimezone(IST) if getattr(now, 'tzinfo', None) else now.replace(tzinfo=IST)
+    if local.weekday() >= 5:
+        return False
+    start = dt_time(*OPS_WINDOW_START)
+    end = dt_time(*OPS_WINDOW_END)
+    return start <= local.time() < end
+
+
+def _ops_finding(detector, correlation_id, severity, details):
+    return {'detector': detector, 'correlation_id': correlation_id,
+            'severity': severity, 'details': details}
+
+
+def detect_turso_read_blocked(error_text, session_day):
+    """SEV1 finding when a Turso read was BLOCKED (quota).
+
+    Matches the exception text of any failing query against
+    TURSO_BLOCK_SIGNALS. Returns a finding dict or None. The error
+    text is redacted and truncated before it is stored.
+    """
+    text = str(error_text or '')
+    lowered = text.lower()
+    if not any(signal in lowered for signal in TURSO_BLOCK_SIGNALS):
+        return None
+    details = _redact_details({
+        'reason': 'turso_read_blocked',
+        'error': text[:500],
+    })
+    return _ops_finding('turso_read_blocked',
+                        f'turso_read_blocked:{session_day}', 'SEV1', details)
+
+
+def _detect_render_health(snapshot, day, now):
+    """SEV1 when Render memory is over the 450 MB cap; SEV2 when the
+    worker heartbeat is stale by more than 10 minutes.
+
+    The cap covers the whole service: supervisor RSS (memory_mb;
+    rss_mb is the same value in the snapshot) plus job children
+    (children_rss_mb), which are separate processes. Comparing the
+    supervisor alone misses a fat job child (should-fix, Grok review
+    2.1 item 6)."""
+    findings = []
+    memory = snapshot.get('memory_mb')
+    if memory is None:
+        memory = snapshot.get('rss_mb')
+    children = snapshot.get('children_rss_mb')
+    try:
+        memory = float(memory) if memory is not None else None
+    except (TypeError, ValueError):
+        memory = None
+    try:
+        children = float(children) if children is not None else 0.0
+    except (TypeError, ValueError):
+        children = 0.0
+    rss = (memory + children) if memory is not None else None
+    if rss is not None and rss > OPS_RENDER_MEMORY_LIMIT_MB:
+        findings.append(_ops_finding(
+            'render_health', f'render_health:memory:{day}', 'SEV1',
+            {'reason': 'memory_over_cap', 'rss_mb': rss,
+             'memory_mb': memory, 'children_rss_mb': children,
+             'memory_limit_mb': OPS_RENDER_MEMORY_LIMIT_MB}))
+    worker = snapshot.get('worker') or {}
+    heartbeat_age = worker.get('last_heartbeat_age_s')
+    if heartbeat_age is not None:
+        try:
+            heartbeat_age = float(heartbeat_age)
+        except (TypeError, ValueError):
+            heartbeat_age = None
+    if heartbeat_age is not None and heartbeat_age > OPS_HEARTBEAT_STALE_S:
+        findings.append(_ops_finding(
+            'render_health', f'render_health:heartbeat:{day}', 'SEV2',
+            {'reason': 'worker_heartbeat_stale',
+             'last_heartbeat_age_s': heartbeat_age,
+             'heartbeat_stale_seconds': OPS_HEARTBEAT_STALE_S}))
+    return findings
+
+
+def _detect_job_slots(snapshot, day, now, config=None):
+    """SEV2 for each fixed-time job whose slot today passed (30 min
+    grace) without an ok or running run.
+
+    Uses the snapshot's schedule.jobs (last_status, last_run_at,
+    next_run_at). A job whose next run is still today has not missed
+    its slot; a job with no next_run_at has no fixed slot
+    (record_outages) and is skipped. The scan job is excluded: the
+    v3 scan_missed detector already covers it. On a non-trading day
+    (NSE holiday) no job is expected to run, so nothing is flagged
+    (fix round 1, gap 3). `config` carries the calendar (holidays,
+    special_sessions); when it is None, is_trading_day falls back to
+    the repo config.json.
+    """
+    findings = []
+    jobs = (snapshot.get('schedule') or {}).get('jobs') or {}
+    today = now.astimezone(IST).date() if getattr(now, 'tzinfo', None) else now.date()
+    # Fix round 1, gap 3: on a non-trading day (NSE holiday) no job
+    # is expected to run, so a slot that "passed" is not a miss.
+    # Without this, every fixed job flags a false SEV2 on a holiday.
+    if not is_trading_day(today, cfg=config):
+        return []
+    for name, job in jobs.items():
+        if name == 'scan':
+            continue
+        if not isinstance(job, dict):
+            continue
+        # A disabled job is not expected to run (Senior should-fix):
+        # its slot passing is not a miss.
+        if job.get('enabled', True) is False or job.get('enabled') == 0:
+            continue
+        next_run_at = job.get('next_run_at')
+        if not next_run_at:
+            continue
+        try:
+            nxt = parse_ist(str(next_run_at))
+        except Exception:
+            continue
+        if nxt.date() <= today:
+            continue
+        slot_time = datetime.combine(today, nxt.time(), tzinfo=IST)
+        if now.astimezone(IST) < slot_time + timedelta(minutes=OPS_JOB_SLOT_GRACE_MIN):
+            continue
+        last_status = job.get('last_status')
+        if last_status in ('ok', 'running'):
+            continue
+        findings.append(_ops_finding(
+            'job_slots', f'job_slots:{day}:{name}', 'SEV2',
+            {'reason': 'job_slot_missed', 'job': name,
+             'slot_at': slot_time.isoformat(),
+             'last_status': last_status,
+             'last_run_at': job.get('last_run_at'),
+             'next_run_at': next_run_at}))
+    return findings
+
+
+def _detect_fyers_budget(snapshot, day, now):
+    """SEV2 at 2,500 Fyers calls/day, SEV1 at the 4,000/day limit."""
+    fb = snapshot.get('fyers_budget') or {}
+    used = fb.get('day_used')
+    if used is None:
+        return []
+    try:
+        used = float(used)
+    except (TypeError, ValueError):
+        return []
+    limit = fb.get('per_day_limit') or OPS_FYERS_BUDGET_LIMIT
+    try:
+        limit = float(limit)
+    except (TypeError, ValueError):
+        limit = float(OPS_FYERS_BUDGET_LIMIT)
+    if used >= limit:
+        severity, reason = 'SEV1', 'fyers_budget_over_limit'
+    elif used >= OPS_FYERS_BUDGET_WARN:
+        severity, reason = 'SEV2', 'fyers_budget_high'
+    else:
+        return []
+    return [_ops_finding('fyers_budget_alert', f'fyers_budget_alert:{day}',
+                         severity, {'reason': reason, 'day_used': used,
+                                    'per_day_limit': limit})]
+
+
+def _detect_adaptive_blocked(snapshot, day, now):
+    """SEV1 when the adaptive EOD simulation is BLOCKED.
+
+    Primary signal: the adaptive_eod schedule entry's last_status is
+    'blocked' (its last_error_code names the BLOCKED_* cause).
+    Fallback, only when the schedule entry carries no status at all:
+    any 'blocked' run in today's job counts.
+    """
+    jobs = (snapshot.get('schedule') or {}).get('jobs') or {}
+    adaptive = jobs.get('adaptive_eod') or {}
+    if isinstance(adaptive, dict) and adaptive.get('last_status'):
+        if adaptive.get('last_status') != 'blocked':
+            return []
+        return [_ops_finding(
+            'adaptive_blocked', f'adaptive_blocked:{day}', 'SEV1',
+            {'reason': 'adaptive_blocked',
+             'simulation_status': adaptive.get('last_error_code'),
+             'last_run_at': adaptive.get('last_run_at')})]
+    blocked = (snapshot.get('jobs_today') or {}).get('blocked') or 0
+    try:
+        blocked = int(blocked)
+    except (TypeError, ValueError):
+        blocked = 0
+    if blocked <= 0:
+        return []
+    return [_ops_finding('adaptive_blocked', f'adaptive_blocked:{day}',
+                         'SEV1', {'reason': 'adaptive_blocked',
+                                  'blocked_jobs_today': blocked})]
+
+
+def _detect_calendar_expiry(config, day, now):
+    """SEV2 within 14 days of the calendar expiring, SEV1 once it has.
+
+    Reads the config value only; the calendar lines are frozen and
+    are never edited by this detector.
+    """
+    valid_through = (config or {}).get('calendar_valid_through')
+    if not valid_through:
+        return []
+    try:
+        end = date.fromisoformat(str(valid_through))
+    except ValueError:
+        return []
+    today = now.astimezone(IST).date() if getattr(now, 'tzinfo', None) else now.date()
+    days_left = (end - today).days
+    if days_left < 0:
+        severity, reason = 'SEV1', 'calendar_expired'
+    elif days_left <= OPS_CALENDAR_EXPIRY_DAYS:
+        severity, reason = 'SEV2', 'calendar_expiring'
+    else:
+        return []
+    return [_ops_finding('calendar_expiry', f'calendar_expiry:{day}',
+                         severity, {'reason': reason,
+                                    'calendar_valid_through': valid_through,
+                                    'days_left': days_left})]
+
+
+def _ops_detector_render_health(snapshot, config, day, now, budget):
+    return _detect_render_health(snapshot, day, now)
+
+
+def _ops_detector_job_slots(snapshot, config, day, now, budget):
+    return _detect_job_slots(snapshot, day, now, config=config)
+
+
+def _ops_detector_fyers_budget(snapshot, config, day, now, budget):
+    return _detect_fyers_budget(snapshot, day, now)
+
+
+def _ops_detector_adaptive_blocked(snapshot, config, day, now, budget):
+    return _detect_adaptive_blocked(snapshot, day, now)
+
+
+def _ops_detector_calendar_expiry(snapshot, config, day, now, budget):
+    return _detect_calendar_expiry(config, day, now)
+
+
+OPS_PASS_DETECTORS = (
+    _ops_detector_render_health,
+    _ops_detector_job_slots,
+    _ops_detector_fyers_budget,
+    _ops_detector_adaptive_blocked,
+    _ops_detector_calendar_expiry,
+)
+
+# Finding detector names the ops pass owns. At the end of a pass,
+# today's OPEN findings from a detector that ran successfully but
+# were not re-detected are resolved (should-fix, Grok review 2.1
+# item 4). turso_read_blocked is deliberately not here: it is
+# reported from cycle errors, and a quiet ops pass does not prove
+# the block cleared.
+OPS_DETECTOR_NAMES = (
+    'render_health', 'job_slots', 'fyers_budget_alert',
+    'adaptive_blocked', 'calendar_expiry',
+)
+_OPS_WRAPPER_DETECTOR = {
+    '_ops_detector_render_health': 'render_health',
+    '_ops_detector_job_slots': 'job_slots',
+    '_ops_detector_fyers_budget': 'fyers_budget_alert',
+    '_ops_detector_adaptive_blocked': 'adaptive_blocked',
+    '_ops_detector_calendar_expiry': 'calendar_expiry',
+}
+
+
+def _store_rows_read(db):
+    """(total, source) from the store's rows_read counter, or
+    (None, reason). Never raises: measuring must not break the pass."""
+    import read_budget
+    try:
+        return read_budget.store_rows_read(db)
+    except Exception:
+        return None, 'rows_read_unavailable'
+
+
+def _resolve_cleared_ops_findings(db, namespace, day, covered, detected,
+                                  stamp):
+    """Resolve today's OPEN ops findings not re-detected this pass.
+
+    Only detectors in `covered` (ran successfully this pass) are
+    considered, so a failing detector never resolves its findings.
+    Transitions go through transition_finding (append-only, support
+    tables only). Returns (resolved_count, errors)."""
+    covered = [d for d in OPS_DETECTOR_NAMES if d in covered]
+    if not covered:
+        return 0, []
+    placeholders = ','.join('?' * len(covered))
+    try:
+        rows = db.query(
+            'SELECT finding_id,detector,correlation_id,status,'
+            'status_seq,details_json FROM support_findings f'
+            ' WHERE namespace=? AND session_day=?'
+            f' AND detector IN ({placeholders})'
+            ' AND status_seq=(SELECT MAX(status_seq)'
+            ' FROM support_findings'
+            ' WHERE namespace=f.namespace'
+            ' AND finding_id=f.finding_id)',
+            (namespace, day, *covered))
+    except Exception as ex:  # noqa: BLE001 - resolve is best effort
+        return 0, [f'resolve_error:{type(ex).__name__}']
+    resolved = 0
+    errors = []
+    for row in rows:
+        try:
+            chain = json.loads(row.get('details_json') or '{}').get(
+                '_chain', {})
+        except Exception:
+            chain = {}
+        status = chain.get('status', row.get('status'))
+        if status != 'OPEN':
+            continue
+        if (row.get('detector'), row.get('correlation_id')) in detected:
+            continue
+        try:
+            transition_finding(
+                db, namespace, row['finding_id'], 'RESOLVED',
+                note='ops_condition_cleared', recorded_at=stamp,
+                extra_details={'resolved_by': 'ops_pass'})
+            resolved += 1
+        except Exception as ex:  # noqa: BLE001
+            errors.append(f'resolve_error:{type(ex).__name__}')
+    return resolved, errors
+
+
+def run_ops_pass(db, namespace, snapshot, config, now=None, detectors=None,
+                 budget=None):
+    """Run one ops pass: evaluate snapshot detectors, record findings.
+
+    `detectors` is the list of detector callables, each taking
+    (snapshot, config, day, now, budget) and returning finding dicts;
+    it defaults to OPS_PASS_DETECTORS. A detector may charge its
+    Turso reads against `budget` (OpsPassBudget, 300 rows / 5
+    statements); charging past the cap raises OpsPassBudgetExceeded
+    and stops the pass. Findings already recorded stand, and the
+    pass's support_detector_runs row records the error.
+
+    At the end of the pass, today's OPEN ops findings from detectors
+    that ran successfully but were not re-detected are transitioned
+    to RESOLVED (so reminders stop and the RESOLVED message fires);
+    a resolved finding that recurs is transitioned back to OPEN.
+    The store's real rows_read delta around the whole pass (detector
+    reads, finding recording and resolve reads) is measured and
+    reported in budget['rows_read_delta'] when the store exposes a
+    counter (should-fix, Grok review 2.1 item 5).
+
+    Returns {'ran', 'session_day', 'evaluated', 'created', 'resolved',
+    'reopened', 'error', 'budget'}. Never raises for a detector
+    error: a failing detector is recorded in the run row and the
+    others still run.
+    """
+    import uuid
+
+    import read_budget
+    now = now or datetime.now(IST)
+    if getattr(now, 'tzinfo', None) is None:
+        now = now.replace(tzinfo=IST)
+    day = ist_session_day(now)
+    stamp = now.isoformat() if isinstance(now, datetime) else str(now)
+    if snapshot is None:
+        return {'ran': False, 'session_day': day, 'evaluated': 0,
+                'created': 0, 'resolved': 0, 'reopened': 0,
+                'error': 'no_snapshot', 'budget': None}
+    budget = budget if budget is not None else read_budget.OpsPassBudget()
+    detectors = detectors if detectors is not None else OPS_PASS_DETECTORS
+    evaluated = 0
+    created = 0
+    reopened = 0
+    errors = []
+    ran_detectors = []
+    covered = set()
+    detected = set()
+    rows_read_before, rows_read_source = _store_rows_read(db)
+    for detector in detectors:
+        name = getattr(detector, '__name__', str(detector))
+        ran_detectors.append(name)
+        try:
+            findings = detector(snapshot, config, day, now, budget) or []
+        except read_budget.OpsPassBudgetExceeded as ex:
+            errors.append(str(ex))
+            break
+        except Exception as ex:  # noqa: BLE001 - one bad detector must not stop the pass
+            errors.append(f'detector_error:{name}:{type(ex).__name__}')
+            continue
+        covered_name = _OPS_WRAPPER_DETECTOR.get(name)
+        if covered_name:
+            covered.add(covered_name)
+        for finding in findings:
+            evaluated += 1
+            det_name = finding.get('detector') or name
+            corr_id = finding.get('correlation_id') or f'{name}:{day}'
+            detected.add((det_name, corr_id))
+            if det_name in OPS_DETECTOR_NAMES:
+                covered.add(det_name)
+            try:
+                result = append_finding(
+                    db, namespace, det_name, corr_id,
+                    stamp, day, severity=finding.get('severity') or 'SEV3',
+                    status='OPEN', details=finding.get('details') or {},
+                    observation_only=True, notified=False,
+                    recorded_at=stamp)
+                if result.get('created'):
+                    created += 1
+                elif result.get('status') == 'RESOLVED':
+                    # Cleared earlier today and now recurring: reopen
+                    # so reminders/delivery see it as open again. An
+                    # ACKNOWLEDGED/WONT_FIX human decision is left
+                    # alone.
+                    transition_finding(
+                        db, namespace, result['finding_id'], 'OPEN',
+                        note='ops_condition_recurred',
+                        recorded_at=stamp,
+                        extra_details={'reopened_by': 'ops_pass'})
+                    reopened += 1
+            except Exception as ex:  # noqa: BLE001 - recording must not stop the pass
+                errors.append(
+                    f'record_error:{name}:{type(ex).__name__}')
+    resolved, resolve_errors = _resolve_cleared_ops_findings(
+        db, namespace, day, covered, detected, stamp)
+    errors.extend(resolve_errors)
+    error = '; '.join(errors) if errors else None
+    run_id = f'ops:{day}:{uuid.uuid4().hex[:12]}'
+    try:
+        _write_support_only(db, [(
+            'INSERT INTO support_detector_runs(run_id,namespace,session_day,'
+            'ran_at,findings_evaluated,findings_created,details_json)'
+            ' VALUES(?,?,?,?,?,?,?)',
+            (run_id, namespace, day, stamp, evaluated, created,
+             json.dumps({'detectors': ran_detectors,
+                         'budget': budget.summary(), 'error': error,
+                         'resolved': resolved, 'reopened': reopened},
+                        sort_keys=True, separators=(',', ':'))),
+        )])
+    except Exception as ex:  # noqa: BLE001 - the run row is bookkeeping, not the pass
+        if error is None:
+            error = f'run_row_error:{type(ex).__name__}'
+        else:
+            error = f'{error}; run_row_error:{type(ex).__name__}'
+    rows_read_after, _source = _store_rows_read(db)
+    budget_summary = budget.summary()
+    if rows_read_before is not None and rows_read_after is not None:
+        budget_summary['rows_read_delta'] = max(
+            0, rows_read_after - rows_read_before)
+        budget_summary['rows_read_source'] = rows_read_source
+    else:
+        budget_summary['rows_read_delta'] = None
+        budget_summary['rows_read_source'] = rows_read_source
+    return {'ran': True, 'session_day': day, 'evaluated': evaluated,
+            'created': created, 'resolved': resolved,
+            'reopened': reopened, 'error': error,
+            'budget': budget_summary}
+
+
+def last_ops_pass_at(db, namespace):
+    """Newest ops-pass run time (ISO) from support_detector_runs, or
+    None when no ops pass has run yet or the read fails.
+
+    Bounded read (should-fix, Grok review 2.1 item 5): the
+    (namespace, ran_at) index seeks this namespace's newest runs and
+    LIMIT 1 stops at the first ops row, instead of a MAX() scan of
+    the whole table once per process."""
+    try:
+        rows = db.query(
+            'SELECT ran_at AS last_at FROM support_detector_runs'
+            " WHERE namespace=? AND run_id LIKE 'ops:%'"
+            ' ORDER BY ran_at DESC LIMIT 1',
+            (namespace,))
+    except Exception:
+        return None
+    if not rows:
+        return None
+    return rows[0].get('last_at')
 
 
 def build_nov9_replay_fixture(db, namespace=None):
