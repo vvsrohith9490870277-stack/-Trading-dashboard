@@ -7,7 +7,10 @@ Findings are append-only and SHA-256 hash-chained; status transitions (OPEN, ACK
 RESOLVED, WONT_FIX, VERIFIED) insert new rows with incrementing status_seq and actor attribution,
 and never update or delete prior rows.
 """
-import csv, hashlib, json, math, re, sqlite3
+import csv, hashlib, json, math, os, re, sqlite3
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 import reconciliation as rec
@@ -200,6 +203,7 @@ def next_trading_day(day_val, cfg=None):
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS support_findings(namespace TEXT NOT NULL,finding_id TEXT NOT NULL,status_seq INTEGER NOT NULL,detector TEXT NOT NULL,correlation_id TEXT NOT NULL,first_event_at TEXT NOT NULL,session_day TEXT NOT NULL,severity TEXT NOT NULL CHECK(severity IN('SEV1','SEV2','SEV3','SEV4','INFO','WARN','ERROR','CRITICAL')),status TEXT NOT NULL CHECK(status IN('OPEN','ACKNOWLEDGED','RESOLVED','WONT_FIX','VERIFIED')),observation_only INTEGER NOT NULL DEFAULT 1,notified INTEGER NOT NULL DEFAULT 0,details_json TEXT NOT NULL,recorded_at TEXT NOT NULL,PRIMARY KEY(namespace,finding_id,status_seq));
 CREATE INDEX IF NOT EXISTS support_findings_session_idx ON support_findings(namespace,session_day,finding_id,status_seq);
+CREATE INDEX IF NOT EXISTS support_findings_recorded_idx ON support_findings(namespace,recorded_at);
 CREATE TABLE IF NOT EXISTS support_checkpoints(namespace TEXT PRIMARY KEY,last_recorded_at TEXT NOT NULL,last_event_id TEXT NOT NULL,last_decision_seq INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL);"""
 
 LEGACY_SEV_TO_SQL = {
@@ -2145,6 +2149,34 @@ OPS_HEARTBEAT_STALE_S = 600
 OPS_JOB_SLOT_GRACE_MIN = 30
 OPS_CALENDAR_EXPIRY_DAYS = 14
 
+# Vercel dashboard probe (Good Support Agent, Phase 2). The
+# production dashboard URL comes from the DASHBOARD_URL env var
+# only; when it is unset the detector is off. overview + positions
+# are probed every ops pass in market hours; toppicks +
+# toppicks-performance at most twice a day (one probe per window),
+# because the uncached toppicks-performance read can cost ~7,780
+# rows. A cached 200 can hide a 503 for up to 5 minutes, so the
+# probe never sends refresh=1 and checks readAt is recent.
+VERCEL_PROBE_VIEWS_MARKET = ('overview', 'positions')
+VERCEL_PROBE_VIEWS_TOPPICKS = ('toppicks', 'toppicks-performance')
+VERCEL_PROBE_READAT_MAX_AGE_S = 600
+VERCEL_PROBE_TIMEOUT_S = 5
+# Daily toppicks windows (IST): ~08:50 and after 15:35.
+VERCEL_TOPPICKS_WINDOWS = (((8, 45), (9, 0)), ((15, 35), (15, 50)))
+
+# Once-a-day post-sync pass (Good Support Agent, Phase 2). Runs
+# once per trading day after 18:10 IST — cleanly after
+# sync_history (17:30) and adaptive_eod (17:45, up to 20 min)
+# finish — under its own read budget (read_budget.PostSyncBudget:
+# 3,000 rows, 10 statements), NOT the 300-row ops-pass cap, which
+# the daily-bars check alone would break (~692 rows per date).
+POST_SYNC_WINDOW_START = (18, 10)
+POST_SYNC_ARCHIVE_DATES = 5
+POST_SYNC_BARS_DATES = 2
+# Daily bars are checked for today and the previous session; a date
+# is complete when it holds the full 692-symbol universe.
+DAILY_BARS_EXPECTED = 692
+
 # Substrings that mark a Turso read as BLOCKED (quota), not merely
 # failed. A bare TURSO_OPERATION_FAILED is a generic transient
 # bucket and does not match on its own.
@@ -2394,12 +2426,209 @@ def _ops_detector_calendar_expiry(snapshot, config, day, now, budget):
     return _detect_calendar_expiry(config, day, now)
 
 
+# ---------------------------------------------------------------------------
+# Vercel dashboard probe (Good Support Agent, Phase 2).
+#
+# Probes the live Vercel dashboard API from the Render supervisor:
+# overview + positions every ops pass in market hours, toppicks +
+# toppicks-performance at most twice a day (one probe per window).
+# Never sends refresh=1: a cached 200 can hide a 503 for up to 5
+# minutes, so the probe checks the JSON namespace (paper_v2) and
+# that readAt is recent, and reports the error.code on a 503.
+# Each probe charges one statement against the ops-pass budget (the
+# Render side cannot measure the Vercel side's rows; the dashboard's
+# own 60 s CDN cache bounds the cost, and toppicks-performance is
+# capped at two probes a day because one uncached call can read
+# ~7,780 rows). The production URL comes from DASHBOARD_URL only;
+# when it is unset the detector is off.
+# ---------------------------------------------------------------------------
+
+def vercel_probe_url(env=None):
+    """Production dashboard URL, or None when it is not configured."""
+    env = os.environ if env is None else env
+    url = str(env.get('DASHBOARD_URL') or '').strip().rstrip('/')
+    return url or None
+
+
+def _probe_dashboard_view(url, view, timeout_s=VERCEL_PROBE_TIMEOUT_S):
+    """GET {url}/api/dashboard?view={view} (never refresh=1).
+
+    Returns (status, payload_dict_or_None, error_or_None). The
+    payload is parsed JSON when the body is JSON, else None. Never
+    raises.
+    """
+    target = '%s/api/dashboard?view=%s' % (
+        url, urllib.parse.quote(str(view), safe=''))
+    try:
+        req = urllib.request.Request(target, method='GET',
+                                     headers={'Accept': 'application/json'})
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = int(getattr(resp, 'status', 200) or 200)
+            body = resp.read()
+    except urllib.error.HTTPError as ex:
+        try:
+            body = ex.read()
+        except Exception:
+            body = b''
+        return int(ex.code), _probe_json(body), None
+    except Exception as ex:  # noqa: BLE001 - a failed probe is a finding
+        return None, None, '%s: %s' % (type(ex).__name__, ex)
+    return status, _probe_json(body), None
+
+
+def _probe_json(body):
+    try:
+        data = json.loads(body.decode('utf-8') if isinstance(body, bytes)
+                          else str(body))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _in_market_hours(config, now):
+    """True on a weekday inside the regular session (09:15-15:30 IST)."""
+    local = now.astimezone(IST) if getattr(now, 'tzinfo', None) else now
+    if local.weekday() >= 5:
+        return False
+    session = (config or {}).get('regular_session') or ['09:15', '15:30']
+    try:
+        start = dt_time(*[int(p) for p in str(session[0]).split(':')])
+        end = dt_time(*[int(p) for p in str(session[1]).split(':')])
+    except Exception:
+        start, end = dt_time(9, 15), dt_time(15, 30)
+    return start <= local.time() < end
+
+
+def _toppicks_window_now(now):
+    """Which daily toppicks window `now` is in (0, 1), or None."""
+    local = now.astimezone(IST) if getattr(now, 'tzinfo', None) else now
+    if local.weekday() >= 5:
+        return None
+    for index, ((sh, sm), (eh, em)) in enumerate(VERCEL_TOPPICKS_WINDOWS):
+        if dt_time(sh, sm) <= local.time() < dt_time(eh, em):
+            return index
+    return None
+
+
+# Toppicks windows already probed, per session day: {(day, window)}.
+# In-process only (like the Agent's blocked-report set); a restart
+# may re-probe the same window once, which stays within the
+# twice-a-day cap.
+_TOPPICKS_PROBED = set()
+
+
+def _reset_vercel_probe_state():
+    """Clear the toppicks probe state (tests only)."""
+    _TOPPICKS_PROBED.clear()
+
+
+def _evaluate_probe(view, status, payload, error, day, now):
+    """One finding dict for a probe outcome, or None when it is fine."""
+    cid = f'vercel_dashboard_health:{day}:{view}'
+    if error is not None:
+        return _ops_finding(
+            'vercel_dashboard_health', cid, 'SEV1',
+            {'reason': 'dashboard_unreachable', 'view': view,
+             'error': _redact_details(str(error))[:200]})
+    if status == 503:
+        code = None
+        if isinstance(payload, dict):
+            err = payload.get('error')
+            if isinstance(err, dict):
+                code = err.get('code')
+        return _ops_finding(
+            'vercel_dashboard_health', cid, 'SEV1',
+            {'reason': 'dashboard_503', 'view': view,
+             'error_code': code})
+    if status != 200:
+        return _ops_finding(
+            'vercel_dashboard_health', cid, 'SEV2',
+            {'reason': 'dashboard_http_error', 'view': view,
+             'status': status})
+    if not isinstance(payload, dict):
+        return _ops_finding(
+            'vercel_dashboard_health', cid, 'SEV2',
+            {'reason': 'dashboard_bad_response', 'view': view})
+    namespace = payload.get('namespace')
+    if namespace is not None and namespace != 'paper_v2':
+        return _ops_finding(
+            'vercel_dashboard_health', cid, 'SEV1',
+            {'reason': 'dashboard_wrong_namespace', 'view': view,
+             'namespace': str(namespace)})
+    read_at = payload.get('readAt')
+    if read_at is None:
+        return _ops_finding(
+            'vercel_dashboard_health', cid, 'SEV2',
+            {'reason': 'dashboard_stale_read', 'view': view,
+             'read_at': None})
+    try:
+        read_dt = datetime.fromisoformat(str(read_at))
+        if getattr(read_dt, 'tzinfo', None) is None:
+            read_dt = read_dt.replace(tzinfo=timezone.utc)
+        age = (now.astimezone(timezone.utc)
+               - read_dt.astimezone(timezone.utc)).total_seconds()
+    except Exception:
+        age = None
+    if age is None or age < 0 or age > VERCEL_PROBE_READAT_MAX_AGE_S:
+        return _ops_finding(
+            'vercel_dashboard_health', cid, 'SEV2',
+            {'reason': 'dashboard_stale_read', 'view': view,
+             'read_at': str(read_at)[:40]})
+    return None
+
+
+def _detect_vercel_dashboard(snapshot, config, day, now, budget,
+                             probe_fn=None, env=None):
+    """Probe the live Vercel dashboard API (see the section header).
+
+    `probe_fn(url, view)` is injectable for tests; the default is
+    the urllib probe above. Each view probed charges one statement
+    against the ops-pass budget. Returns finding dicts (possibly
+    empty). Never raises for a probe failure: a failed probe is a
+    finding, not an exception.
+    """
+    url = vercel_probe_url(env)
+    if not url:
+        return []
+    probe = probe_fn or _probe_dashboard_view
+    views = []
+    if _in_market_hours(config, now):
+        views.extend(VERCEL_PROBE_VIEWS_MARKET)
+    window = _toppicks_window_now(now)
+    window_key = None
+    if window is not None:
+        window_key = (day, window)
+        if window_key not in _TOPPICKS_PROBED:
+            views.extend(VERCEL_PROBE_VIEWS_TOPPICKS)
+    findings = []
+    for view in views:
+        budget.charge(0)
+        try:
+            status, payload, error = probe(url, view)
+        except Exception as ex:  # noqa: BLE001 - probe is a finding
+            status, payload, error = None, None, (
+                '%s: %s' % (type(ex).__name__, ex))
+        found = _evaluate_probe(view, status, payload, error, day, now)
+        if found is not None:
+            findings.append(found)
+    # Mark the toppicks window probed only after the probes ran, so
+    # a budget stop retries the window on the next pass.
+    if window_key is not None and views:
+        _TOPPICKS_PROBED.add(window_key)
+    return findings
+
+
+def _ops_detector_vercel_dashboard(snapshot, config, day, now, budget):
+    return _detect_vercel_dashboard(snapshot, config, day, now, budget)
+
+
 OPS_PASS_DETECTORS = (
     _ops_detector_render_health,
     _ops_detector_job_slots,
     _ops_detector_fyers_budget,
     _ops_detector_adaptive_blocked,
     _ops_detector_calendar_expiry,
+    _ops_detector_vercel_dashboard,
 )
 
 # Finding detector names the ops pass owns. At the end of a pass,
@@ -2410,7 +2639,7 @@ OPS_PASS_DETECTORS = (
 # the block cleared.
 OPS_DETECTOR_NAMES = (
     'render_health', 'job_slots', 'fyers_budget_alert',
-    'adaptive_blocked', 'calendar_expiry',
+    'adaptive_blocked', 'calendar_expiry', 'vercel_dashboard_health',
 )
 _OPS_WRAPPER_DETECTOR = {
     '_ops_detector_render_health': 'render_health',
@@ -2418,6 +2647,7 @@ _OPS_WRAPPER_DETECTOR = {
     '_ops_detector_fyers_budget': 'fyers_budget_alert',
     '_ops_detector_adaptive_blocked': 'adaptive_blocked',
     '_ops_detector_calendar_expiry': 'calendar_expiry',
+    '_ops_detector_vercel_dashboard': 'vercel_dashboard_health',
 }
 
 
@@ -2621,6 +2851,237 @@ def last_ops_pass_at(db, namespace):
             'SELECT ran_at AS last_at FROM support_detector_runs'
             " WHERE namespace=? AND run_id LIKE 'ops:%'"
             ' ORDER BY ran_at DESC LIMIT 1',
+            (namespace,))
+    except Exception:
+        return None
+    if not rows:
+        return None
+    return rows[0].get('last_at')
+
+
+# ---------------------------------------------------------------------------
+# Once-a-day post-sync pass (Good Support Agent, Phase 2).
+#
+# Runs once per trading day after 18:10 IST (due-gated on the
+# support_detector_runs row, run_id 'postsync:...'), under its own
+# read budget (read_budget.PostSyncBudget: 3,000 rows, 10
+# statements). Its detectors read Turso directly — unlike the
+# snapshot-only ops pass — but each read is one indexed seek per
+# date. Findings are recorded exactly like ops-pass findings, and
+# the pass's run row carries the same shape. It never auto-fixes,
+# auto-trades, auto-deploys, auto-restarts, or changes any setting.
+# ---------------------------------------------------------------------------
+
+def in_post_sync_window(now, config=None):
+    """True on a trading day at or after 18:10 IST.
+
+    No upper bound: the pass is due-gated once per day, so a late
+    run (after a restart, say) is still the day's only run. Uses
+    is_trading_day (weekdays minus NSE holidays), not the calendar,
+    so it does not go silent when the calendar expires — but after
+    the calendar expires an unlisted holiday would read as a session
+    day, so a missing-bars finding then needs a human check.
+    """
+    if now is None:
+        return False
+    local = now.astimezone(IST) if getattr(now, 'tzinfo', None) else now
+    if local.weekday() >= 5:
+        return False
+    if local.time() < dt_time(*POST_SYNC_WINDOW_START):
+        return False
+    return is_trading_day(local.date(), cfg=config)
+
+
+def _recent_session_days(config, today, count):
+    """The last `count` trading days up to and including `today`.
+
+    Walks back with is_trading_day (weekdays minus NSE holidays).
+    Returns newest-first ISO date strings; fewer than `count` when
+    the walk hits the 14-day lookback (a long holiday stretch).
+    """
+    days = []
+    cur = today
+    for _ in range(14):
+        if is_trading_day(cur, cfg=config):
+            days.append(cur.isoformat())
+            if len(days) >= count:
+                break
+        cur = cur - timedelta(days=1)
+    return days
+
+
+def _detect_archive_coverage(db, config, day, now, budget):
+    """SEV1 when the bhavcopy archive is empty or the latest session
+    date has no rows; SEV2 when only an older checked date is missing.
+
+    One indexed presence probe per date (SELECT 1 ... WHERE
+    trade_date=? LIMIT 1 on the (trade_date, symbol) primary key)
+    over the last POST_SYNC_ARCHIVE_DATES session dates — never
+    COUNT(DISTINCT trade_date) over the whole archive. Each probe
+    charges the rows it returns (0 or 1).
+    """
+    today = (now.astimezone(IST).date()
+             if getattr(now, 'tzinfo', None) else now.date())
+    dates = _recent_session_days(config, today, POST_SYNC_ARCHIVE_DATES)
+    if not dates:
+        return []
+    missing = []
+    for d in dates:
+        rows = db.query(
+            'SELECT 1 AS present FROM bhavcopy_series_archive'
+            ' WHERE trade_date=? LIMIT 1', (d,))
+        budget.charge(len(rows))
+        if not rows:
+            missing.append(d)
+    if not missing:
+        return []
+    if len(missing) == len(dates):
+        severity, reason = 'SEV1', 'archive_empty'
+    elif dates[0] in missing:
+        severity, reason = 'SEV1', 'archive_stalled'
+    else:
+        severity, reason = 'SEV2', 'archive_date_missing'
+    return [_ops_finding('archive_coverage', f'archive_coverage:{day}',
+                         severity, {'reason': reason,
+                                    'checked_dates': dates,
+                                    'missing_dates': missing})]
+
+
+def _detect_daily_bars_present(db, config, day, now, budget):
+    """SEV1 when a checked date has no daily bars at all; SEV2 when
+    it holds fewer than the full 692-symbol universe.
+
+    One COUNT(*) per date (WHERE trade_date=? on the (trade_date,
+    symbol) primary key) for today and the previous session only —
+    never GROUP BY trade_date over the table. Each COUNT charges the
+    date's row count (the rows the statement scans), so two full
+    dates charge ~1,384 of the 3,000-row cap.
+    """
+    today = (now.astimezone(IST).date()
+             if getattr(now, 'tzinfo', None) else now.date())
+    dates = _recent_session_days(config, today, POST_SYNC_BARS_DATES)
+    if not dates:
+        return []
+    findings = []
+    for d in dates:
+        rows = db.query(
+            'SELECT COUNT(*) AS n FROM daily_ohlcv WHERE trade_date=?',
+            (d,))
+        n = int(rows[0].get('n') or 0) if rows else 0
+        budget.charge(n)
+        if n == 0:
+            findings.append(_ops_finding(
+                'daily_bars_present', f'daily_bars_present:{day}:{d}',
+                'SEV1', {'reason': 'bars_missing', 'trade_date': d,
+                         'bars': 0}))
+        elif n < DAILY_BARS_EXPECTED:
+            findings.append(_ops_finding(
+                'daily_bars_present', f'daily_bars_present:{day}:{d}',
+                'SEV2', {'reason': 'bars_partial', 'trade_date': d,
+                         'bars': n, 'expected': DAILY_BARS_EXPECTED}))
+    return findings
+
+
+def _post_sync_detector_archive_coverage(db, config, day, now, budget):
+    return _detect_archive_coverage(db, config, day, now, budget)
+
+
+def _post_sync_detector_daily_bars_present(db, config, day, now, budget):
+    return _detect_daily_bars_present(db, config, day, now, budget)
+
+
+POST_SYNC_DETECTORS = (
+    _post_sync_detector_archive_coverage,
+    _post_sync_detector_daily_bars_present,
+)
+
+
+def run_post_sync_pass(db, namespace, config, now=None, detectors=None,
+                       budget=None):
+    """Run one post-sync pass: evaluate the archive/bars detectors,
+    record findings.
+
+    `detectors` is the list of detector callables, each taking
+    (db, config, day, now, budget) and returning finding dicts; it
+    defaults to POST_SYNC_DETECTORS. A detector may charge its Turso
+    reads against `budget` (PostSyncBudget, 3,000 rows / 10
+    statements); charging past the cap raises PostSyncBudgetExceeded
+    and stops the pass. Findings already recorded stand, and the
+    pass's support_detector_runs row records the error.
+
+    Returns {'ran', 'session_day', 'evaluated', 'created', 'error',
+    'budget'}. Never raises for a detector error: a failing detector
+    is recorded in the run row and the others still run.
+    """
+    import uuid
+
+    import read_budget
+    now = now or datetime.now(IST)
+    if getattr(now, 'tzinfo', None) is None:
+        now = now.replace(tzinfo=IST)
+    day = ist_session_day(now)
+    stamp = now.isoformat() if isinstance(now, datetime) else str(now)
+    budget = budget if budget is not None else read_budget.PostSyncBudget()
+    detectors = detectors if detectors is not None else POST_SYNC_DETECTORS
+    evaluated = 0
+    created = 0
+    errors = []
+    ran_detectors = []
+    for detector in detectors:
+        name = getattr(detector, '__name__', str(detector))
+        ran_detectors.append(name)
+        try:
+            findings = detector(db, config, day, now, budget) or []
+        except read_budget.PostSyncBudgetExceeded as ex:
+            errors.append(str(ex))
+            break
+        except Exception as ex:  # noqa: BLE001 - one bad detector must not stop the pass
+            errors.append(f'detector_error:{name}:{type(ex).__name__}')
+            continue
+        for finding in findings:
+            evaluated += 1
+            try:
+                result = append_finding(
+                    db, namespace, finding.get('detector') or name,
+                    finding.get('correlation_id') or f'{name}:{day}',
+                    stamp, day, severity=finding.get('severity') or 'SEV3',
+                    status='OPEN', details=finding.get('details') or {},
+                    observation_only=True, notified=False,
+                    recorded_at=stamp)
+                if result.get('created'):
+                    created += 1
+            except Exception as ex:  # noqa: BLE001 - recording must not stop the pass
+                errors.append(
+                    f'record_error:{name}:{type(ex).__name__}')
+    error = '; '.join(errors) if errors else None
+    run_id = f'postsync:{day}:{uuid.uuid4().hex[:12]}'
+    try:
+        _write_support_only(db, [(
+            'INSERT INTO support_detector_runs(run_id,namespace,session_day,'
+            'ran_at,findings_evaluated,findings_created,details_json)'
+            ' VALUES(?,?,?,?,?,?,?)',
+            (run_id, namespace, day, stamp, evaluated, created,
+             json.dumps({'detectors': ran_detectors,
+                         'budget': budget.summary(), 'error': error},
+                        sort_keys=True, separators=(',', ':'))),
+        )])
+    except Exception as ex:  # noqa: BLE001 - the run row is bookkeeping, not the pass
+        if error is None:
+            error = f'run_row_error:{type(ex).__name__}'
+        else:
+            error = f'{error}; run_row_error:{type(ex).__name__}'
+    return {'ran': True, 'session_day': day, 'evaluated': evaluated,
+            'created': created, 'error': error,
+            'budget': budget.summary()}
+
+
+def last_post_sync_pass_at(db, namespace):
+    """Newest post-sync pass run time (ISO) from support_detector_runs,
+    or None when no post-sync pass has run yet or the read fails."""
+    try:
+        rows = db.query(
+            'SELECT MAX(ran_at) AS last_at FROM support_detector_runs'
+            " WHERE namespace=? AND run_id LIKE 'postsync:%'",
             (namespace,))
     except Exception:
         return None

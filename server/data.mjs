@@ -24,9 +24,9 @@ export function positionView(row,now=Date.now()){
 }
 export function publicRows(rows){return rows.map(row=>{const r={...row};if('reason' in r){const known=['trail_gap','trail_touch','pending_exit_carry','daily_entry:beta_momentum_v1','blocked_prefilter_missing_active_pass','daily_entry','observed_LTP_below_close_highwater_stop','market_closed_or_unverified','provider_quote_error','nonpositive_or_missing_price','missing_exchange_timestamp','stale_or_future_quote','quote_outside_verified_session','fresh','unverified_or_closed_session_candle','invalid_Fyers_OHLC','nonpositive_nonfinite_or_inconsistent_OHLC'];r.reason=known.includes(r.reason)||/^daily_entry:[A-Za-z0-9_.-]{1,60}$/.test(r.reason)?r.reason:/^daily_exit:\d{4}-\d{2}-\d{2}T[0-9:.+Z-]{8,40}$/.test(r.reason)?r.reason:'recorded_event';}if('status' in r&&!['blocked_prefilter','pending','filled','ignored_state','ignored_stale_position','ignored_same_bar','shadow_closed','expired','closed','ok','partial','failed','success','noop'].includes(r.status))r.status='recorded';if('kind' in r&&!['monitor','scan','bootstrap','probe','init','pnl','status'].includes(r.kind))r.kind='engine_run';if('source' in r)r.source=r.source==='FYERS_QUOTES'?'FYERS_QUOTES':'market_data';return r;});}
 export function parseOptions(query={}){
- const view=query.view??'overview';if(!['overview','fills','positions','signals','runs','quotes','history','history-batch','demo','analytics','scan','qualifiers','prefilter',...LEDGER_VIEWS].includes(view))throw new Error('BAD_REQUEST');
+ const view=query.view??'overview';if(!['overview','fills','positions','signals','runs','quotes','history','history-batch','demo','analytics','scan','qualifiers','prefilter','insights',...LEDGER_VIEWS].includes(view))throw new Error('BAD_REQUEST');
  const integer=(v,def,max)=>{const n=v===undefined?def:Number(v);if(!Number.isInteger(n)||n<1||n>max)throw new Error('BAD_REQUEST');return n;};
- const page=integer(query.page,1,10000),limit=integer(query.limit,25,100);
+ const page=integer(query.page,1,10000),limit=integer(query.limit,view==='insights'?200:25,view==='insights'?200:100);
  const strategy=query.strategy===undefined||query.strategy===''?null:integer(query.strategy,1,7);
  const scope=query.scope??'all';if(!['all','today'].includes(scope))throw new Error('BAD_REQUEST');
  const symbol=query.symbol;if(view==='history'||view==='qualifiers'&&symbol!==undefined){if(typeof symbol!=='string'||!/^\b[A-Z0-9&_.-]{1,80}$/.test(symbol)||view==='history'&&strategy!==null)throw new Error('BAD_REQUEST');}else if(symbol!==undefined)throw new Error('BAD_REQUEST');
@@ -64,6 +64,25 @@ export function readConfig(env=process.env){
  return {url,authToken};
 }
 function getClient(){const config=readConfig();return client??=createClient(config);}
+// Insights redaction (Good Support Agent, Phase 2): the same rules as
+// i22_alert._redact on the Python side — libsql:// URLs, key=value
+// credentials, Bearer tokens and JWTs, plus the exact env values a
+// finding's detail could echo. Findings are already redacted when
+// stored; this is the display-side guard, so the public insights page
+// can never show a DB URL, token, ntfy topic or Fyers ID.
+const INSIGHT_SECRET_PATTERNS=[
+ [/libsql:\/\/[^\s'"<>]+/g,'[redacted-db-url]'],
+ [/(token|auth_token|authtoken|api[_-]?key|password|passwd|secret)[=:]\s*[^\s'"&,;]+/gi,'$1=[redacted]'],
+ [/Bearer\s+[A-Za-z0-9._\-~+/=]+/g,'Bearer [redacted]'],
+ [/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,'[redacted-jwt]'],
+];
+const INSIGHT_SECRET_ENV_KEYS=['TURSO_DATABASE_URL','TURSO_AUTH_TOKEN','NTFY_TOPIC','RESEND_API_KEY','TELEGRAM_BOT_TOKEN','TELEGRAM_CHAT_ID','FYERS_ACCESS_TOKEN','FYERS_APP_ID','FYERS_CLIENT_ID','FYERS_PIN'];
+export function redactInsightText(text,env=process.env){
+ let out=String(text??'');
+ for(const [pattern,replacement] of INSIGHT_SECRET_PATTERNS)out=out.replace(pattern,replacement);
+ for(const key of INSIGHT_SECRET_ENV_KEYS){const value=String(env?.[key]??'');if(value.length>=4&&out.includes(value))out=out.split(value).join('[redacted]');}
+ return out;
+}
 export function publicError(error){
  const messages={CONFIG_MISSING_URL:'Server setup needed: TURSO_DATABASE_URL is missing.',CONFIG_MISSING_TOKEN:'Server setup needed: TURSO_AUTH_TOKEN is missing.',CONFIG_NAMESPACE:'Server setup needed: PAPER_NAMESPACE, when set, must be paper_v2 or paper_v1.',CONFIG_URL_INVALID:'Server setup needed: TURSO_DATABASE_URL is not a valid libsql:// or https:// address.'};
  if(messages[error.message])return {code:error.message,message:messages[error.message]};
@@ -123,6 +142,40 @@ export async function readDashboard(options,execute,now=new Date()){
   // one cache-bypassing request per card.
   const entries=await Promise.all(options.symbols.map(async symbol=>[symbol,await readSymbolHistory(symbol)]));
   return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,source:'Accepted recorded Fyers quotes',rowsBySymbol:Object.fromEntries(entries)};
+ }
+ if(options.view==='insights'){
+  // Good Support Agent, Phase 2: the insights log as an endpoint, not a
+  // file (Render's free disk is wiped on restart, and Vercel cannot read
+  // it). Newest first, one line per finding (latest status row wins),
+  // daily summary at top, at most 200 rows from the last 3 days. One
+  // bounded index seek on support_findings_recorded_idx
+  // (namespace, recorded_at); the agent writes recorded_at as an IST
+  // ISO timestamp, so the IST-midnight string bound is exact for its
+  // rows. Findings are already redacted when stored; the detail is
+  // redacted again here before display. When Turso is blocked this
+  // throws and the handler returns 503, like every other view — ntfy
+  // or email stays the primary alarm.
+  if(options.strategy!==null)throw new Error('BAD_REQUEST');
+  const since=shiftDay(day,-3);
+  const raw=await select('SELECT finding_id,detector,severity,status,correlation_id,first_event_at,session_day,details_json,recorded_at FROM support_findings WHERE namespace=? AND recorded_at>=? ORDER BY recorded_at DESC,status_seq DESC LIMIT ?',[book,since+'T00:00:00+05:30',options.limit]);
+  const seen=new Set();const rows=[];
+  for(const r of raw){
+   if(seen.has(r.finding_id))continue;seen.add(r.finding_id);
+   let details={};try{details=JSON.parse(r.details_json??'{}');}catch{/* Unreadable detail stays unavailable. */}
+   if(details&&typeof details==='object')delete details._chain;
+   let detail='';
+   if(typeof details.reason==='string')detail=details.reason;
+   else if(Array.isArray(details.reasons)&&details.reasons.length)detail=String(details.reasons[0]);
+   else if(typeof details.first_check==='string')detail='first_check '+details.first_check;
+   else if(details.count!==undefined&&details.count!==null)detail=details.count+' events';
+   if(typeof details.error==='string'&&details.error)detail=detail?detail+' — '+details.error:details.error;
+   detail=redactInsightText(detail.replace(/\s+/g,' ').trim());
+   rows.push({detector:r.detector,severity:r.severity,status:r.status,correlation_id:r.correlation_id,first_event_at:r.first_event_at,session_day:r.session_day,detail,recorded_at:r.recorded_at});
+  }
+  const days=new Map();
+  for(const r of rows){const d=days.get(r.session_day)??{day:r.session_day,findings:0,open_sev1:0,open_sev2:0,resolved:0};d.findings++;if(r.status==='OPEN'&&r.severity==='SEV1')d.open_sev1++;if(r.status==='OPEN'&&r.severity==='SEV2')d.open_sev2++;if(r.status==='RESOLVED')d.resolved++;days.set(r.session_day,d);}
+  const summary={days:[...days.values()].sort((a,b)=>b.day.localeCompare(a.day)),total:rows.length,open_sev1:rows.filter(r=>r.status==='OPEN'&&r.severity==='SEV1').length,open_sev2:rows.filter(r=>r.status==='OPEN'&&r.severity==='SEV2').length};
+  return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,view:'insights',market:marketState(now),summary,rows};
  }
  if(LEDGER_VIEWS.includes(options.view)){if(options.strategy!==null&&!STRATEGY_VIEWS.includes(options.view))throw new Error('BAD_REQUEST');return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,view:options.view,market:marketState(now),...await readLedgerView({...options,namespace:book},select,day,publicRows)};}
  if(options.view!=='overview'){

@@ -61,6 +61,13 @@ RULES = {
         'action': 'Check why the adaptive EOD simulation was blocked; verify the input archive is complete before the next run.'},
     'render_health': {'severity': 'SEV1',
         'action': 'Check Render memory use and the worker heartbeat; verify the service recovered and memory is below the cap.'},
+    # --- SEV1 (Good Support Agent, Phase 2) ---
+    'vercel_dashboard_health': {'severity': 'SEV1',
+        'action': 'Check the Vercel dashboard API; a 503 or wrong namespace means the dashboard cannot read the paper book.'},
+    'archive_coverage': {'severity': 'SEV1',
+        'action': 'Check the bhavcopy archive fill; an empty or stalled archive blocks the adaptive simulation and history.'},
+    'daily_bars_present': {'severity': 'SEV1',
+        'action': 'Check the daily bars sync for the missing date; verify the sync ran and the bars landed before the next session.'},
     # --- SEV2 ---
     'worker_down': {'severity': 'SEV2',
         'action': 'Check the worker liveness log and first monitor check time; verify the worker recovered.'},

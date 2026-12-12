@@ -205,3 +205,44 @@ class OpsPassBudget:
         return {'statements': self.statements, 'rows': self.rows,
                 'max_statements': self.max_statements,
                 'max_rows': self.max_rows}
+
+
+# ---------------------------------------------------------------------------
+# Once-a-day post-sync pass read budget (Good Support Agent, Phase 2).
+#
+# The post-sync pass (support_agent.run_post_sync_pass) runs once a
+# day after 18:10 IST and checks the bhavcopy archive and the daily
+# bars. Its detectors need more than the 300-row ops-pass cap (one
+# daily-bars date scans ~692 rows), so it has its own cap: 3,000
+# rows, 10 statements. The rows charged are the rows a statement
+# scans (a COUNT(*) over one date charges the date's row count), so
+# the cap bounds what Turso bills, not just what is returned.
+# ---------------------------------------------------------------------------
+
+POST_SYNC_MAX_ROWS = 3000
+POST_SYNC_MAX_STATEMENTS = 10
+
+
+class PostSyncBudgetExceeded(RuntimeError):
+    """A detector charged more than the post-sync pass may read."""
+
+
+class PostSyncBudget(OpsPassBudget):
+    """Counts one post-sync pass's detection reads (statements, rows)."""
+
+    def __init__(self, max_rows=POST_SYNC_MAX_ROWS,
+                 max_statements=POST_SYNC_MAX_STATEMENTS):
+        super().__init__(max_rows=max_rows, max_statements=max_statements)
+
+    def charge(self, rows=0):
+        """Charge one detection statement scanning `rows` rows."""
+        self.statements += 1
+        self.rows += int(rows)
+        if self.statements > self.max_statements:
+            raise PostSyncBudgetExceeded(
+                f'post_sync_read_budget_exceeded:statements='
+                f'{self.statements}>max={self.max_statements}')
+        if self.rows > self.max_rows:
+            raise PostSyncBudgetExceeded(
+                f'post_sync_read_budget_exceeded:rows={self.rows}'
+                f'>max={self.max_rows}')
