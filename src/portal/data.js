@@ -34,16 +34,19 @@ export function useStatic(path) {
 }
 
 // Generic /api/dashboard reader. `params` must only contain keys the API accepts.
+// Turso read budget (fix/dashboard-read-burn): routine loads never pass
+// refresh=1/no-store, so the API's per-view cache and the CDN absorb
+// repeat and multi-tab reads instead of rescanning Turso every refresh.
 export function useDashboard(params, refreshKey = 0, enabled = true) {
   const book = bookFromSearch(window.location.search);
-  const query = new URLSearchParams({...params, ...(book === ARCHIVE_BOOK ? {book} : {}), refresh: '1'}).toString();
+  const query = new URLSearchParams({...params, ...(book === ARCHIVE_BOOK ? {book} : {})}).toString();
   const [state, setState] = useState({query: null, data: null, error: '', loading: enabled});
   useEffect(() => {
     if (!enabled) return undefined;
     const c = new AbortController();
     // A new query (e.g. another ledger tab) must never show the previous query's rows.
     setState(s => (s.query === query ? {...s, loading: true, error: ''} : {query, data: null, error: '', loading: true}));
-    fetch('/api/dashboard?' + query, {signal: c.signal, cache: 'no-store'})
+    fetch('/api/dashboard?' + query, {signal: c.signal})
       .then(async r => {
         const d = await r.json();
         if (!r.ok || d.available === false) throw new Error(d.error?.message ?? d.message ?? 'This read is unavailable.');
@@ -67,7 +70,7 @@ export async function fetchAllPages(params, signal) {
   const rows = [];
   let total = 0, page = 1, meta = null;
   for (; page <= MAX_PAGES; page++) {
-    const r = await fetch('/api/dashboard?' + new URLSearchParams({...all, page: String(page), limit: '100', refresh: '1'}), {signal, cache: 'no-store'});
+    const r = await fetch('/api/dashboard?' + new URLSearchParams({...all, page: String(page), limit: '100'}), {signal});
     const d = await r.json();
     if (!r.ok || d.available === false) throw new Error(d.error?.message ?? d.message ?? 'This read is unavailable.');
     meta ??= d;

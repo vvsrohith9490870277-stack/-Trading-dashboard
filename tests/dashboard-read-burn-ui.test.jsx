@@ -1,0 +1,63 @@
+import React from 'react';import {afterEach,beforeEach,describe,it,expect,vi} from 'vitest';import {render,screen,cleanup,waitFor} from '@testing-library/react';
+import Beginner,{resetHistoryCache} from '../src/Beginner';
+
+// Turso read budget (fix/dashboard-read-burn): rendering the open-positions
+// list must not fire one history request per card. History loads as a
+// single batched request and routine refreshes reuse the cache.
+const SYMBOLS=Array.from({length:11},(_,i)=>`SYM${i}-EQ`);
+const positionRows=[...SYMBOLS.map((symbol,i)=>({strategy:1+(i%7),symbol,qty:10,entry_price:100,mark_price:101,mark_stale:false,mark_at:'2026-11-14T10:00:00+05:30',unrealized_pnl:10,entry_at:'2026-11-10T09:15:00+05:30'})),
+ // Same stock held by a second strategy: still one batched history load.
+ {strategy:6,symbol:'SYM0-EQ',qty:5,entry_price:99,mark_price:101,mark_stale:false,mark_at:'2026-11-14T10:00:00+05:30',unrealized_pnl:10,entry_at:'2026-11-11T09:15:00+05:30'}];
+const live={readAt:'2026-11-14T10:00:00+05:30',signalsToday:0,market:{open:true,label:'NSE session open'},
+ totals:{openPositions:12,pendingSignals:0,staleMarks:0,total:120},cappedLedger:{headline_net_pnl_paise:null},
+ closedStats:{count:0,winRate:null,averageHoldDays:null,matchedClosures:0},
+ lastRuns:[],recentSignals:[],dailyHistory:[],demoTrades:[]};
+function stubFetch(){
+ const fetcher=vi.fn(async url=>{
+  const u=String(url);
+  if(u.includes('view=positions'))return {ok:true,json:async()=>({rows:positionRows,total:12})};
+  if(u.includes('view=history-batch')){
+   const symbols=decodeURIComponent(u.split('symbols=')[1]).split(',');
+   return {ok:true,json:async()=>({rowsBySymbol:Object.fromEntries(symbols.map(s=>[s,[{quote_at:'2026-11-14T09:59:00+05:30',price:100},{quote_at:'2026-11-14T10:00:00+05:30',price:101}]]))})};
+  }
+  if(u.includes('view=toppicks-performance'))return {ok:true,json:async()=>({note:'Information only.',returns_label:'gross, price move only',days:[],summary:[]})};
+  if(u.includes('view=toppicks'))return {ok:true,json:async()=>({available:true,bar_date:'2026-11-13',rows:[]})};
+  if(u.includes('view=results-2week'))return {ok:true,json:async()=>({summary:{total_pnl:0,fills:0,closed:0,open:0,wins:0,losses:0,win_rate:null,best:null,worst:null,per_strategy:[]},rows:[],window:{title:'31 Oct – 13 Nov',start:'2026-10-31',end:'2026-11-13'}})};
+  return {ok:true,json:async()=>({rows:[]})};
+ });
+ vi.stubGlobal('fetch',fetcher);return fetcher;
+}
+const historyCalls=fetcher=>fetcher.mock.calls.filter(([u])=>String(u).includes('view=history'));
+describe('open positions history fan-out',()=>{
+ beforeEach(()=>resetHistoryCache());
+ afterEach(()=>{cleanup();vi.unstubAllGlobals();});
+ it('mounting 12 position cards fires one batched history request, refresh fires none',async()=>{
+  const fetcher=stubFetch();
+  const {rerender}=render(<Beginner live={live} error="" refreshKey={0}/>);
+  await screen.findAllByText('SYM0');
+  await waitFor(()=>expect(document.querySelectorAll('.position-card')).toHaveLength(12));
+  await waitFor(()=>expect(historyCalls(fetcher)).toHaveLength(1));
+  const [url,options]=historyCalls(fetcher)[0];
+  expect(String(url)).toContain('view=history-batch');
+  expect(String(url)).not.toContain('refresh=1');
+  expect(options?.cache).not.toBe('no-store');
+  // Every distinct symbol is in the single batch; no per-card requests.
+  expect(decodeURIComponent(String(url).split('symbols=')[1]).split(',').sort()).toEqual([...SYMBOLS].sort());
+  expect(fetcher.mock.calls.some(([u])=>String(u).includes('view=history&symbol='))).toBe(false);
+  // Sparklines render from the batched payload.
+  await waitFor(()=>expect(document.querySelectorAll('.spark-real')).toHaveLength(12));
+  // A routine five-minute refresh reuses the history cache: positions
+  // refetch (live marks), history does not.
+  rerender(<Beginner live={live} error="" refreshKey={1}/>);
+  await waitFor(()=>expect(fetcher.mock.calls.filter(([u])=>String(u).includes('view=positions'))).toHaveLength(2));
+  expect(historyCalls(fetcher)).toHaveLength(1);
+ });
+ it('routine top-picks loads do not bypass caches',async()=>{
+  const fetcher=stubFetch();
+  render(<Beginner live={live} error="" refreshKey={0}/>);
+  await screen.findByText('One top pick per strategy');
+  const routine=fetcher.mock.calls.filter(([u])=>/view=(toppicks|toppicks-performance|results-2week|history-batch)/.test(String(u)));
+  expect(routine.length).toBeGreaterThan(0);
+  for(const [u,o] of routine){expect(String(u)).not.toContain('refresh=1');expect(o?.cache).not.toBe('no-store');}
+ });
+});

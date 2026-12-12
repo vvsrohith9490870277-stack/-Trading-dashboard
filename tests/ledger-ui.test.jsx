@@ -386,12 +386,13 @@ describe('top picks panel', () => {
     const {rerender} = render(<TopPicksPanel refreshKey={0} />);
     await screen.findByText('How the top picks did');
     const calls = view => vi.mocked(global.fetch).mock.calls.filter(([u]) => String(u).includes(view));
+    const pickCalls = () => vi.mocked(global.fetch).mock.calls.filter(([u]) => String(u).endsWith('view=toppicks'));
     expect(calls('view=toppicks-performance')).toHaveLength(1);
-    expect(calls('view=toppicks&')).toHaveLength(1);
+    expect(pickCalls()).toHaveLength(1);
     rerender(<TopPicksPanel refreshKey={1} />);
     await screen.findByText('One top pick per strategy');
     expect(calls('view=toppicks-performance')).toHaveLength(1);
-    expect(calls('view=toppicks&')).toHaveLength(2);
+    expect(pickCalls()).toHaveLength(2);
   });
   it('panel source has no forbidden wording', () => {
     const src = readFileSync('src/Beginner.jsx', 'utf8');
