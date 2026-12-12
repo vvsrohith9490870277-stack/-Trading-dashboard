@@ -6,8 +6,13 @@ file. Now main() fetches the filled set with ONE skip-scan query (a
 recursive CTE that seeks one index row per distinct date, ~630 rows read
 instead of scanning the whole ~1.39M-row archive the way SELECT DISTINCT
 did) and only runs the per-date local-file check for dates outside it.
-What counts as missing is unchanged: archive rows or a valid local file
-mean "filled"; a corrupt/partial local file still counts as missing.
+When the DB's filled set is known it decides what counts as missing: a
+date outside it is missing even with a valid local file (the file is then
+used to ingest it), so --retry-missing can load dates whose raw files
+exist locally but whose rows never reached the DB. The local file is
+trusted alone only when no DB answer is available (filled set unknown),
+where the parse-based check is kept: a corrupt/partial local file still
+counts as missing.
 
 No production Turso is touched: the Turso opener is monkeypatched to a
 RecordingDB backed by a temp SQLite file. No network is used (--offline-dir
@@ -108,7 +113,9 @@ class BackfillResumeTests(unittest.TestCase):
 
     def test_retry_missing_issues_one_archive_query_and_processes_only_missing(self):
         """Restart with 2 dates filled: ONE skip-scan query, no per-date
-        COUNTs, and only the missing date is processed — twice in a row."""
+        COUNTs, and only the missing dates are processed. A date with a
+        valid local file but no archive rows counts as missing and is
+        ingested from that file; the second run then skips it."""
         with tempfile.TemporaryDirectory() as t:
             td = Path(t)
             # 2026-07-29 has a valid local file but no archive rows.
@@ -123,18 +130,21 @@ class BackfillResumeTests(unittest.TestCase):
             out = bb.main(['--dates', self._dates(), '--retry-missing',
                            '--offline-dir', str(td), '--db', 'turso'])
             self.assertEqual([(r['date'], r['status']) for r in out['detail']],
-                             [('2026-07-27', 'no_session_known'), ('2026-07-28', 'missing_offline')])
-            self.assertEqual(out['days_requested'], 1)
+                             [('2026-07-27', 'no_session_known'), ('2026-07-28', 'missing_offline'),
+                              ('2026-07-29', 'ingested')])
+            self.assertEqual(out['days_requested'], 2)
             self.assertEqual(out['skipped_known_no_session'], ['2026-07-27'])
             self.assertEqual(len(fake.queries), 1)
             self.assertIn('WITH RECURSIVE', fake.queries[0][0])
             self.assertFalse(any('COUNT(*)' in q[0] for q in fake.queries))
-            # Second run: still one query, still nothing new processed.
+            # Second run: 2026-07-29 now has archive rows, so it is
+            # skipped; still one query, nothing new processed.
             fake.queries.clear()
             out2 = bb.main(['--dates', self._dates(), '--retry-missing',
                             '--offline-dir', str(td), '--db', 'turso'])
             self.assertEqual([(r['date'], r['status']) for r in out2['detail']],
                              [('2026-07-27', 'no_session_known'), ('2026-07-28', 'missing_offline')])
+            self.assertEqual(out2['days_requested'], 1)
             self.assertEqual(len(fake.queries), 1)
             self.assertIn('WITH RECURSIVE', fake.queries[0][0])
 
@@ -154,17 +164,20 @@ class BackfillResumeTests(unittest.TestCase):
             self.assertTrue(bb.date_is_missing('2026-07-24', td, fake, filled=filled))
             self.assertEqual(fake.queries, [])
 
-    def test_date_is_missing_keeps_parse_based_local_check(self):
-        """For dates outside the filled set the local file still decides
-        by parsing, not by mere existence: a valid file means filled, a
-        wrong-date or empty zip still means missing."""
+    def test_date_is_missing_filled_set_decides_local_check_only_without_db(self):
+        """When the filled set is known it decides: a date outside it is
+        missing whatever the local file looks like (valid, wrong-date,
+        empty, absent), and a date inside it stays filled even with a
+        corrupt local file. The parse-based local check applies only
+        when no DB answer is available (filled is None)."""
         with tempfile.TemporaryDirectory() as t:
             td = Path(t)
             fake = self._fake_db(td, ['2026-07-23'])
             filled = bb.filled_trade_dates(fake)
-            # Valid local file, no archive rows -> not missing.
+            # Valid local file, no archive rows -> missing (the fix: the
+            # file alone no longer means filled when the DB is known).
             (td / 'udiff-2026-07-24.csv.zip').write_bytes(udiff_zip('2026-07-24'))
-            self.assertFalse(bb.date_is_missing('2026-07-24', td, fake, filled=filled))
+            self.assertTrue(bb.date_is_missing('2026-07-24', td, fake, filled=filled))
             # Wrong-date file (parses, but TradDt mismatches) -> missing.
             (td / 'udiff-2026-07-24.csv.zip').write_bytes(udiff_zip('2026-07-22'))
             self.assertTrue(bb.date_is_missing('2026-07-24', td, fake, filled=filled))
@@ -180,6 +193,59 @@ class BackfillResumeTests(unittest.TestCase):
             # (archive rows win, exactly as before).
             (td / 'udiff-2026-07-23.csv.zip').write_bytes(udiff_zip('2026-07-22'))
             self.assertFalse(bb.date_is_missing('2026-07-23', td, fake, filled=filled))
+            # Without a DB answer (filled is None) the local file decides
+            # by parsing, not by mere existence.
+            (td / 'udiff-2026-07-24.csv.zip').write_bytes(udiff_zip('2026-07-24'))
+            self.assertFalse(bb.date_is_missing('2026-07-24', td, fake))
+            (td / 'udiff-2026-07-24.csv.zip').write_bytes(udiff_zip('2026-07-22'))
+            self.assertTrue(bb.date_is_missing('2026-07-24', td, fake))
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, 'w') as z: z.writestr('notes.txt', 'nothing here')
+            (td / 'udiff-2026-07-24.csv.zip').write_bytes(b.getvalue())
+            self.assertTrue(bb.date_is_missing('2026-07-24', td, fake))
+            (td / 'udiff-2026-07-24.csv.zip').unlink()
+            self.assertTrue(bb.date_is_missing('2026-07-24', td, fake))
+
+    def test_date_is_missing_valid_local_file_empty_db_is_missing(self):
+        """Valid local file + empty DB (filled set known, date not in it)
+        -> missing, so --retry-missing loads the date into the DB from
+        the local file instead of skipping it forever."""
+        with tempfile.TemporaryDirectory() as t:
+            td = Path(t)
+            fake = self._fake_db(td, [])
+            filled = bb.filled_trade_dates(fake)
+            self.assertEqual(filled, set())
+            (td / 'udiff-2026-07-24.csv.zip').write_bytes(udiff_zip('2026-07-24'))
+            fake.queries.clear()
+            self.assertTrue(bb.date_is_missing('2026-07-24', td, fake, filled=filled))
+            # The filled set decides; no per-date COUNT query runs.
+            self.assertEqual(fake.queries, [])
+
+    def test_date_is_missing_valid_local_file_with_db_row_is_not_missing(self):
+        """Valid local file + DB row (date in the filled set) -> not
+        missing."""
+        with tempfile.TemporaryDirectory() as t:
+            td = Path(t)
+            fake = self._fake_db(td, ['2026-07-24'])
+            filled = bb.filled_trade_dates(fake)
+            self.assertEqual(filled, {'2026-07-24'})
+            (td / 'udiff-2026-07-24.csv.zip').write_bytes(udiff_zip('2026-07-24'))
+            self.assertFalse(bb.date_is_missing('2026-07-24', td, fake, filled=filled))
+
+    def test_date_is_missing_no_db_valid_local_file_is_not_missing(self):
+        """No DB (filled set unavailable) + valid local file -> not
+        missing: the local file is trusted alone only then. Same when
+        the DB query fails and the filled set comes back None."""
+        with tempfile.TemporaryDirectory() as t:
+            td = Path(t)
+            (td / 'udiff-2026-07-24.csv.zip').write_bytes(udiff_zip('2026-07-24'))
+            self.assertFalse(bb.date_is_missing('2026-07-24', td, None, filled=None))
+            broken_filled = bb.filled_trade_dates(BrokenDB())
+            self.assertIsNone(broken_filled)
+            self.assertFalse(bb.date_is_missing('2026-07-24', td, BrokenDB(), filled=broken_filled))
+            # No DB and no local file -> missing.
+            (td / 'udiff-2026-07-24.csv.zip').unlink()
+            self.assertTrue(bb.date_is_missing('2026-07-24', td, None, filled=None))
 
     def test_date_is_missing_falls_back_to_per_date_count_when_filled_is_none(self):
         """Without the filled set the old per-date COUNT query still runs

@@ -662,26 +662,30 @@ def filled_trade_dates(db, start=None, end=None):
 
 
 def date_is_missing(trade_date, raw_dir, db=None, filled=None):
-    """True only when a date has no valid local official file and (when a DB is
-    available) no archive rows for it. Used by --retry-missing.
+    """True when a date still needs loading into the archive. Used by
+    --retry-missing.
 
-    When filled is a set (from filled_trade_dates), the archive side is
-    answered from it: a date in the set is not missing without any
-    per-date query or local parse, and a date outside it is checked
-    against the local files only (a corrupt/partial local file still
-    counts as missing — the parse-based check is kept). When filled is
-    None the per-date COUNT query runs, as before.
+    When filled is a set (from filled_trade_dates) the DB's filled set
+    decides: a date in the set is not missing, and a date outside it is
+    missing even with a valid local official file — the file is then
+    used to ingest it, so dates whose raw files exist locally but whose
+    rows never reached the DB still get loaded. No per-date query or
+    local parse runs in this mode.
+
+    The local file is trusted alone only when no DB answer is available
+    (filled is None — no DB, or the filled-set query failed): then a
+    valid local file means not missing (a corrupt/partial one still
+    counts as missing — the parse-based check is kept), and the
+    per-date COUNT query runs as the fallback, as before.
     """
-    if filled is not None and trade_date in filled:
-        return False
+    if filled is not None:
+        return trade_date not in filled
     for form, path in local_candidates(raw_dir, trade_date):
         try:
             parse_official_file(path, trade_date)
             return False
         except Exception:
             continue
-    if filled is not None:
-        return True
     if db is not None:
         try:
             n = db.query('SELECT COUNT(*) n FROM bhavcopy_series_archive WHERE trade_date=?', (trade_date,))[0]['n']
@@ -701,7 +705,7 @@ def main(argv=None):
     a.add_argument('--scratch-dir', default=None)
     a.add_argument('--no-ingest', action='store_true')
     a.add_argument('--retry-missing', action='store_true',
-                   help='re-attempt only dates without a valid local file or archive rows; dates NSE already 404\'d are recorded under state/ and skipped; a second run is a no-op when nothing is missing')
+                   help='re-attempt only dates with no archive rows (with a DB available a valid local file alone no longer counts as filled — it is used to ingest the date); dates NSE already 404\'d are recorded under state/ and skipped; a second run is a no-op when nothing is missing')
     a.add_argument('--probe', action='store_true', help='scratch-only; skip EOD/window gates; never ingest')
     a.add_argument('--db', choices=['local', 'turso'], default='local',
                    help='where the archive is written: local SQLite file (default) or Turso (needs TURSO_DATABASE_URL + TURSO_AUTH_TOKEN RW token)')
