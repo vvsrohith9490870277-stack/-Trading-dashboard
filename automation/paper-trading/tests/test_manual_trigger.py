@@ -826,6 +826,94 @@ class AuditTableTests(_ManualMixin, unittest.TestCase):
             tmp.cleanup()
 
 
+class _FailingJobRowStore:
+    """Delegates to a real store except job-record reads raise."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def execute(self, sql, args=()):
+        if 'FROM render_job_runs' in sql or \
+                'FROM paper_job_runs' in sql:
+            raise RuntimeError('job record unreadable (test)')
+        return self.inner.execute(sql, args)
+
+    def affected_rows(self, sql, args=()):
+        return self.inner.affected_rows(sql, args)
+
+
+class ShouldFixTests(_ManualMixin, unittest.TestCase):
+    """Grok review 2.2 should-fixes + Senior's truncation item."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = self._store()
+
+    def test_job_row_raises_on_read_error(self):
+        # _job_row must not swallow a read error into (None, None):
+        # that made decide()'s job_record_unreadable refusal dead
+        # code and could treat an unreadable record as "missed".
+        failing = _FailingJobRowStore(self.store)
+        with self.assertRaises(RuntimeError):
+            mt._job_row(failing, 'paper_v2', 'scan', '2026-11-20')
+
+    def test_decide_refuses_when_job_record_unreadable(self):
+        sup = self._sup(_FailingJobRowStore(self.store))
+        self._seed_ok('sync_history', '2026-11-19')
+        d = mt.decide(sup, 'scan', now=_at(FRI, 9, 5))
+        self.assertFalse(d['ok'], d)
+        self.assertEqual(d['reason'], 'job_record_unreadable')
+
+    def test_trigger_refuses_when_job_record_unreadable(self):
+        sup = self._sup(_FailingJobRowStore(self.store))
+        self._seed_ok('sync_history', '2026-11-19')
+        result = mt.trigger(sup, 'scan', reason='recover',
+                            caller='tester', now=_at(FRI, 9, 5))
+        self.assertEqual(result['http_status'], 409)
+        self.assertEqual(result['payload']['reason'],
+                         'job_record_unreadable')
+        self.assertEqual(self.calls, [])
+        rows = self._audit_rows('scan')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['result'],
+                         'refused:job_record_unreadable')
+
+    def test_decide_refuses_disabled_job(self):
+        # decide() must check job['enabled'] itself, not rely on
+        # the schedule loader filtering disabled jobs out.
+        sup = self._sup(self.store)
+        self._seed_ok('sync_history', '2026-11-19')
+        schedule = {'catch_up_minutes': 30, 'jobs': [
+            {'name': 'scan', 'command': 'scan', 'time': '08:45',
+             'enabled': False}]}
+        with mock.patch.object(mt.rsch, 'load_schedule',
+                               return_value=schedule):
+            d = mt.decide(sup, 'scan', now=_at(FRI, 9, 5))
+        self.assertFalse(d['ok'], d)
+        self.assertEqual(d['reason'], 'job_disabled')
+
+    def test_audit_reason_and_caller_are_truncated(self):
+        # Authenticated audit rows bound attacker/operator text:
+        # reason to 500 chars, caller to 100, prefix kept.
+        sup = self._sup(self.store)
+        result = mt.trigger(sup, 'eod', reason='r' * 2000,
+                            caller='c' * 500, dry_run=True,
+                            now=_at(FRI, 17, 0))
+        self.assertEqual(result['http_status'], 200)
+        rows = self._audit_rows('eod')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['reason'], 'r' * 500)
+        self.assertEqual(rows[0]['caller'], 'c' * 100)
+
+    def test_audit_short_reason_and_caller_unchanged(self):
+        sup = self._sup(self.store)
+        mt.trigger(sup, 'eod', reason='missed eod', caller='vvs',
+                   dry_run=True, now=_at(FRI, 17, 0))
+        rows = self._audit_rows('eod')
+        self.assertEqual(rows[0]['reason'], 'missed eod')
+        self.assertEqual(rows[0]['caller'], 'vvs')
+
+
 def _free_port():
     s = socket.socket()
     s.bind(('127.0.0.1', 0))

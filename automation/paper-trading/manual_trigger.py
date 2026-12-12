@@ -123,6 +123,11 @@ DAY_END = dtime(23, 59)
 STALE_RUNNING_MINUTES = 30
 
 AUDIT_TABLE = 'paper_manual_trigger_audit'
+# Bounds for operator-supplied audit text (authenticated rows only;
+# bad-secret requests write no audit row at all). Keeps one request
+# from storing unbounded reason/caller text in the audit table.
+REASON_MAX_CHARS = 500
+CALLER_MAX_CHARS = 100
 AUDIT_DDL = (
     'CREATE TABLE IF NOT EXISTS paper_manual_trigger_audit('
     'id INTEGER PRIMARY KEY AUTOINCREMENT,'
@@ -194,27 +199,24 @@ def previous_trading_day(day, config, limit=10):
 
 
 def _job_row(store, namespace, job, trade_date):
-    """(render_job_runs row, paper_job_runs row) for a job today."""
-    render_row = None
-    try:
-        rows = store.execute(
-            'SELECT namespace, job, trade_date, status, started_at,'
-            ' finished_at, error_code FROM render_job_runs'
-            ' WHERE namespace=? AND job=? AND trade_date=?',
-            (namespace, job, trade_date))
-        render_row = rows[0] if rows else None
-    except Exception:
-        render_row = None
-    paper_row = None
-    try:
-        rows = store.execute(
-            'SELECT status, started_at, finished_at, exit_code'
-            ' FROM paper_job_runs'
-            ' WHERE namespace=? AND job=? AND session_day=?',
-            (namespace, job, trade_date))
-        paper_row = rows[0] if rows else None
-    except Exception:
-        paper_row = None
+    """(render_job_runs row, paper_job_runs row) for a job today.
+
+    Read errors RAISE (fail closed): decide() turns them into a
+    'job_record_unreadable' refusal. Swallowing them into
+    (None, None) would make an unreadable record look like a missed
+    run and could re-run a job that already ran."""
+    rows = store.execute(
+        'SELECT namespace, job, trade_date, status, started_at,'
+        ' finished_at, error_code FROM render_job_runs'
+        ' WHERE namespace=? AND job=? AND trade_date=?',
+        (namespace, job, trade_date))
+    render_row = rows[0] if rows else None
+    rows = store.execute(
+        'SELECT status, started_at, finished_at, exit_code'
+        ' FROM paper_job_runs'
+        ' WHERE namespace=? AND job=? AND session_day=?',
+        (namespace, job, trade_date))
+    paper_row = rows[0] if rows else None
     return render_row, paper_row
 
 
@@ -328,6 +330,13 @@ def decide(sup, routine, now=None, lock_held=False):
     if job is None or routine not in ALLOWED_ROUTINES:
         return {'ok': False, 'reason': 'routine_not_allowed',
                 'detail': detail, 'job': None, 'slot': None,
+                'window': None}
+    if not job.get('enabled', True):
+        # A disabled job never runs by hand either. Checked here,
+        # not left to the schedule loader's filtering, so decide()
+        # stays correct whatever schedule shape it is handed.
+        return {'ok': False, 'reason': 'job_disabled',
+                'detail': detail, 'job': job, 'slot': None,
                 'window': None}
     detail['slot'] = None
     slot = rfs._slot_today(job, day)
@@ -512,7 +521,11 @@ def write_audit(store, namespace, routine, trade_date, run_id,
 
     Raises when the table is missing or the store fails: the caller
     turns that into a refusal (accepted path) or ignores it
-    (best-effort refusal/dry-run rows). Never includes the secret."""
+    (best-effort refusal/dry-run rows). Never includes the secret.
+    reason/caller are truncated to REASON_MAX_CHARS /
+    CALLER_MAX_CHARS so authenticated rows stay bounded."""
+    reason = str(reason or '')[:REASON_MAX_CHARS]
+    caller = str(caller or '')[:CALLER_MAX_CHARS]
     rows = store.execute(
         'INSERT INTO %s(namespace, routine, trigger_day, run_id,'
         ' triggered_at, reason, caller, result, detail_json)'
@@ -608,6 +621,10 @@ def trigger(sup, routine, reason='', caller='manual', dry_run=False,
     store = getattr(sup, 'store', None)
     namespace = getattr(sup, 'namespace', None)
     run_id = new_run_id(routine, trade_date)
+    # Bound operator text once, here, so audit rows and the log
+    # line below both stay bounded (write_audit truncates too).
+    reason = str(reason or '')[:REASON_MAX_CHARS]
+    caller = str(caller or '')[:CALLER_MAX_CHARS]
     if dry_run:
         decision = decide(sup, routine, now=now)
         _audit_best_effort(store, namespace, routine, trade_date,
