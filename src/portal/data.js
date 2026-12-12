@@ -1,6 +1,7 @@
 // Read-only data hooks. Every number on the portal comes from /api/dashboard (Turso paper book)
 // or from the saved research exports in /public/data. Nothing here invents values.
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
+import {manualFetchOptions, takeManualRefresh} from '../refreshToken';
 import {ARCHIVE_BOOK, bookFromSearch} from './book';
 
 const staticCache = new Map();
@@ -34,16 +35,23 @@ export function useStatic(path) {
 }
 
 // Generic /api/dashboard reader. `params` must only contain keys the API accepts.
+// Turso read budget (fix/dashboard-read-burn): mount and five-minute timer
+// loads never pass refresh=1/no-store, so the API's per-view cache and the
+// CDN absorb repeat and multi-tab reads instead of rescanning Turso every
+// refresh. Only an explicit Refresh-button click carries the manual flag
+// in its refresh token and may bypass the caches.
 export function useDashboard(params, refreshKey = 0, enabled = true) {
   const book = bookFromSearch(window.location.search);
-  const query = new URLSearchParams({...params, ...(book === ARCHIVE_BOOK ? {book} : {}), refresh: '1'}).toString();
+  const query = new URLSearchParams({...params, ...(book === ARCHIVE_BOOK ? {book} : {})}).toString();
   const [state, setState] = useState({query: null, data: null, error: '', loading: enabled});
+  const seenToken = useRef(null);
   useEffect(() => {
     if (!enabled) return undefined;
+    const manual = takeManualRefresh(seenToken, refreshKey);
     const c = new AbortController();
     // A new query (e.g. another ledger tab) must never show the previous query's rows.
     setState(s => (s.query === query ? {...s, loading: true, error: ''} : {query, data: null, error: '', loading: true}));
-    fetch('/api/dashboard?' + query, {signal: c.signal, cache: 'no-store'})
+    fetch('/api/dashboard?' + query + (manual ? '&refresh=1' : ''), manualFetchOptions(manual, {signal: c.signal}))
       .then(async r => {
         const d = await r.json();
         if (!r.ok || d.available === false) throw new Error(d.error?.message ?? d.message ?? 'This read is unavailable.');
@@ -61,13 +69,13 @@ export function useDashboard(params, refreshKey = 0, enabled = true) {
 // Reads every page of a paginated ledger view (limit 100 per page, the API maximum) so tabs that
 // summarise the record (analytics, daily, history) are computed from the complete set, not a page.
 export const MAX_PAGES = 50;
-export async function fetchAllPages(params, signal) {
-  const all = {...params};
+export async function fetchAllPages(params, signal, manual = false) {
+  const all = {...params, ...(manual ? {refresh: '1'} : {})};
   if (!all.book && bookFromSearch(window.location.search) === ARCHIVE_BOOK) all.book = ARCHIVE_BOOK;
   const rows = [];
   let total = 0, page = 1, meta = null;
   for (; page <= MAX_PAGES; page++) {
-    const r = await fetch('/api/dashboard?' + new URLSearchParams({...all, page: String(page), limit: '100', refresh: '1'}), {signal, cache: 'no-store'});
+    const r = await fetch('/api/dashboard?' + new URLSearchParams({...all, page: String(page), limit: '100'}), manualFetchOptions(manual, {signal}));
     const d = await r.json();
     if (!r.ok || d.available === false) throw new Error(d.error?.message ?? d.message ?? 'This read is unavailable.');
     meta ??= d;
@@ -82,11 +90,13 @@ export function useAllPages(params, refreshKey = 0, enabled = true) {
   const book = bookFromSearch(window.location.search);
   const query = new URLSearchParams({...params, ...(book === ARCHIVE_BOOK ? {book} : {})}).toString();
   const [state, setState] = useState({query: null, data: null, error: '', loading: enabled});
+  const seenToken = useRef(null);
   useEffect(() => {
     if (!enabled) return undefined;
+    const manual = takeManualRefresh(seenToken, refreshKey);
     const c = new AbortController();
     setState(s => (s.query === query ? {...s, loading: true} : {query, data: null, error: '', loading: true}));
-    fetchAllPages(Object.fromEntries(new URLSearchParams(query)), c.signal)
+    fetchAllPages(Object.fromEntries(new URLSearchParams(query)), c.signal, manual)
       .then(data => setState({query, data, error: '', loading: false}))
       .catch(e => { if (e.name !== 'AbortError') setState({query, data: null, error: e.message, loading: false}); });
     return () => c.abort();
