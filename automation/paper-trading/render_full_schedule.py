@@ -517,6 +517,7 @@ def schedule_state(store, namespace, trade_date, schedule, config,
         else:
             nxt = next_slot(job, now, config)
         jobs[name] = {
+            'enabled': bool(job.get('enabled', True)),
             'last_status': last.get('status'),
             'last_run_at': last.get('last_run_at'),
             'next_run_at': nxt.isoformat() if nxt is not None else None,

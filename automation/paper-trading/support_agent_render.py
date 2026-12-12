@@ -143,6 +143,17 @@ class TursoAdapter:
     def batch(self, statements):
         return self.store.execute_many(statements)
 
+    def rows_read_total(self):
+        # Delegate the store's rows_read counter so the ops pass can
+        # measure its real read delta (read_budget.store_rows_read).
+        total_fn = getattr(self.store, 'rows_read_total', None)
+        return total_fn() if callable(total_fn) else None
+
+    def rows_read_source(self):
+        source_fn = getattr(self.store, 'rows_read_source', None)
+        return (source_fn() if callable(source_fn)
+                else 'store_has_no_read_counter')
+
 
 def ensure_support_tables(adapter):
     """CREATE TABLE IF NOT EXISTS for the box agent's support tables.

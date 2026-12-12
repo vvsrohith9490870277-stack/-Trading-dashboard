@@ -253,11 +253,21 @@ def _default_transport(channel, message, target, timeout=DEFAULT_TIMEOUT_S):
     raise ValueError('unknown_alert_channel:%s' % channel)
 
 
+DELIVERIES_INDEX_SCHEMA = (
+    "CREATE INDEX IF NOT EXISTS support_alert_deliveries_dedupe_idx"
+    " ON support_alert_deliveries(namespace,dedupe_key,status)"
+)
+
+
 def ensure_alert_table(db):
-    """CREATE TABLE IF NOT EXISTS support_alert_deliveries, via the
-    support agent's write guard so only support tables are ever written."""
+    """CREATE TABLE/INDEX IF NOT EXISTS support_alert_deliveries, via
+    the support agent's write guard so only support tables are ever
+    written. The (namespace, dedupe_key, status) index keeps
+    _last_delivered_at a seek instead of a full scan per alertable
+    finding per cycle (should-fix, Grok review 2.1 item 7)."""
     import support_agent as sa
-    sa._write_support_only(db, [(DELIVERIES_SCHEMA, ())])
+    sa._write_support_only(db, [(DELIVERIES_SCHEMA, ()),
+                                (DELIVERIES_INDEX_SCHEMA, ())])
 
 
 def _last_delivered_at(db, namespace, key):

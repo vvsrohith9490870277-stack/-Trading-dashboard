@@ -199,6 +199,24 @@ class SnapshotDetectorTests(unittest.TestCase):
     def test_render_health_healthy_is_quiet(self):
         self.assertEqual(self._run(_snapshot()), [])
 
+    def test_render_health_counts_children_rss(self):
+        # Supervisor alone is under the cap; supervisor + job children
+        # is over it. The 450 MB Render limit covers both.
+        findings = self._run(_snapshot(
+            rss_mb=120.0, memory_mb=120.0, children_rss_mb=400.0))
+        memory = [f for f in findings
+                  if f['detector'] == 'render_health'
+                  and f['details'].get('reason') == 'memory_over_cap']
+        self.assertEqual(len(memory), 1)
+        self.assertEqual(memory[0]['details']['memory_mb'], 120.0)
+        self.assertEqual(memory[0]['details']['children_rss_mb'], 400.0)
+        self.assertEqual(memory[0]['details']['rss_mb'], 520.0)
+        # Both parts under the cap together stays quiet.
+        quiet = self._run(_snapshot(
+            rss_mb=120.0, memory_mb=120.0, children_rss_mb=300.0))
+        self.assertEqual(
+            [f for f in quiet if f['detector'] == 'render_health'], [])
+
     def test_job_slots_missed_eod_sev2(self):
         snap = _snapshot()
         snap['schedule']['jobs']['eod'] = _job(
@@ -275,6 +293,24 @@ class SnapshotDetectorTests(unittest.TestCase):
         self.assertEqual(len(missed), 2)
         self.assertEqual({f['details']['job'] for f in missed},
                          {'preflight', 'support'})
+
+    def test_job_slots_disabled_job_is_skipped(self):
+        snap = _snapshot()
+        snap['schedule']['jobs']['eod'] = _job(
+            last_status='failed',
+            last_run_at='2026-11-22T16:10:00+05:30',
+            next_run_at='2026-11-24T16:10:00+05:30',
+            last_error_code='exit 1')
+        snap['schedule']['jobs']['eod']['enabled'] = False
+        findings = self._run(snap, now=MONDAY_1645)
+        self.assertEqual(
+            [f for f in findings if f['detector'] == 'job_slots'], [])
+        # Control: the same job enabled is flagged.
+        snap['schedule']['jobs']['eod']['enabled'] = True
+        findings = self._run(snap, now=MONDAY_1645)
+        self.assertEqual(
+            len([f for f in findings
+                 if f['detector'] == 'job_slots']), 1)
 
     def test_job_slots_special_session_still_flags(self):
         # A special session day IS a trading day, so missed jobs
@@ -393,6 +429,34 @@ class RecordingStore:
         return self.inner.batch(statements)
 
 
+class CountingStore:
+    """Wraps a store and counts rows read, like Turso's rows_read.
+
+    query() charges the rows it returns; batch() charges one row per
+    statement (the index row a write touches). Exposes the
+    rows_read_total()/rows_read_source() pair read_budget reads.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.rows_read = 0
+
+    def query(self, sql, args=()):
+        rows = self.inner.query(sql, args)
+        self.rows_read += len(rows)
+        return rows
+
+    def batch(self, statements):
+        self.rows_read += len(statements)
+        return self.inner.batch(statements)
+
+    def rows_read_total(self):
+        return self.rows_read
+
+    def rows_read_source(self):
+        return 'counting_store'
+
+
 class OpsPassRunTests(unittest.TestCase):
     def setUp(self):
         self.db = sa.SupportStore(':memory:')
@@ -448,6 +512,112 @@ class OpsPassRunTests(unittest.TestCase):
         self.assertEqual(again['evaluated'], 3)
         self.assertEqual(again['created'], 0)
         self.assertEqual(len(self._run_rows()), 2)
+
+    def _latest_statuses(self):
+        rows = self.db.query(
+            'SELECT finding_id, detector, status, status_seq'
+            ' FROM support_findings WHERE namespace=? AND session_day=?'
+            ' ORDER BY finding_id, status_seq', (NS, DAY))
+        latest = {}
+        for r in rows:
+            latest[r['finding_id']] = r
+        return {r['detector']: r['status'] for r in latest.values()}
+
+    def test_cleared_ops_findings_resolve(self):
+        sa.run_ops_pass(self.db, NS, _unhealthy_snapshot(), CONFIG,
+                        now=MONDAY_1030)
+        self.assertEqual(set(self._latest_statuses().values()), {'OPEN'})
+        # Conditions clear: the next healthy pass resolves all three,
+        # so SEV1 reminders stop and the RESOLVED message can fire.
+        result = sa.run_ops_pass(
+            self.db, NS, _snapshot(), CONFIG,
+            now=MONDAY_1030 + timedelta(minutes=15))
+        self.assertIsNone(result['error'])
+        self.assertEqual(result['resolved'], 3)
+        self.assertEqual(set(self._latest_statuses().values()),
+                         {'RESOLVED'})
+        # A further healthy pass resolves nothing again.
+        again = sa.run_ops_pass(
+            self.db, NS, _snapshot(), CONFIG,
+            now=MONDAY_1030 + timedelta(minutes=30))
+        self.assertEqual(again['resolved'], 0)
+
+    def test_still_detected_ops_finding_stays_open(self):
+        sa.run_ops_pass(self.db, NS, _unhealthy_snapshot(), CONFIG,
+                        now=MONDAY_1030)
+        # Memory clears but Fyers/adaptive stay bad: only the
+        # render_health finding resolves.
+        snap = _unhealthy_snapshot()
+        snap['rss_mb'] = 120.0
+        snap['memory_mb'] = 120.0
+        result = sa.run_ops_pass(
+            self.db, NS, snap, CONFIG,
+            now=MONDAY_1030 + timedelta(minutes=15))
+        self.assertEqual(result['resolved'], 1)
+        statuses = self._latest_statuses()
+        self.assertEqual(statuses['render_health'], 'RESOLVED')
+        self.assertEqual(statuses['fyers_budget_alert'], 'OPEN')
+        self.assertEqual(statuses['adaptive_blocked'], 'OPEN')
+
+    def test_resolved_ops_finding_reopens_when_it_recurs(self):
+        sa.run_ops_pass(self.db, NS, _unhealthy_snapshot(), CONFIG,
+                        now=MONDAY_1030)
+        sa.run_ops_pass(self.db, NS, _snapshot(), CONFIG,
+                        now=MONDAY_1030 + timedelta(minutes=15))
+        self.assertEqual(set(self._latest_statuses().values()),
+                         {'RESOLVED'})
+        result = sa.run_ops_pass(
+            self.db, NS, _unhealthy_snapshot(), CONFIG,
+            now=MONDAY_1030 + timedelta(minutes=30))
+        self.assertEqual(result['reopened'], 3)
+        self.assertEqual(set(self._latest_statuses().values()), {'OPEN'})
+
+    def test_ops_pass_rows_read_delta_within_budget(self):
+        counting = CountingStore(self.db)
+        before = counting.rows_read_total()
+        result = sa.run_ops_pass(counting, NS, _unhealthy_snapshot(),
+                                 CONFIG, now=MONDAY_1030)
+        delta = counting.rows_read_total() - before
+        self.assertIsNone(result['error'])
+        # The pass measures its own real reads (append_finding and
+        # resolve reads included), not just detector charges.
+        self.assertEqual(result['budget']['rows_read_delta'], delta)
+        self.assertLessEqual(delta, 300)
+        # And a healthy pass that resolves them stays in budget too.
+        before = counting.rows_read_total()
+        result = sa.run_ops_pass(
+            counting, NS, _snapshot(), CONFIG,
+            now=MONDAY_1030 + timedelta(minutes=15))
+        delta = counting.rows_read_total() - before
+        self.assertEqual(result['resolved'], 3)
+        self.assertLessEqual(delta, 300)
+
+    def test_last_ops_pass_at_is_bounded_and_indexed(self):
+        for i, (ns, run_id, ran_at) in enumerate((
+                (NS, 'ops:2026-11-23:aaa', '2026-11-23T10:30:00+05:30'),
+                (NS, 'ops:2026-11-23:bbb', '2026-11-23T10:45:00+05:30'),
+                (NS, 'v3:2026-11-23:ccc', '2026-11-23T11:00:00+05:30'),
+                ('other_ns', 'ops:2026-11-23:ddd',
+                 '2026-11-23T12:00:00+05:30'))):
+            self.db.batch([(
+                'INSERT INTO support_detector_runs(run_id,namespace,'
+                'session_day,ran_at,findings_evaluated,findings_created,'
+                'details_json) VALUES(?,?,?,?,0,0,?)',
+                (run_id, ns, DAY, ran_at, '{}'))])
+        self.assertEqual(sa.last_ops_pass_at(self.db, NS),
+                         '2026-11-23T10:45:00+05:30')
+        indexes = {r['name'] for r in self.db.query(
+            "SELECT name FROM sqlite_master WHERE type='index'"
+            " AND tbl_name='support_detector_runs'")}
+        self.assertIn('support_detector_runs_namespace_ran_idx', indexes)
+        plan = self.db.query(
+            'EXPLAIN QUERY PLAN SELECT ran_at AS last_at'
+            ' FROM support_detector_runs'
+            " WHERE namespace=? AND run_id LIKE 'ops:%'"
+            ' ORDER BY ran_at DESC LIMIT 1', (NS,))
+        detail = ' '.join(str(r.get('detail') or '') for r in plan)
+        self.assertIn('SEARCH', detail)
+        self.assertNotIn('SCAN support_detector_runs', detail)
 
     def test_no_snapshot_does_not_run(self):
         result = sa.run_ops_pass(self.db, NS, None, CONFIG,
@@ -625,6 +795,25 @@ class FreshDBTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['severity'], 'SEV1')
         self.assertEqual(rows[0]['status'], 'delivered')
+
+
+    def test_alert_deliveries_dedupe_index(self):
+        db = _fresh_db_from_schema_sql()
+        i22_alert.ensure_alert_table(db)
+        indexes = {r['name'] for r in db.query(
+            "SELECT name FROM sqlite_master WHERE type='index'"
+            " AND tbl_name='support_alert_deliveries'")}
+        self.assertIn('support_alert_deliveries_dedupe_idx', indexes)
+        # The _last_delivered_at read seeks on the index, no scan.
+        plan = db.query(
+            'EXPLAIN QUERY PLAN SELECT MAX(delivered_at) AS last_at'
+            ' FROM support_alert_deliveries'
+            " WHERE namespace=? AND dedupe_key=? AND status='delivered'",
+            (NS, 'k'))
+        detail = ' '.join(str(r.get('detail') or '') for r in plan)
+        self.assertIn('SEARCH', detail)
+        self.assertIn('support_alert_deliveries_dedupe_idx', detail)
+        self.assertNotIn('SCAN support_alert_deliveries', detail)
 
 
 class FakeTransport:
