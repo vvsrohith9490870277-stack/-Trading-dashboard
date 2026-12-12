@@ -15,11 +15,11 @@ describe('market-hours window',()=>{
 async function mountApp(at,hidden=false){
  vi.useFakeTimers();vi.setSystemTime(at);Object.defineProperty(document,'hidden',{configurable:true,get:()=>hidden});
  const live={readAt:new Date().toISOString(),totals:{filledOrders:0,closedTrades:0,todayFills:0,openPositions:0,realized:0,unrealized:0,total:0,daily:null,staleMarks:0,missingMarks:0,pendingSignals:0},market:{label:'NSE session closed'},coverage:{watermarks:1,excluded_bars:0},lastRuns:[],positions:[],performance:[],recentSignals:[],recentFills:[],dailyHistory:[],latestSnapshot:null};
- const fetcher=vi.fn(async url=>({ok:true,json:async()=>url==='/api/dashboard?refresh=1'?live:{strategies:[],caveats:[],verification:[]}}));vi.stubGlobal('fetch',fetcher);
+ const fetcher=vi.fn(async url=>({ok:true,json:async()=>(url==='/api/dashboard'||url==='/api/dashboard?refresh=1')?live:{strategies:[],caveats:[],verification:[]}}));vi.stubGlobal('fetch',fetcher);
  await act(async()=>{window.location.hash='journal';render(<App/>);});
- return ()=>fetcher.mock.calls.filter(c=>c[0]==='/api/dashboard?refresh=1').length;
+ const calls=()=>fetcher.mock.calls.filter(c=>c[0]==='/api/dashboard'||c[0]==='/api/dashboard?refresh=1').length;calls.fetcher=fetcher;return calls;
 }
-it('auto-refreshes every five minutes in market hours with the tab visible',async()=>{const calls=await mountApp(IST('2026-11-30T10:30:00'));expect(calls()).toBe(1);await act(async()=>{await vi.advanceTimersByTimeAsync(300000);});expect(calls()).toBe(2);});
+it('auto-refreshes every five minutes in market hours with the tab visible, without bypassing caches',async()=>{const calls=await mountApp(IST('2026-11-30T10:30:00'));expect(calls()).toBe(1);await act(async()=>{await vi.advanceTimersByTimeAsync(300000);});expect(calls()).toBe(2);expect(calls.fetcher.mock.calls.some(c=>String(c[0]).includes('refresh=1')||c[1]?.cache==='no-store')).toBe(false);});
 it('does not auto-refresh while the tab is hidden',async()=>{const calls=await mountApp(IST('2026-11-30T10:30:00'),true);await act(async()=>{await vi.advanceTimersByTimeAsync(900000);});expect(calls()).toBe(1);});
 it('does not auto-refresh outside market hours or at weekends',async()=>{const calls=await mountApp(IST('2026-11-30T18:30:00'));await act(async()=>{await vi.advanceTimersByTimeAsync(900000);});expect(calls()).toBe(1);cleanup();vi.useRealTimers();
  const sat=await mountApp(IST('2026-11-28T11:00:00'));await act(async()=>{await vi.advanceTimersByTimeAsync(900000);});expect(sat()).toBe(1);});

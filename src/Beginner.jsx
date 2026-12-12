@@ -1,4 +1,5 @@
-import {useEffect,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
+import {manualFetchOptions,manualRefreshQuery,takeManualRefresh} from './refreshToken';
 import {Activity,ArrowUpRight,Clock3,Leaf,ShieldCheck,TrendingUp,Wallet} from 'lucide-react';
 import {ResponsiveContainer,LineChart,Line,XAxis,YAxis,Tooltip,CartesianGrid} from 'recharts';
 import {Badge,Empty,Panel} from './components';import {dateIST,money,names,number} from './utils';
@@ -21,7 +22,31 @@ export function todayStatus(live,error){
  return {tone:'green',title:'All quiet. No new signals yet.',text:'The paper ledger is connected. The next completed-candle scan may find a setup.'};
 }
 export function Sparkline({rows}){const points=rows.filter(r=>Number.isFinite(Number(r.price))&&Number(r.price)>0);if(points.length<2)return <div className="spark-empty">Price history will appear after two accepted quote observations.</div>;const vals=points.map(r=>Number(r.price)),lo=Math.min(...vals),hi=Math.max(...vals),range=hi-lo||1;const path=vals.map((v,i)=>`${i/(vals.length-1)*220},${44-(v-lo)/range*36}`).join(' ');return <div className="spark-real"><svg viewBox="0 0 220 52" role="img" aria-label={`${points.length} recorded accepted quote prices; historical observations, not a live feed`}><polyline points={path} fill="none" stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke"/></svg><span>Recorded quotes · {dateIST(points.at(-1).quote_at)}</span></div>;}
-export function PositionCard({position,refreshKey}){const [points,setPoints]=useState([]),[error,setError]=useState(false);useEffect(()=>{const c=new AbortController();fetch('/api/dashboard?view=history&symbol='+encodeURIComponent(position.symbol)+'&refresh=1',{signal:c.signal,cache:'no-store'}).then(async r=>{if(!r.ok)throw new Error('history');return r.json();}).then(d=>{setPoints(d.rows??[]);setError(false);}).catch(e=>{if(e.name!=='AbortError'){setPoints([]);setError(true);}});return()=>c.abort();},[position.symbol,refreshKey]);const pnl=position.unrealized_pnl;return <article className="position-card"><div className="position-heading"><div><h3>{position.symbol.replace(/-EQ$/,'')}</h3><span>{names[position.strategy-1]}</span></div><Badge tone={pnl===null?'muted':pnl>=0?'green':'rose'}>{pnl===null?'Mark unavailable':money(pnl)}</Badge></div><div className="price-pair"><div><small>Entry price</small><strong>{money(position.entry_price)}</strong></div><ArrowUpRight size={16}/><div><small>{position.mark_stale?'Last known price':'Recent recorded price'}</small><strong>{money(position.mark_price)}</strong></div></div><div className="mark-context"><Clock3 size={12}/>{position.mark_stale?'Stale / unknown quote':'Quote ≤60 seconds old'} · {dateIST(position.mark_at)}</div>{error?<div className="spark-empty">Recorded price history is temporarily unavailable.</div>:<Sparkline rows={points}/>}<div className="why-trade"><Leaf size={15}/><div><strong>Why this strategy takes a trade</strong><p>{strategyWhy[position.strategy-1]??'The strategy recorded an entry signal.'}</p><small>Rule explanation only. Historical indicator values for this entry are not stored.</small></div></div><div className="position-foot">{position.qty} share{position.qty===1?'':'s'} · opened {dateIST(position.entry_at)}</div></article>;}
+// Turso read budget (fix/dashboard-read-burn): each symbol's history call
+// scans its newest 2,000 accepted quotes, so one cache-bypassing request
+// per open-position card on every five-minute auto-refresh cost ~24,000
+// rows per refresh to redraw sparklines that gain only a few points.
+// History now loads as ONE batched request for the visible positions, at
+// most once per symbol set per 30 minutes, and mount/timer loads never
+// pass refresh=1/no-store so the API/CDN caches can absorb repeat loads.
+// Only an explicit Refresh-button click (manual flag) bypasses caches.
+// Marks and P&L still update every refresh via the positions view; each
+// sparkline labels its last recorded quote time.
+export const HISTORY_TTL_MS=30*60*1000;
+const historyBatchCache=new Map();
+export function resetHistoryCache(){historyBatchCache.clear();}
+function loadHistoryBatch(symbols,manual=false){
+ const key=[...symbols].sort().join(',');
+ const hit=historyBatchCache.get(key);
+ if(!manual&&hit&&Date.now()-hit.at<HISTORY_TTL_MS)return hit.value;
+ const value=fetch('/api/dashboard?view=history-batch&symbols='+encodeURIComponent(key)+manualRefreshQuery(manual),manualFetchOptions(manual))
+  .then(async r=>{if(!r.ok)throw new Error('history');return r.json();})
+  .then(d=>d.rowsBySymbol??{});
+ historyBatchCache.set(key,{at:Date.now(),value});
+ value.catch(()=>{if(historyBatchCache.get(key)?.value===value)historyBatchCache.delete(key);});
+ return value;
+}
+export function PositionCard({position,history,historyError}){const points=history??[],error=Boolean(historyError);const pnl=position.unrealized_pnl;return <article className="position-card"><div className="position-heading"><div><h3>{position.symbol.replace(/-EQ$/,'')}</h3><span>{names[position.strategy-1]}</span></div><Badge tone={pnl===null?'muted':pnl>=0?'green':'rose'}>{pnl===null?'Mark unavailable':money(pnl)}</Badge></div><div className="price-pair"><div><small>Entry price</small><strong>{money(position.entry_price)}</strong></div><ArrowUpRight size={16}/><div><small>{position.mark_stale?'Last known price':'Recent recorded price'}</small><strong>{money(position.mark_price)}</strong></div></div><div className="mark-context"><Clock3 size={12}/>{position.mark_stale?'Stale / unknown quote':'Quote ≤60 seconds old'} · {dateIST(position.mark_at)}</div>{error?<div className="spark-empty">Recorded price history is temporarily unavailable.</div>:<Sparkline rows={points}/>}<div className="why-trade"><Leaf size={15}/><div><strong>Why this strategy takes a trade</strong><p>{strategyWhy[position.strategy-1]??'The strategy recorded an entry signal.'}</p><small>Rule explanation only. Historical indicator values for this entry are not stored.</small></div></div><div className="position-foot">{position.qty} share{position.qty===1?'':'s'} · opened {dateIST(position.entry_at)}</div></article>;}
 export function PortfolioLine({rows}){const available=rows.some(r=>r.total!==null&&r.total!==undefined);return available?<><div className="simple-chart"><ResponsiveContainer width="100%" height={265}><LineChart data={rows}><CartesianGrid vertical={false} stroke="#27322f" strokeDasharray="2 7"/><XAxis dataKey="day" axisLine={false} tickLine={false} stroke="#82938d" fontSize={10} minTickGap={40}/><YAxis axisLine={false} tickLine={false} stroke="#82938d" fontSize={10} tickFormatter={v=>`₹${v}`}/><Tooltip contentStyle={{background:'#18231f',border:'1px solid #35483e',borderRadius:12}} formatter={v=>[money(v),'Last-known cumulative paper P&L']}/><Line type="linear" dataKey="total" stroke="#86cbb1" strokeWidth={2.5} dot={{r:4,fill:'#86cbb1'}} connectNulls={false}/></LineChart></ResponsiveContainer></div>{rows.filter(r=>r.total!==null).length===1&&<p className="gentle-note">One real observation so far. A line will grow as more daily snapshots are recorded.</p>}</>:<Empty title="Your curve starts with real observations" text="No paper P&L snapshot is available yet. We will not draw an example trend or pretend there is invested capital."/>;}
 export function DemoCard({trade}){return <article className="position-card manual-demo"><div className="position-heading"><div><h3>{trade.symbol.replace(/-EQ$/,'')}</h3><span>{trade.strategy_label}</span></div><Badge tone="amber">TEST · MANUAL</Badge></div><div className="price-pair"><div><small>Supplied test entry</small><strong>{money(trade.entry_price)}</strong></div><div><small>Live market price</small><strong>Not used</strong></div></div><p className="demo-warning">Not a Fyers quote. This is a user-requested visibility test, not a strategy signal.</p><div className="demo-status"><Badge>{trade.side} · {trade.qty} share · {trade.status}</Badge><span>{dateIST(trade.entry_at)}</span></div><div className="why-trade"><ShieldCheck size={15}/><div><strong>Excluded from real paper results</strong><p>No automated orders, stops or marking. Does not affect paper P&L, win rate, hold time, signal counts or the curve.</p></div></div></article>;}
 export function SimpleSignals({rows=[]}){return rows.length?<div className="simple-signals"><div className="signal-labels"><span>Stock & strategy</span><span>Detected · IST</span><span>Status</span></div>{rows.map((r,i)=><div className="simple-signal" key={`${r.symbol}-${r.strategy}-${i}`}><div><strong>{r.symbol.replace(/-EQ$/,'')}</strong><small>{names[r.strategy-1]} · {r.side==='BUY'?'Entry setup':'Exit setup'}</small></div><time>{dateIST(r.created_at)}</time><Badge tone={r.status==='filled'?'green':'muted'}>{r.status==='pending'?'Waiting':r.status==='filled'?'Paper filled':r.status.replaceAll('_',' ')}</Badge></div>)}</div>:<Empty title="No paper signals yet" text="A strategy needs a completed daily candle before it can record a setup. Saved backtest qualifiers are not live orders."/>;}
@@ -128,15 +153,17 @@ function TopPicksPerformance({data, error}) {
   </div>;
 }
 export function TopPicksPanel({refreshKey}) {
+  const seenToken = useRef(null);
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [perf, setPerf] = useState(null);
   const [perfError, setPerfError] = useState('');
   useEffect(() => {
+    const manual = takeManualRefresh(seenToken, refreshKey);
     const c = new AbortController();
     setData(null);
     setError('');
-    fetch('/api/dashboard?view=toppicks&refresh=1', {signal: c.signal, cache: 'no-store'})
+    fetch('/api/dashboard?view=toppicks' + manualRefreshQuery(manual), manualFetchOptions(manual, {signal: c.signal}))
       .then(async r => { if (!r.ok) throw new Error('Top picks could not be loaded.'); return r.json(); })
       .then(d => { setData(d); setError(''); })
       .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
@@ -149,7 +176,7 @@ export function TopPicksPanel({refreshKey}) {
   // so the picks refresh blanking the cards does not refetch it.
   useEffect(() => {
     const c = new AbortController();
-    fetch('/api/dashboard?view=toppicks-performance&refresh=1', {signal: c.signal, cache: 'no-store'})
+    fetch('/api/dashboard?view=toppicks-performance', {signal: c.signal})
       .then(async r => { if (!r.ok) throw new Error('Top pick tracking could not be loaded.'); return r.json(); })
       .then(d => { setPerf(d); setPerfError(''); })
       .catch(e => { if (e.name !== 'AbortError') setPerfError(e.message); });
@@ -179,13 +206,15 @@ function shortDate(v){
   return new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short'}).format(d);
 }
 export function Results2Week({refreshKey}) {
+  const seenToken = useRef(null);
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   useEffect(() => {
+    const manual = takeManualRefresh(seenToken, refreshKey);
     const c = new AbortController();
     setData(null);
     setError('');
-    fetch('/api/dashboard?view=results-2week', {signal: c.signal})
+    fetch('/api/dashboard?view=results-2week' + manualRefreshQuery(manual), manualFetchOptions(manual, {signal: c.signal}))
       .then(async r => { if (!r.ok) throw new Error('Results could not be loaded.'); return r.json(); })
       .then(d => { setData(d); setError(''); })
       .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
@@ -226,11 +255,13 @@ export function Results2Week({refreshKey}) {
     <p className="results-note">P&amp;L as shown in the journal. Open P&amp;L is unrealised, as of the last recorded price. No prices are estimated. A missing price shows “—”.</p>
   </div>;
 }
-export default function Beginner({live,error,refreshKey}){const status=todayStatus(live,error),[page,setPage]=useState(1),[positions,setPositions]=useState(null),[positionError,setPositionError]=useState('');const total=live?.totals.openPositions??0;const hp=live?.cappedLedger?.headline_net_pnl_paise,headline=hp===null||hp===undefined?null:hp/100;
- useEffect(()=>{if(!live)return;const c=new AbortController();fetch(`/api/dashboard?view=positions&limit=12&page=${page}&refresh=1`,{signal:c.signal,cache:'no-store'}).then(async r=>{if(!r.ok)throw new Error('Open positions could not be loaded.');return r.json();}).then(d=>{setPositions(d);setPositionError('');}).catch(e=>{if(e.name!=='AbortError')setPositionError(e.message);});return()=>c.abort();},[page,refreshKey,live]);
+export default function Beginner({live,error,refreshKey}){const seenPositionsToken=useRef(null),seenHistoryToken=useRef(null);const status=todayStatus(live,error),[page,setPage]=useState(1),[positions,setPositions]=useState(null),[positionError,setPositionError]=useState(''),[historyBySymbol,setHistoryBySymbol]=useState({}),[historyError,setHistoryError]=useState(false);const total=live?.totals.openPositions??0;const hp=live?.cappedLedger?.headline_net_pnl_paise,headline=hp===null||hp===undefined?null:hp/100;
+ useEffect(()=>{if(!live)return;const manual=takeManualRefresh(seenPositionsToken,refreshKey);const c=new AbortController();fetch(`/api/dashboard?view=positions&limit=12&page=${page}`+manualRefreshQuery(manual),manualFetchOptions(manual,{signal:c.signal})).then(async r=>{if(!r.ok)throw new Error('Open positions could not be loaded.');return r.json();}).then(d=>{setPositions(d);setPositionError('');}).catch(e=>{if(e.name!=='AbortError')setPositionError(e.message);});return()=>c.abort();},[page,refreshKey,live]);
+ const symbolsKey=[...new Set((positions?.rows??[]).map(p=>p.symbol))].sort().join(',');
+ useEffect(()=>{if(!symbolsKey)return;const manual=takeManualRefresh(seenHistoryToken,refreshKey);let active=true;loadHistoryBatch(symbolsKey.split(','),manual).then(rows=>{if(active){setHistoryBySymbol(rows);setHistoryError(false);}}).catch(()=>{if(active)setHistoryError(true);});return()=>{active=false;};},[symbolsKey,refreshKey]);
  return <div className="beginner journal-light"><div className="calm-intro"><span className="eyebrow">A LITTLE CLARITY, EVERY DAY</span><h1>Your swing-trading journal.</h1><p>Follow your paper trades, understand each setup, and let the market come to you.</p></div>
  <section id="today" className={`today-card ${status.tone}`}><div className="today-icon"><Activity size={27}/></div><div><span className="eyebrow">01 / TODAY’S STATUS</span><h2>{status.title}</h2><p>{status.text}</p>{live&&<small>Ledger checked {dateIST(live.readAt)}. {live.lastRuns[0]&&`Last engine check ${dateIST(live.lastRuns[0].at)}.`} A page refresh does not scan new candles.</small>}</div><Badge tone={status.tone}>{error?'Connection issue':!live?'Checking…':live.market.open?'Market open':'No rush'}</Badge></section>
- <section id="positions"><div className="calm-heading"><div><span className="eyebrow">02 / OPEN POSITIONS</span><h2>What you’re holding</h2><p>Separate paper positions for each stock and strategy. Prices are recorded marks, not guaranteed live quotes.</p></div>{live&&<Badge>{total} open</Badge>}</div>{positionError?<div className="notice amber">{positionError} Previously loaded positions may be outdated.</div>:null}{!live?<Empty title="Waiting for the paper ledger" text="Open positions cannot be confirmed while the connection is unavailable."/>:total===0?<div className="empty-position"><div className="leaf-circle"><Leaf size={32}/></div><h3>Room for the next good setup.</h3><p>No open paper positions. Waiting is part of swing trading — there is no need to invent a trade.</p></div>:<><div className="positions-grid">{(positions?.rows??[]).map(p=><PositionCard key={`${p.strategy}-${p.symbol}`} position={p} refreshKey={refreshKey}/>)}</div>{!positions&&<p className="gentle-note">Reading open positions…</p>}<div className="position-pagination"><span>Up to 12 positions per page · all {positions?.total??total} available</span><button disabled={page<=1} onClick={()=>setPage(page-1)}>Previous</button><span>{page}</span><button disabled={!positions||page*12>=positions.total} onClick={()=>setPage(page+1)}>Next</button></div></> }{live?.demoTrades?.length>0&&<div className="demo-section"><div className="calm-heading"><div><span className="eyebrow">ISOLATED VISIBILITY TEST</span><h3>Manual demo — not a strategy position</h3><p>Stored in Turso, separate from the real paper ledger.</p></div><Badge tone="amber">Excluded from totals</Badge></div><div className="positions-grid">{live.demoTrades.map(t=><DemoCard key={t.id} trade={t}/>)}</div></div>}</section>
+ <section id="positions"><div className="calm-heading"><div><span className="eyebrow">02 / OPEN POSITIONS</span><h2>What you’re holding</h2><p>Separate paper positions for each stock and strategy. Prices are recorded marks, not guaranteed live quotes.</p></div>{live&&<Badge>{total} open</Badge>}</div>{positionError?<div className="notice amber">{positionError} Previously loaded positions may be outdated.</div>:null}{!live?<Empty title="Waiting for the paper ledger" text="Open positions cannot be confirmed while the connection is unavailable."/>:total===0?<div className="empty-position"><div className="leaf-circle"><Leaf size={32}/></div><h3>Room for the next good setup.</h3><p>No open paper positions. Waiting is part of swing trading — there is no need to invent a trade.</p></div>:<><div className="positions-grid">{(positions?.rows??[]).map(p=><PositionCard key={`${p.strategy}-${p.symbol}`} position={p} history={historyBySymbol[p.symbol]} historyError={historyError}/>)}</div>{!positions&&<p className="gentle-note">Reading open positions…</p>}<div className="position-pagination"><span>Up to 12 positions per page · all {positions?.total??total} available</span><button disabled={page<=1} onClick={()=>setPage(page-1)}>Previous</button><span>{page}</span><button disabled={!positions||page*12>=positions.total} onClick={()=>setPage(page+1)}>Next</button></div></> }{live?.demoTrades?.length>0&&<div className="demo-section"><div className="calm-heading"><div><span className="eyebrow">ISOLATED VISIBILITY TEST</span><h3>Manual demo — not a strategy position</h3><p>Stored in Turso, separate from the real paper ledger.</p></div><Badge tone="amber">Excluded from totals</Badge></div><div className="positions-grid">{live.demoTrades.map(t=><DemoCard key={t.id} trade={t}/>)}</div></div>}</section>
  <section id="top-picks"><TopPicksPanel refreshKey={refreshKey} /></section>
  <section id="results-2week"><Results2Week refreshKey={refreshKey} /></section>
  <section id="curve"><Panel title="Cumulative paper P&L" kicker="03 / YOUR PAPER CURVE" aside={<Badge>Not a funded equity curve</Badge>}><p className="curve-explainer">There is no starting cash balance in this one-share simulation. This shows profit or loss, not a portfolio value or investment return.</p><PortfolioLine rows={live?.dailyHistory??[]}/><p className="gentle-note">Actual daily snapshots of realized + last-known unrealized P&L. Not a sum of daily totals. Missing observations stay missing; stale marks can affect the curve.</p></Panel></section>

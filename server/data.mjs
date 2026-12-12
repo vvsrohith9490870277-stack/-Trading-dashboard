@@ -24,17 +24,22 @@ export function positionView(row,now=Date.now()){
 }
 export function publicRows(rows){return rows.map(row=>{const r={...row};if('reason' in r){const known=['trail_gap','trail_touch','pending_exit_carry','daily_entry:beta_momentum_v1','blocked_prefilter_missing_active_pass','daily_entry','observed_LTP_below_close_highwater_stop','market_closed_or_unverified','provider_quote_error','nonpositive_or_missing_price','missing_exchange_timestamp','stale_or_future_quote','quote_outside_verified_session','fresh','unverified_or_closed_session_candle','invalid_Fyers_OHLC','nonpositive_nonfinite_or_inconsistent_OHLC'];r.reason=known.includes(r.reason)||/^daily_entry:[A-Za-z0-9_.-]{1,60}$/.test(r.reason)?r.reason:/^daily_exit:\d{4}-\d{2}-\d{2}T[0-9:.+Z-]{8,40}$/.test(r.reason)?r.reason:'recorded_event';}if('status' in r&&!['blocked_prefilter','pending','filled','ignored_state','ignored_stale_position','ignored_same_bar','shadow_closed','expired','closed','ok','partial','failed','success','noop'].includes(r.status))r.status='recorded';if('kind' in r&&!['monitor','scan','bootstrap','probe','init','pnl','status'].includes(r.kind))r.kind='engine_run';if('source' in r)r.source=r.source==='FYERS_QUOTES'?'FYERS_QUOTES':'market_data';return r;});}
 export function parseOptions(query={}){
- const view=query.view??'overview';if(!['overview','fills','positions','signals','runs','quotes','history','demo','analytics','scan','qualifiers','prefilter','insights',...LEDGER_VIEWS].includes(view))throw new Error('BAD_REQUEST');
+ const view=query.view??'overview';if(!['overview','fills','positions','signals','runs','quotes','history','history-batch','demo','analytics','scan','qualifiers','prefilter','insights',...LEDGER_VIEWS].includes(view))throw new Error('BAD_REQUEST');
  const integer=(v,def,max)=>{const n=v===undefined?def:Number(v);if(!Number.isInteger(n)||n<1||n>max)throw new Error('BAD_REQUEST');return n;};
  const page=integer(query.page,1,10000),limit=integer(query.limit,view==='insights'?200:25,view==='insights'?200:100);
  const strategy=query.strategy===undefined||query.strategy===''?null:integer(query.strategy,1,7);
  const scope=query.scope??'all';if(!['all','today'].includes(scope))throw new Error('BAD_REQUEST');
  const symbol=query.symbol;if(view==='history'||view==='qualifiers'&&symbol!==undefined){if(typeof symbol!=='string'||!/^\b[A-Z0-9&_.-]{1,80}$/.test(symbol)||view==='history'&&strategy!==null)throw new Error('BAD_REQUEST');}else if(symbol!==undefined)throw new Error('BAD_REQUEST');
+ // History batch only (fix/dashboard-read-burn): one request carries every
+ // open position's sparkline history instead of one request per card. The
+ // symbol list is bounded and each entry is validated like `symbol` above;
+ // values are bound, never interpolated, in the view itself.
+ let symbols;if(view==='history-batch'){if(typeof query.symbols!=='string'||strategy!==null)throw new Error('BAD_REQUEST');symbols=[...new Set(query.symbols.split(','))];if(symbols.length<1||symbols.length>24||symbols.some(s=>!/^\b[A-Z0-9&_.-]{1,80}$/.test(s)))throw new Error('BAD_REQUEST');}else if(query.symbols!==undefined)throw new Error('BAD_REQUEST');
  const refresh=query.refresh;if(refresh!==undefined&&refresh!=='1')throw new Error('BAD_REQUEST');
  if(['scan','analytics','qualifiers'].includes(view)&&scope!=='all'||['scan','analytics','prefilter'].includes(view)&&strategy!==null)throw new Error('BAD_REQUEST');
  if(view==='qualifiers'&&strategy===null)throw new Error('BAD_REQUEST');
  const q=query.q;if(q!==undefined&&(!['qualifiers','prefilter'].includes(view)||typeof q!=='string'||q.length>60||!/^[A-Za-z0-9&_. -]*$/.test(q)))throw new Error('BAD_REQUEST');
- const allowed=new Set(['q','view','page','limit','strategy','scope','symbol','refresh','status','kind','accepted','book','bar_date']);if(Object.keys(query).some(k=>!allowed.has(k)))throw new Error('BAD_REQUEST');
+ const allowed=new Set(['q','view','page','limit','strategy','scope','symbol','symbols','refresh','status','kind','accepted','book','bar_date']);if(Object.keys(query).some(k=>!allowed.has(k)))throw new Error('BAD_REQUEST');
  // Top picks only: an optional bar date, validated YYYY-MM-DD. Any other
  // view, or a malformed date, is rejected at the boundary (values are
  // bound, never interpolated, in the view itself).
@@ -47,7 +52,7 @@ export function parseOptions(query={}){
  if(accepted!==undefined&&(view!=='quotes'||!['0','1'].includes(accepted)))throw new Error('BAD_REQUEST');
  if(LEDGER_VIEWS.includes(view)&&strategy!==null&&!STRATEGY_VIEWS.includes(view))throw new Error('BAD_REQUEST');
  const book=query.book;if(book!==undefined&&!isBook(book))throw new Error('BAD_REQUEST');
- return {view,page,limit,strategy,scope,book:book??ACTIVE_BOOK,...(q?{q}:{}),...(symbol?{symbol}:{}),...(status?{status}:{}),...(kind?{kind}:{}),...(accepted?{accepted:Number(accepted)}:{}),...(refresh==='1'?{forceRefresh:true}:{}),...(barDate?{bar_date:barDate}:{})};
+ return {view,page,limit,strategy,scope,book:book??ACTIVE_BOOK,...(q?{q}:{}),...(symbol?{symbol}:{}),...(symbols?{symbols}:{}),...(status?{status}:{}),...(kind?{kind}:{}),...(accepted?{accepted:Number(accepted)}:{}),...(refresh==='1'?{forceRefresh:true}:{}),...(barDate?{bar_date:barDate}:{})};
 }
 let client;
 export function readConfig(env=process.env){
@@ -92,6 +97,27 @@ export function publicError(error){
 // ROW_COUNT_CAP rows (totalCapped tells the UI to show "N+").
 export const ROW_COUNT_CAP=5000;
 const CAPPED_COUNT_VIEWS=new Set(['runs','quotes']);
+// Turso read budget (fix/dashboard-read-burn): the overview coverage counts
+// (paper_watermarks, paper_data_audit) are namespace-wide COUNT(*) scans —
+// ~9,688 rows for watermarks alone on the live book — yet they only change
+// when the engine processes completed bars (morning scan / evening sync),
+// never during the session. Cache them per namespace for 30 minutes so a
+// routine overview poll reads O(1) rows for coverage instead of rescanning
+// both tables on every refresh. pending_signals / signals_today stay live
+// in the overview query below (paper_signals is tiny and indexed). Cached
+// coverage values can lag a scan/sync by up to the TTL; they are coverage
+// statistics, not trading inputs.
+export const COVERAGE_COUNTS_TTL_MS=30*60*1000;
+const coverageCountsCache=new Map();
+export function resetCoverageCountsCache(){coverageCountsCache.clear();}
+async function coverageCounts(select,book,nowMs){
+ const hit=coverageCountsCache.get(book);
+ if(hit&&nowMs-hit.at<COVERAGE_COUNTS_TTL_MS)return hit.value;
+ const value=select("SELECT (SELECT COUNT(*) FROM paper_watermarks WHERE namespace=?) AS watermarks,(SELECT COUNT(*) FROM paper_data_audit WHERE namespace=?) AS excluded_bars",[book,book])
+  .then(rows=>({watermarks:Number(rows[0]?.watermarks??0),excluded_bars:Number(rows[0]?.excluded_bars??0)}));
+ coverageCountsCache.set(book,{at:nowMs,value});
+ try{return await value;}catch(error){coverageCountsCache.delete(book);throw error;}
+}
 // YYYY-MM-DD +/- n calendar days (UTC arithmetic on a plain date string).
 const shiftDay=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
 // Only fixed SELECT statements below. No client SQL, namespaces, writes or broker access.
@@ -102,11 +128,20 @@ export async function readDashboard(options,execute,now=new Date()){
  const day=istDay(now),ns=[book];
  if(['analytics','scan','qualifiers','prefilter'].includes(options.view)){try{return await readAutomation({...options,day,book},select,now);}catch(error){const e=publicError(error);return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,available:false,error:e};}}
  if(options.view==='demo'){if(options.strategy!==null)throw new Error('BAD_REQUEST');const rows=await select(DEMO_SELECT,[DEMO_NAMESPACE]);return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,demoNamespace:DEMO_NAMESPACE,excludedFromPerformance:true,rows};}
- if(options.view==='history'){
+ if(options.view==='history'||options.view==='history-batch'){
   // Newest 2000 accepted rows of the symbol by index (namespace,symbol,accepted,id), then the newest 60 by quote time.
-  const raw=await select('SELECT quote_at,price FROM (SELECT id,quote_at,price FROM paper_quote_audit WHERE namespace=? AND symbol=? AND accepted=1 ORDER BY id DESC LIMIT 2000) WHERE price>0 AND quote_at IS NOT NULL ORDER BY quote_at DESC,id DESC LIMIT 60',[book,options.symbol]);
-  const seen=new Set();const rows=raw.filter(r=>{if(seen.has(r.quote_at))return false;seen.add(r.quote_at);return numeric(r.price)>0;}).reverse();
-  return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,symbol:options.symbol,source:'Accepted recorded Fyers quotes',rows};
+  const readSymbolHistory=async symbol=>{
+   const raw=await select('SELECT quote_at,price FROM (SELECT id,quote_at,price FROM paper_quote_audit WHERE namespace=? AND symbol=? AND accepted=1 ORDER BY id DESC LIMIT 2000) WHERE price>0 AND quote_at IS NOT NULL ORDER BY quote_at DESC,id DESC LIMIT 60',[book,symbol]);
+   const seen=new Set();return raw.filter(r=>{if(seen.has(r.quote_at))return false;seen.add(r.quote_at);return numeric(r.price)>0;}).reverse();
+  };
+  if(options.view==='history')return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,symbol:options.symbol,source:'Accepted recorded Fyers quotes',rows:await readSymbolHistory(options.symbol)};
+  // Turso read budget (fix/dashboard-read-burn): one batched request serves
+  // every open position's sparkline. Each symbol still uses its own indexed
+  // LIMIT query, so rows read per cold load are unchanged; the saving is
+  // that routine refreshes reuse the client/API caches instead of firing
+  // one cache-bypassing request per card.
+  const entries=await Promise.all(options.symbols.map(async symbol=>[symbol,await readSymbolHistory(symbol)]));
+  return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,source:'Accepted recorded Fyers quotes',rowsBySymbol:Object.fromEntries(entries)};
  }
  if(options.view==='insights'){
   // Good Support Agent, Phase 2: the insights log as an endpoint, not a
@@ -198,7 +233,7 @@ export async function readDashboard(options,execute,now=new Date()){
   if(options.view==='quotes')return {...base,rows:publicRows(rows).map(r=>{const o=Date.parse(r.observed_at),q=Date.parse(r.quote_at);return {...r,price:numeric(r.price),lag_seconds:Number.isFinite(o)&&Number.isFinite(q)?(o-q)/1000:null};})};
   return {...base,rows:publicRows(rows)};
  }
- const [totals,positions,pnl,performance,recentFills,recentSignals,lastRuns,audit,coverage,closedStats,demoTrades]=await Promise.all([
+ const [totals,positions,pnl,performance,recentFills,recentSignals,lastRuns,audit,coverageSlow,coverageLive,closedStats,demoTrades]=await Promise.all([
   select("SELECT COUNT(*) AS filled_orders,COALESCE(SUM(realized_pnl),0) AS realized,COALESCE(SUM(CASE WHEN side='SELL' THEN 1 ELSE 0 END),0) AS closed_trades,COALESCE(SUM(CASE WHEN date(filled_at,'+5 hours','+30 minutes')=? THEN 1 ELSE 0 END),0) AS today_fills FROM paper_fills WHERE namespace=?",[day,book]),
   select('SELECT strategy,symbol,qty,entry_price,entry_at,high_water,mark_price,mark_at,updated_at FROM paper_positions WHERE namespace=? AND qty>0 ORDER BY strategy,symbol LIMIT 5000',ns),
   select('SELECT day,as_of,report_json FROM paper_pnl WHERE namespace=? ORDER BY day DESC LIMIT 366',ns),
@@ -207,13 +242,15 @@ export async function readDashboard(options,execute,now=new Date()){
   select('SELECT strategy,symbol,bar_date,side,status,reason,created_at,eligible_date FROM paper_signals WHERE namespace=? ORDER BY created_at DESC LIMIT 12',ns),
   select('SELECT kind,at,status FROM paper_runs WHERE namespace=? ORDER BY at DESC,id DESC LIMIT 10',ns),
   select('SELECT symbol,observed_at,quote_at,price,accepted,reason,source FROM paper_quote_audit WHERE namespace=? ORDER BY observed_at DESC,id DESC LIMIT 8',ns),
-  select("SELECT (SELECT COUNT(*) FROM paper_watermarks WHERE namespace=?) AS watermarks,(SELECT COUNT(*) FROM paper_data_audit WHERE namespace=?) AS excluded_bars,(SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND status='pending') AS pending_signals,(SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND date(created_at,'+5 hours','+30 minutes')=?) AS signals_today",[book,book,book,book,day]),
+  coverageCounts(select,book,now.getTime()),
+  select("SELECT (SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND status='pending') AS pending_signals,(SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND date(created_at,'+5 hours','+30 minutes')=?) AS signals_today",[book,book,day]),
   select("SELECT COUNT(*) AS closed_count,SUM(CASE WHEN s.realized_pnl>0 THEN 1 ELSE 0 END) AS wins,AVG(julianday(s.filled_at)-julianday((SELECT b.filled_at FROM paper_fills b WHERE b.namespace=s.namespace AND b.strategy=s.strategy AND b.symbol=s.symbol AND b.side='BUY' AND b.id<s.id ORDER BY b.id DESC LIMIT 1))) AS average_hold_days,COUNT((SELECT b.id FROM paper_fills b WHERE b.namespace=s.namespace AND b.strategy=s.strategy AND b.symbol=s.symbol AND b.side='BUY' AND b.id<s.id ORDER BY b.id DESC LIMIT 1)) AS matched_closures FROM paper_fills s WHERE s.namespace=? AND s.side='SELL'",ns),
   select(DEMO_SELECT,[DEMO_NAMESPACE])
  ]);
+ const coverage={watermarks:coverageSlow.watermarks,excluded_bars:coverageSlow.excluded_bars,pending_signals:Number(coverageLive[0]?.pending_signals??0),signals_today:Number(coverageLive[0]?.signals_today??0)};
  const capped=await cappedLedger(select,book,positions);
  const pos=positions.map(r=>positionView(r,now.getTime()));const unrealized=pos.some(r=>r.unrealized_pnl===null)?null:pos.reduce((a,r)=>a+r.unrealized_pnl,0);
  const reports=pnl.map(r=>{let d={};try{d=JSON.parse(r.report_json);}catch{/* Corrupt snapshots stay unavailable. */}return {day:r.day,asOf:r.as_of,daily:numeric(d.daily_mark_to_market_pnl_INR),total:numeric(d.latest_known_total_pnl_INR),realizedClosuresToday:numeric(d.realized_on_closures_today_INR),valuationIsLive:d.valuation_is_live===true,missingDailyBasis:d.missing_daily_basis_symbols??[]};});
  const latest=reports[0]??null,today=latest?.day===day?latest:null,realized=numeric(totals[0].realized);
- return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,day,market:marketState(now),cappedLedger:capped,publicLabels:PUBLIC_LABELS,totals:{filledOrders:Number(totals[0].filled_orders),closedTrades:Number(totals[0].closed_trades),todayFills:Number(totals[0].today_fills),openPositions:pos.length,realized,unrealized,total:unrealized===null?null:realized+unrealized,daily:today?.daily??null,staleMarks:pos.filter(r=>r.mark_stale).length,missingMarks:pos.filter(r=>r.unrealized_pnl===null).length,pendingSignals:Number(coverage[0].pending_signals)},closedStats:{count:Number(closedStats[0]?.closed_count??0),winRate:Number(closedStats[0]?.closed_count)>0?Number(closedStats[0].wins)/Number(closedStats[0].closed_count)*100:null,averageHoldDays:numeric(closedStats[0]?.average_hold_days),matchedClosures:Number(closedStats[0]?.matched_closures??0)},signalsToday:Number(coverage[0].signals_today??0),demoTrades,positions:pos.slice(0,20),performance:Array.from({length:7},(_,i)=>{const row=performance.find(r=>Number(r.strategy)===i+1);const closed=Number(row?.closed_trades??0);return {strategy:i+1,closedTrades:closed,winRate:closed?Number(row.wins)/closed*100:null,realized:numeric(row?.realized??0),openPositions:pos.filter(r=>Number(r.strategy)===i+1).length};}),dailyHistory:reports.reverse(),latestSnapshot:latest,recentFills:publicRows(recentFills),recentSignals:publicRows(recentSignals),lastRuns:publicRows(lastRuns),quoteAudit:publicRows(audit),coverage:coverage[0]};
+ return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,day,market:marketState(now),cappedLedger:capped,publicLabels:PUBLIC_LABELS,totals:{filledOrders:Number(totals[0].filled_orders),closedTrades:Number(totals[0].closed_trades),todayFills:Number(totals[0].today_fills),openPositions:pos.length,realized,unrealized,total:unrealized===null?null:realized+unrealized,daily:today?.daily??null,staleMarks:pos.filter(r=>r.mark_stale).length,missingMarks:pos.filter(r=>r.unrealized_pnl===null).length,pendingSignals:coverage.pending_signals},closedStats:{count:Number(closedStats[0]?.closed_count??0),winRate:Number(closedStats[0]?.closed_count)>0?Number(closedStats[0].wins)/Number(closedStats[0].closed_count)*100:null,averageHoldDays:numeric(closedStats[0]?.average_hold_days),matchedClosures:Number(closedStats[0]?.matched_closures??0)},signalsToday:coverage.signals_today,demoTrades,positions:pos.slice(0,20),performance:Array.from({length:7},(_,i)=>{const row=performance.find(r=>Number(r.strategy)===i+1);const closed=Number(row?.closed_trades??0);return {strategy:i+1,closedTrades:closed,winRate:closed?Number(row.wins)/closed*100:null,realized:numeric(row?.realized??0),openPositions:pos.filter(r=>Number(r.strategy)===i+1).length};}),dailyHistory:reports.reverse(),latestSnapshot:latest,recentFills:publicRows(recentFills),recentSignals:publicRows(recentSignals),lastRuns:publicRows(lastRuns),quoteAudit:publicRows(audit),coverage};
 }
