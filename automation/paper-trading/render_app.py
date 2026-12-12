@@ -33,6 +33,7 @@ import render_trial as rt
 import render_fyers_auth as rfa
 import render_full_schedule as rfs
 import render_keepalive as rk
+import manual_trigger as mt
 import runtime_mode as rm
 import support_monitor as sm
 import support_agent_render as sar
@@ -1128,9 +1129,39 @@ class Supervisor:
                             event_type='scan_retry_budget_warning')
                     except Exception:
                         pass
-        self._job_thread = threading.Thread(
-            target=self._run_job_sync, args=(job, now), daemon=True)
-        self._job_thread.start()
+        # Manual-trigger lock (manual_trigger.JOB_LOCK): one job at a
+        # time across the service. A manual run holds it; the
+        # scheduler defers to the next tick instead of starting a
+        # second job. Non-blocking, so the tick never waits. The
+        # spawned wrapper releases it when the job settles.
+        if not mt.JOB_LOCK.acquire(blocking=False):
+            return
+        try:
+            self._job_thread = threading.Thread(
+                target=self._run_job_sync_locked, args=(job, now),
+                daemon=True)
+            self._job_thread.start()
+        except Exception:
+            try:
+                mt.JOB_LOCK.release()
+            except Exception:
+                pass
+            raise
+
+    def _run_job_sync_locked(self, job, now=None):
+        """_run_job_sync holding the manual-trigger job lock.
+
+        _manage_jobs takes mt.JOB_LOCK before spawning (non-blocking;
+        a held lock defers the job to the next tick), and this
+        wrapper releases it when the job settles — so a scheduled run
+        and a manual trigger can never run at the same time."""
+        try:
+            self._run_job_sync(job, now)
+        finally:
+            try:
+                mt.JOB_LOCK.release()
+            except Exception:
+                pass
     # -- boot-time one-shot actions (Tasks 1-2) ----------------------
     def _run_probe_child(self):
         """Spawn the quote-probe child and return its run_job_streaming
@@ -1218,23 +1249,42 @@ class Supervisor:
         if self._job_thread is not None and self._job_thread.is_alive():
             return {'status': 'skipped', 'reason': 'job_already_running',
                     'job': job_name, 'day': day}
+        # Manual-trigger lock: one job at a time across the service.
+        # A manual run holds it; the run-once defers (no marker is
+        # written, so a later tick can still run it).
+        if not mt.JOB_LOCK.acquire(blocking=False):
+            return {'status': 'skipped', 'reason': 'job_already_running',
+                    'job': job_name, 'day': day}
 
         def _run():
             try:
-                rj.run_job(self.store, self.namespace, job['name'], day,
-                           self.owner_id, self._job_runner(job))
-                outcome = {'status': 'ok'}
-            except Exception as ex:
-                outcome = {'status': 'error',
-                           'error': type(ex).__name__}
+                try:
+                    rj.run_job(self.store, self.namespace, job['name'],
+                               day, self.owner_id, self._job_runner(job))
+                    outcome = {'status': 'ok'}
+                except Exception as ex:
+                    outcome = {'status': 'error',
+                               'error': type(ex).__name__}
+                try:
+                    rb.mark_run_once(self.store, self.namespace, job_name,
+                                     day, outcome)
+                except Exception:
+                    pass
+            finally:
+                try:
+                    mt.JOB_LOCK.release()
+                except Exception:
+                    pass
+
+        try:
+            self._job_thread = threading.Thread(target=_run, daemon=True)
+            self._job_thread.start()
+        except Exception:
             try:
-                rb.mark_run_once(self.store, self.namespace, job_name,
-                                 day, outcome)
+                mt.JOB_LOCK.release()
             except Exception:
                 pass
-
-        self._job_thread = threading.Thread(target=_run, daemon=True)
-        self._job_thread.start()
+            raise
         return {'status': 'started', 'job': job_name, 'day': day}
 
     def _run_boot_actions(self):
@@ -1532,10 +1582,51 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        if self.path == '/admin/run-job':
+            self._handle_run_job()
+            return
         # The health endpoint is GET-only; anything else is not a route.
         self.send_response(405)
         self.send_header('Content-Length', '0')
         self.end_headers()
+
+    def _handle_run_job(self):
+        """POST /admin/run-job: run one missed routine by hand.
+
+        The secret comes from the ADMIN_TRIGGER_SECRET env var (see
+        manual_trigger.handle_run_job); the endpoint fails closed
+        with 404 when it is not set. The body is JSON:
+        {routine, reason, caller, dry_run}. Never logs the secret.
+        Never raises into the server: any failure is a JSON error."""
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+        except (TypeError, ValueError):
+            length = 0
+        body = None
+        if 0 < length <= 65536:
+            try:
+                raw = self.rfile.read(length)
+                body = json.loads(raw.decode('utf-8'))
+            except Exception:
+                body = None
+        elif length > 65536:
+            self.send_response(413)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        secret = self.headers.get(mt.SECRET_HEADER)
+        try:
+            code, payload = mt.handle_run_job(
+                self.server.supervisor, body, secret)
+        except Exception:
+            code, payload = 500, {'status': 'error',
+                                  'reason': 'internal'}
+        data = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
 
 def main(argv=None):
