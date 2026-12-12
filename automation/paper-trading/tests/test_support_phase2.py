@@ -45,8 +45,12 @@ MONDAY_0850 = datetime(2026, 11, 23, 8, 50, tzinfo=IST)
 MONDAY_1540 = datetime(2026, 11, 23, 15, 40, tzinfo=IST)
 MONDAY_1755 = datetime(2026, 11, 23, 17, 55, tzinfo=IST)
 MONDAY_1749 = datetime(2026, 11, 23, 17, 49, tzinfo=IST)
+MONDAY_1809 = datetime(2026, 11, 23, 18, 9, tzinfo=IST)
+MONDAY_1815 = datetime(2026, 11, 23, 18, 15, tzinfo=IST)
 SATURDAY_1755 = datetime(2026, 11, 28, 17, 55, tzinfo=IST)
+SATURDAY_1815 = datetime(2026, 11, 28, 18, 15, tzinfo=IST)
 HOLIDAY_1755 = datetime(2026, 11, 24, 17, 55, tzinfo=IST)
+HOLIDAY_1815 = datetime(2026, 11, 24, 18, 15, tzinfo=IST)
 URL = 'https://tradingdashboard-rust.vercel.app'
 
 
@@ -252,6 +256,67 @@ class VercelProbeTests(unittest.TestCase):
         self.assertEqual(rule['severity'], 'SEV1')
         self.assertLessEqual(len(rule['action']), 140)
 
+    def test_503_finding_auto_resolves_on_next_healthy_pass(self):
+        # Review fix: vercel_dashboard_health is an ops-pass-owned
+        # detector, so a transient 503 resolves on the next healthy
+        # pass (one RESOLVED alert) instead of repeating all day.
+        db = sa.SupportStore(':memory:')
+        sa.init(db, include_extended=True)
+        self.addCleanup(db.close)
+
+        def latest_status():
+            rows = db.query(
+                'SELECT finding_id, detector, status, status_seq'
+                ' FROM support_findings WHERE namespace=?'
+                ' AND session_day=? ORDER BY finding_id, status_seq',
+                (NS, DAY))
+            latest = {}
+            for r in rows:
+                latest[r['finding_id']] = r
+            return {r['detector']: r['status']
+                    for r in latest.values()}
+
+        down = FakeProbe(outcomes={
+            'overview': (503, {'error': {'code': 'DB_SCHEMA_MISSING'}},
+                         None),
+            'positions': _probe_ok('positions')})
+        with unittest.mock.patch.dict(os.environ,
+                                      {'DASHBOARD_URL': URL}):
+            with unittest.mock.patch.object(
+                    sa, '_probe_dashboard_view', down):
+                first = sa.run_ops_pass(
+                    db, NS, {}, CONFIG, now=MONDAY,
+                    detectors=[sa._ops_detector_vercel_dashboard])
+            self.assertTrue(first['ran'])
+            self.assertEqual(first['created'], 1)
+            self.assertEqual(first['resolved'], 0)
+            self.assertEqual(latest_status(),
+                             {'vercel_dashboard_health': 'OPEN'})
+            # Dashboard healthy again: the finding auto-resolves.
+            healthy = FakeProbe(
+                read_at='2026-11-23T10:44:00+05:30')
+            with unittest.mock.patch.object(
+                    sa, '_probe_dashboard_view', healthy):
+                second = sa.run_ops_pass(
+                    db, NS, {}, CONFIG,
+                    now=MONDAY + timedelta(minutes=15),
+                    detectors=[sa._ops_detector_vercel_dashboard])
+            self.assertIsNone(second['error'])
+            self.assertEqual(second['created'], 0)
+            self.assertEqual(second['resolved'], 1)
+            self.assertEqual(latest_status(),
+                             {'vercel_dashboard_health': 'RESOLVED'})
+            # A further healthy pass resolves nothing again.
+            healthy = FakeProbe(
+                read_at='2026-11-23T10:59:00+05:30')
+            with unittest.mock.patch.object(
+                    sa, '_probe_dashboard_view', healthy):
+                third = sa.run_ops_pass(
+                    db, NS, {}, CONFIG,
+                    now=MONDAY + timedelta(minutes=30),
+                    detectors=[sa._ops_detector_vercel_dashboard])
+            self.assertEqual(third['resolved'], 0)
+
 
 class MemDB:
     """Minimal query/batch store over an in-memory sqlite DB."""
@@ -334,12 +399,16 @@ class PostSyncTests(unittest.TestCase):
              '2026-11-20'])
 
     def test_post_sync_window(self):
-        self.assertTrue(sa.in_post_sync_window(MONDAY_1755, CONFIG))
+        # Starts 18:10 IST, after sync_history (17:30) and
+        # adaptive_eod (17:45, up to 20 min) have finished.
+        self.assertTrue(sa.in_post_sync_window(MONDAY_1815, CONFIG))
         self.assertTrue(sa.in_post_sync_window(
             datetime(2026, 11, 23, 23, 30, tzinfo=IST), CONFIG))
+        self.assertFalse(sa.in_post_sync_window(MONDAY_1809, CONFIG))
+        self.assertFalse(sa.in_post_sync_window(MONDAY_1755, CONFIG))
         self.assertFalse(sa.in_post_sync_window(MONDAY_1749, CONFIG))
-        self.assertFalse(sa.in_post_sync_window(SATURDAY_1755, CONFIG))
-        self.assertFalse(sa.in_post_sync_window(HOLIDAY_1755, CONFIG))
+        self.assertFalse(sa.in_post_sync_window(SATURDAY_1815, CONFIG))
+        self.assertFalse(sa.in_post_sync_window(HOLIDAY_1815, CONFIG))
 
     def test_archive_all_present_quiet(self):
         self._fill_archive(self._all_dates())
@@ -570,29 +639,31 @@ class AgentPostSyncTests(unittest.TestCase):
         self._fill_bars('2026-11-23', 692)
         self._fill_bars('2026-11-20', 692)
         agent = self._agent()
-        result = agent._maybe_run_post_sync_pass(MONDAY_1755)
+        result = agent._maybe_run_post_sync_pass(MONDAY_1815)
         self.assertTrue(result['ran'])
         self.assertEqual(result['created'], 0)
         self.assertEqual(agent.state()['last_post_sync_pass_at'],
-                         MONDAY_1755.isoformat())
+                         MONDAY_1815.isoformat())
         # Same day again: not due.
         self.assertIsNone(
-            agent._maybe_run_post_sync_pass(MONDAY_1755))
+            agent._maybe_run_post_sync_pass(MONDAY_1815))
         self.assertIsNone(
             agent._maybe_run_post_sync_pass(
-                MONDAY_1755 + timedelta(hours=2)))
+                MONDAY_1815 + timedelta(hours=2)))
         # Next trading day: due again.
-        tuesday = datetime(2026, 11, 24, 17, 55, tzinfo=IST)
+        tuesday = datetime(2026, 11, 24, 18, 15, tzinfo=IST)
         # 2026-11-24 is a holiday in CONFIG: the pass must not run.
         self.assertIsNone(agent._maybe_run_post_sync_pass(tuesday))
-        wednesday = datetime(2026, 11, 25, 17, 55, tzinfo=IST)
+        wednesday = datetime(2026, 11, 25, 18, 15, tzinfo=IST)
         self.assertTrue(agent._maybe_run_post_sync_pass(wednesday)['ran'])
 
     def test_post_sync_not_run_outside_window(self):
         agent = self._agent()
         self.assertIsNone(agent._maybe_run_post_sync_pass(MONDAY_1749))
-        self.assertIsNone(agent._maybe_run_post_sync_pass(SATURDAY_1755))
-        self.assertIsNone(agent._maybe_run_post_sync_pass(HOLIDAY_1755))
+        self.assertIsNone(agent._maybe_run_post_sync_pass(MONDAY_1755))
+        self.assertIsNone(agent._maybe_run_post_sync_pass(MONDAY_1809))
+        self.assertIsNone(agent._maybe_run_post_sync_pass(SATURDAY_1815))
+        self.assertIsNone(agent._maybe_run_post_sync_pass(HOLIDAY_1815))
         self.assertIsNone(agent.state()['last_post_sync_pass_at'])
 
     def test_post_sync_budget_stop_does_not_advance_and_retries(self):
@@ -601,7 +672,7 @@ class AgentPostSyncTests(unittest.TestCase):
         self._fill_bars('2026-11-23', 2000)
         self._fill_bars('2026-11-20', 2000)
         agent = self._agent()
-        first = agent._maybe_run_post_sync_pass(MONDAY_1755)
+        first = agent._maybe_run_post_sync_pass(MONDAY_1815)
         self.assertTrue(first['ran'])
         self.assertIn('post_sync_read_budget_exceeded',
                       first['error'] or '')
@@ -609,7 +680,7 @@ class AgentPostSyncTests(unittest.TestCase):
         # 16 minutes later the retry gate has passed: it runs again
         # (and stops on the budget again) instead of going silent.
         second = agent._maybe_run_post_sync_pass(
-            MONDAY_1755 + timedelta(minutes=16))
+            MONDAY_1815 + timedelta(minutes=16))
         self.assertTrue(second['ran'])
         self.assertIn('post_sync_read_budget_exceeded',
                       second['error'] or '')
@@ -626,9 +697,9 @@ class AgentPostSyncTests(unittest.TestCase):
                 return_value={'results': []}):
             with unittest.mock.patch.object(
                     sar, 'in_agent_window', return_value=True):
-                state = agent.cycle(MONDAY_1755)
+                state = agent.cycle(MONDAY_1815)
         self.assertEqual(state['last_post_sync_pass_at'],
-                         MONDAY_1755.isoformat())
+                         MONDAY_1815.isoformat())
 
 
 if __name__ == '__main__':

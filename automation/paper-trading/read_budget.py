@@ -211,7 +211,7 @@ class OpsPassBudget:
 # Once-a-day post-sync pass read budget (Good Support Agent, Phase 2).
 #
 # The post-sync pass (support_agent.run_post_sync_pass) runs once a
-# day after 17:50 IST and checks the bhavcopy archive and the daily
+# day after 18:10 IST and checks the bhavcopy archive and the daily
 # bars. Its detectors need more than the 300-row ops-pass cap (one
 # daily-bars date scans ~692 rows), so it has its own cap: 3,000
 # rows, 10 statements. The rows charged are the rows a statement

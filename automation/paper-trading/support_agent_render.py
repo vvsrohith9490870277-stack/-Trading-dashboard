@@ -414,7 +414,7 @@ class Agent:
 
     def _maybe_run_post_sync_pass(self, now=None):
         """Run the Phase 2 post-sync pass when due (once a day after
-        17:50 IST on a trading day).
+        18:10 IST on a trading day).
 
         Due-gated on the DB-backed last run time, so a restart never
         re-runs the day's pass. Returns the pass result dict, or None
@@ -566,7 +566,7 @@ class Agent:
         # even when the v3 agent window is closed, and before the v3
         # pass so its findings are delivered in this cycle.
         self._maybe_run_ops_pass(now)
-        # Phase 2 post-sync pass: once a day after 17:50 IST, on its
+        # Phase 2 post-sync pass: once a day after 18:10 IST, on its
         # own window and budget, also before the v3 pass.
         self._maybe_run_post_sync_pass(now)
         try:
@@ -654,7 +654,7 @@ class Agent:
                 if (second + 1) % 60 == 0:
                     self._maybe_run_ops_pass()
                     # Phase 2: the post-sync pass is due-gated once
-                    # a day after 17:50, so this is a no-op until then.
+                    # a day after 18:10, so this is a no-op until then.
                     self._maybe_run_post_sync_pass()
 
 

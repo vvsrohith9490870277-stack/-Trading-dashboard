@@ -2165,11 +2165,12 @@ VERCEL_PROBE_TIMEOUT_S = 5
 VERCEL_TOPPICKS_WINDOWS = (((8, 45), (9, 0)), ((15, 35), (15, 50)))
 
 # Once-a-day post-sync pass (Good Support Agent, Phase 2). Runs
-# once per trading day after 17:50 IST, under its own read budget
-# (read_budget.PostSyncBudget: 3,000 rows, 10 statements) — NOT the
-# 300-row ops-pass cap, which the daily-bars check alone would
-# break (~692 rows per date).
-POST_SYNC_WINDOW_START = (17, 50)
+# once per trading day after 18:10 IST — cleanly after
+# sync_history (17:30) and adaptive_eod (17:45, up to 20 min)
+# finish — under its own read budget (read_budget.PostSyncBudget:
+# 3,000 rows, 10 statements), NOT the 300-row ops-pass cap, which
+# the daily-bars check alone would break (~692 rows per date).
+POST_SYNC_WINDOW_START = (18, 10)
 POST_SYNC_ARCHIVE_DATES = 5
 POST_SYNC_BARS_DATES = 2
 # Daily bars are checked for today and the previous session; a date
@@ -2638,7 +2639,7 @@ OPS_PASS_DETECTORS = (
 # the block cleared.
 OPS_DETECTOR_NAMES = (
     'render_health', 'job_slots', 'fyers_budget_alert',
-    'adaptive_blocked', 'calendar_expiry',
+    'adaptive_blocked', 'calendar_expiry', 'vercel_dashboard_health',
 )
 _OPS_WRAPPER_DETECTOR = {
     '_ops_detector_render_health': 'render_health',
@@ -2646,6 +2647,7 @@ _OPS_WRAPPER_DETECTOR = {
     '_ops_detector_fyers_budget': 'fyers_budget_alert',
     '_ops_detector_adaptive_blocked': 'adaptive_blocked',
     '_ops_detector_calendar_expiry': 'calendar_expiry',
+    '_ops_detector_vercel_dashboard': 'vercel_dashboard_health',
 }
 
 
@@ -2860,7 +2862,7 @@ def last_ops_pass_at(db, namespace):
 # ---------------------------------------------------------------------------
 # Once-a-day post-sync pass (Good Support Agent, Phase 2).
 #
-# Runs once per trading day after 17:50 IST (due-gated on the
+# Runs once per trading day after 18:10 IST (due-gated on the
 # support_detector_runs row, run_id 'postsync:...'), under its own
 # read budget (read_budget.PostSyncBudget: 3,000 rows, 10
 # statements). Its detectors read Turso directly — unlike the
@@ -2871,7 +2873,7 @@ def last_ops_pass_at(db, namespace):
 # ---------------------------------------------------------------------------
 
 def in_post_sync_window(now, config=None):
-    """True on a trading day at or after 17:50 IST.
+    """True on a trading day at or after 18:10 IST.
 
     No upper bound: the pass is due-gated once per day, so a late
     run (after a restart, say) is still the day's only run. Uses
