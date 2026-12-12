@@ -123,6 +123,16 @@ def completed_day(t):
   if s is None:raise RuntimeError('calendar_unverified_completed_session')
   if s and (d<t.date() or t.timetz().replace(tzinfo=None)>=COMPLETED_CUTOFF):return d
  raise RuntimeError('no_completed_session')
+def _range_has_trading_day(start,target):
+ """True if any day in [start, target] is a trading day (truthy session()).
+ Scans back from target, so the common case (target is a trading day)
+ answers on the first check. Weekends, holidays and unverified days
+ (session() None) do not count."""
+ d=target
+ while d>=start:
+  if session(d):return True
+  d-=timedelta(days=1)
+ return False
 def reference_day(t):
  """Session the guards apply to: today until today's close, otherwise the next verified session."""
  s=session(t.date())
@@ -792,6 +802,7 @@ def sync(db,api,target,symbols,max_requests=None,sleep=time.sleep,wait_budget=Fa
  The uncapped evening job waits out the shared per-second/per-minute window (bounded by history_sync_max_budget_wait_seconds) instead of
  stopping after one minute's worth of requests, and defers a symbol on an isolated transport failure instead of aborting the whole sync."""
  cv={x['symbol']:x['dmax'] for x in db.query('SELECT symbol,MAX(trade_date) AS dmax FROM daily_ohlcv GROUP BY symbol')};n=0;invalid=[];pending_sync=[];requests=0;deferred=[];stopped=None
+ empty_trading_days=[];fetched=0;fetched_trading_day=False
  waited=0.0;wait_cap=float(CFG.get('history_sync_max_budget_wait_seconds') or 0) if wait_budget and max_requests is None else 0.0;step=float(CFG.get('history_sync_budget_wait_step_seconds') or 5)
  transport=0;transport_max=int(CFG.get('history_sync_transport_failures_max') or 0);transport_failed=[]
  missing=[sym for sym in symbols if cv.get(sym,'')<str(target)]
@@ -816,6 +827,15 @@ def sync(db,api,target,symbols,max_requests=None,sleep=time.sleep,wait_budget=Fa
      transport+=1;transport_failed.append(sym);deferred.append(sym);break
     raise
   if candles is None:continue
+  # O-4/Q3: an empty candle list on a range that includes a trading
+  # day is a real hole (the symbol is silently skipped); on a
+  # holiday/weekend-only range it is expected and not a failure.
+  # fetched/fetched_trading_day let sync_history tell the two apart
+  # when nothing was resolved at all.
+  has_trading_day=_range_has_trading_day(start,target);fetched+=1
+  if has_trading_day:fetched_trading_day=True
+  if not candles and has_trading_day:
+   empty_trading_days.append({'symbol':sym,'reason':'empty_candles_on_trading_day','start':str(start),'target':str(target)})
   st=[]
   for c in candles:
    ts,o,h,l,cl,v=c[:6];d=datetime.fromtimestamp(ts,IST).date()
@@ -829,8 +849,8 @@ def sync(db,api,target,symbols,max_requests=None,sleep=time.sleep,wait_budget=Fa
   if len(pending_sync)>=150:db.batch(pending_sync);pending_sync=[]
  db.batch(pending_sync)
  budget=api.budget_snapshot() if hasattr(api,'budget_snapshot') else None
- log('history_sync',candidate_candles=n,unavailable=invalid,requests=requests,deferred=len(deferred),stopped=stopped,fyers_budget=budget,budget_wait_seconds=round(waited,1),transport_failed=transport_failed)
- return {'candidate_candles':n,'unavailable':invalid,'requests':requests,'missing_before':len(missing),'deferred':len(deferred),'stopped':stopped,'fyers_budget':budget,'budget_wait_seconds':round(waited,1),'transport_failed':transport_failed}
+ log('history_sync',candidate_candles=n,unavailable=invalid,requests=requests,deferred=len(deferred),stopped=stopped,fyers_budget=budget,budget_wait_seconds=round(waited,1),transport_failed=transport_failed,empty_trading_days=empty_trading_days)
+ return {'candidate_candles':n,'unavailable':invalid,'requests':requests,'missing_before':len(missing),'deferred':len(deferred),'stopped':stopped,'fyers_budget':budget,'budget_wait_seconds':round(waited,1),'transport_failed':transport_failed,'empty_trading_days':empty_trading_days,'all_fetched_ranges_non_trading':bool(fetched and not fetched_trading_day)}
 
 def _drain_minute_window(api,sleep=time.sleep):
  """Let the shared per-minute Fyers window empty (at most ~61s) so the benchmark/repair requests that follow the stock sync are not refused."""
@@ -862,8 +882,12 @@ def sync_history(db,api=None):
  # 0-candle sync with symbols still missing (e.g. every symbol
  # invalid) must not look done. A universe already up to date
  # (missing_before == 0) stays 'ok'.
- unresolved = (stock.get('missing_before') or 0) > 0 and (stock.get('candidate_candles') or 0) == 0
- report={'status':'partial' if stock.get('deferred') or stock.get('stopped') or benchmark_error or unresolved else 'ok','target_completed_bar':str(target),'sync':stock,'benchmark_sync_error':benchmark_error,'history_repair':repair,'fyers_budget':budget,'universe_symbols':len(syms)}
+ # O-4/Q3: a mixed sync is 'partial' too when any symbol came back
+ # empty on a trading day (empty_trading_days), even though other
+ # symbols resolved. And a 0-candle sync whose every fetched range
+ # had no trading day (holiday/weekend-only) is 'ok', not 'partial'.
+ unresolved = (stock.get('missing_before') or 0) > 0 and (stock.get('candidate_candles') or 0) == 0 and not stock.get('all_fetched_ranges_non_trading')
+ report={'status':'partial' if stock.get('deferred') or stock.get('stopped') or benchmark_error or unresolved or stock.get('empty_trading_days') else 'ok','target_completed_bar':str(target),'sync':stock,'benchmark_sync_error':benchmark_error,'history_repair':repair,'fyers_budget':budget,'universe_symbols':len(syms)}
  al.emit(e,db,'sync_completed',target_completed_bar=str(target),symbols_count=len(syms),job='sync-history',requests=stock.get('requests'),deferred=stock.get('deferred'),stopped=stock.get('stopped'),fyers_budget=budget)
  log('sync_history',**{k:report[k] for k in report if k!='history_repair'});db.run('sync-history',report['status'],**{k:v for k,v in report.items() if k!='history_repair'});return report
 _HISTORY_COLS=['symbol','trade_date','open','high','low','close','volume']

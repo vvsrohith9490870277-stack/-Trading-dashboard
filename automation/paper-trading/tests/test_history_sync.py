@@ -43,6 +43,35 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(r['requests'],1)
         self.assertEqual(r['missing_before'],1)
         self.assertEqual(r['deferred'],0)
+    def test_holiday_only_empty_is_not_a_failure(self):
+        # Target is the 2026-11-10 holiday: an empty fetch whose range
+        # has no trading day must not be recorded as a failure.
+        class Empty:
+            def history(_,sym,start,target):
+                self.calls.append(sym)
+                return []
+            def budget_snapshot(_):
+                return {'requests':len(self.calls)}
+        r=e.sync(self.db,Empty(),date(2026,11,10),['AAA-EQ'])
+        self.assertEqual(r.get('empty_trading_days') or [],[])
+        self.assertEqual(r['deferred'],0)
+        self.assertEqual(r['requests'],1)
+    def test_weekend_only_empty_is_not_a_failure(self):
+        # Last bar Friday 2026-11-13, target Sunday 2026-11-15: the
+        # range is only Saturday and Sunday, so an empty fetch is
+        # not a trading-day failure.
+        self.db.batch([('INSERT INTO daily_ohlcv(trade_date,symbol,open,high,low,close,volume,turnover,source,loaded_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                        ('2026-11-13','AAA-EQ',10,11,9,10,100,1000,'FIX',T.isoformat()))])
+        class Empty:
+            def history(_,sym,start,target):
+                self.calls.append(sym)
+                return []
+            def budget_snapshot(_):
+                return {'requests':len(self.calls)}
+        r=e.sync(self.db,Empty(),date(2026,11,15),['AAA-EQ'])
+        self.assertEqual(r.get('empty_trading_days') or [],[])
+        self.assertEqual(r['deferred'],0)
+        self.assertEqual(r['requests'],1)
     def test_morning_cap_defers_the_rest(self):
         r=e.sync(self.db,self.api,date(2026,11,11),['AAA-EQ','BBB-EQ','CCC-EQ'],max_requests=2)
         self.assertEqual(self.calls,['AAA-EQ','BBB-EQ'])
@@ -140,6 +169,71 @@ class SyncHistoryStatusTests(unittest.TestCase):
         self.assertEqual(_paper_runs_status(self.db),'partial')
         self.assertEqual(r['benchmark_sync_error'],'benchmark_sync_empty')
         self.assertGreater(r['sync']['candidate_candles'],0)
+    def test_sync_history_mixed_empty_on_trading_day_is_partial(self):
+        # O-4/Q3: AAA and CCC get their 2026-11-11 bar, BBB gets [] on
+        # a trading day. On d0cb548 this is 'ok'; it must be 'partial'
+        # with BBB named, and the other bars still stored.
+        class Mixed:
+            def history(_,sym,start,target):
+                self.t.calls.append(sym)
+                if sym=='BBB-EQ':return []
+                return [bar(int(datetime(2026,11,11,15,30,tzinfo=e.IST).timestamp()))]
+            def budget_snapshot(_):
+                return {'requests':len(self.t.calls)}
+        e.universe=lambda:['AAA-EQ','BBB-EQ','CCC-EQ']
+        e.pf.benchmark=lambda *a,**k:self._bench_frame()
+        r=e.sync_history(self.db,Mixed())
+        self.assertEqual(r['status'],'partial')
+        self.assertEqual(_paper_runs_status(self.db),'partial')
+        self.assertEqual(r['sync']['candidate_candles'],2)
+        self.assertEqual(r['sync']['deferred'],0)
+        empty=r['sync'].get('empty_trading_days') or []
+        self.assertEqual([x['symbol'] for x in empty],['BBB-EQ'])
+        self.assertEqual(empty[0]['reason'],'empty_candles_on_trading_day')
+        rows=self.db.query("SELECT symbol FROM daily_ohlcv WHERE trade_date='2026-11-11'")
+        self.assertEqual(sorted(x['symbol'] for x in rows),['AAA-EQ','CCC-EQ'])
+    def test_sync_history_all_empty_on_trading_day_is_partial(self):
+        # Every symbol returns [] on a trading day: already 'partial'
+        # on d0cb548 via unresolved; it must stay 'partial' and the
+        # new field must list every symbol.
+        class Empty:
+            def history(_,sym,start,target):
+                self.t.calls.append(sym)
+                return []
+            def budget_snapshot(_):
+                return {'requests':len(self.t.calls)}
+        e.universe=lambda:['AAA-EQ','BBB-EQ','CCC-EQ']
+        e.pf.benchmark=lambda *a,**k:self._bench_frame()
+        r=e.sync_history(self.db,Empty())
+        self.assertEqual(r['status'],'partial')
+        self.assertEqual(_paper_runs_status(self.db),'partial')
+        self.assertEqual(r['sync']['candidate_candles'],0)
+        self.assertEqual(sorted(x['symbol'] for x in r['sync'].get('empty_trading_days') or []),['AAA-EQ','BBB-EQ','CCC-EQ'])
+    def test_sync_history_holiday_evening_is_ok_with_no_calls(self):
+        # Holiday evening 2026-11-10 18:30, last bars already at
+        # 2026-11-09: completed day is 2026-11-09, nothing missing,
+        # 0 history calls, status stays 'ok'.
+        prev=e.now;e.now=lambda:datetime(2026,11,10,18,30,tzinfo=e.IST)
+        try:
+            e.universe=lambda:['AAA-EQ','BBB-EQ','CCC-EQ']
+            e.pf.benchmark=lambda *a,**k:self._bench_frame()
+            r=e.sync_history(self.db,self.api)
+            self.assertEqual(r['status'],'ok')
+            self.assertEqual(_paper_runs_status(self.db),'ok')
+            self.assertEqual(self.t.calls,[])
+        finally:
+            e.now=prev
+    def test_sync_history_holiday_in_range_with_wednesday_candle_is_ok(self):
+        # Last bar 2026-11-09, target 2026-11-11, API returns only the
+        # Wednesday candle (nothing for the 2026-11-10 holiday): the
+        # holiday needs no bar, status stays 'ok'.
+        e.universe=lambda:['AAA-EQ','BBB-EQ','CCC-EQ']
+        e.pf.benchmark=lambda *a,**k:self._bench_frame()
+        r=e.sync_history(self.db,self.api)
+        self.assertEqual(r['status'],'ok')
+        self.assertEqual(_paper_runs_status(self.db),'ok')
+        self.assertEqual(r['sync']['candidate_candles'],3)
+        self.assertEqual(r['sync'].get('empty_trading_days') or [],[])
     def test_sync_history_already_up_to_date_is_ok(self):
         # Nothing missing and nothing fetched stays 'ok': the
         # up-to-date universe must not flip to 'partial'.
