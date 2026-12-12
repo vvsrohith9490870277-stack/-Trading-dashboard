@@ -35,13 +35,34 @@ DAILY_OHLCV_DDL = (
     ' PRIMARY KEY(trade_date, symbol))')
 
 
+def _code_created_ddl():
+    """DDL of the tables the app creates in code (not in schema.sql /
+    render_schema.sql): the Support Agent's extended tables and the
+    adaptive logging tables."""
+    import adaptive_logging
+    import support_agent
+    return (support_agent.EXTENDED_SUPPORT_SCHEMA + ';\n'
+            + adaptive_logging.SCHEMA + ';\n'
+            + 'CREATE TABLE IF NOT EXISTS support_monitor_findings('
+              'ts TEXT NOT NULL, severity TEXT NOT NULL,'
+              ' code TEXT NOT NULL, detail_json TEXT NOT NULL,'
+              ' namespace TEXT NOT NULL);\n'
+            + 'CREATE TABLE IF NOT EXISTS paper_outage_checks('
+              'namespace TEXT NOT NULL, session_day TEXT NOT NULL,'
+              ' checked_at TEXT NOT NULL,'
+              ' PRIMARY KEY(namespace, session_day));\n')
+
+
+_CODE_CREATED_DDL = _code_created_ddl()
+
+
 def _build_db(path):
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     schema = (HERE.parent / 'schema.sql').read_text()
     render_schema = (HERE.parent / 'render_schema.sql').read_text()
     conn.executescript(schema + '\n' + render_schema + '\n'
-                       + DAILY_OHLCV_DDL)
+                       + DAILY_OHLCV_DDL + ';\n' + _CODE_CREATED_DDL)
     conn.commit()
     return conn
 
@@ -378,13 +399,115 @@ class SyncTest(unittest.TestCase):
         self.assertEqual([c['name'] for c in configs], ['db1', 'db3'])
         self.assertEqual(half, [])
 
+    def test_archive_markers_refuse_paper_v1_and_tradinghistory(self):
+        for url in (
+                'libsql://tradinghistory-rohithvvs.aws.turso.io',
+                'libsql://TradingHistory-RohithVVS.aws.turso.io',
+                'libsql://paper_v1.example',
+                'libsql://paper-v1-rohithvvs99.aws.turso.io'):
+            self.assertTrue(dds.is_archive_url(url), url)
+            with self.assertRaises(ValueError, msg=url):
+                dds.TursoStore(env_overrides={
+                    'TURSO_DATABASE_URL': url,
+                    'TURSO_AUTH_TOKEN': 'x'})
+
+    def test_real_database_urls_with_account_suffix_are_not_refused(self):
+        # 'rohithvvs99' is the account suffix of EVERY Turso DB URL
+        # (live, copy, DB1): it must never be an archive marker.
+        for url in (
+                'libsql://trading-paper-v2-rohithvvs99.aws-ap-south-1.turso.io',
+                'libsql://trading-paper-v2-copy-rohithvvs99.aws-ap-south-1.turso.io'):
+            self.assertFalse(dds.is_archive_url(url), url)
+            dds.TursoStore(env_overrides={
+                'TURSO_DATABASE_URL': url, 'TURSO_AUTH_TOKEN': 'x'})
+
+    def test_paper_v1_target_via_run_sync_fails_closed_nothing_written(
+            self):
+        env = {'TURSO_SYNC_TARGET_URL': 'libsql://paper-v1-x.turso.io',
+               'TURSO_SYNC_TARGET_AUTH_TOKEN': 'tok',
+               'TURSO_DATABASE_URL': 'libsql://live.example'}
+        report, code = dds.run_sync(
+            now=NOW, dry_run=False, source=self.source, env=env)
+        self.assertEqual(code, 1)
+        self.assertEqual(report['status'], 'failed')
+        self.assertIn('archive', report['error'])
+
+    def test_paper_v1_source_refused(self):
+        env = {'TURSO_SYNC_TARGET_URL': 'libsql://db1.example',
+               'TURSO_SYNC_TARGET_AUTH_TOKEN': 'tok',
+               'TURSO_DATABASE_URL': 'libsql://tradinghistory-rohithvvs.x'}
+        report, code = dds.run_sync(now=NOW, dry_run=False, env=env)
+        self.assertEqual(code, 1)
+        self.assertIn('archive', report['error'])
+
+    # -- table plan: code-created tables -------------------------------------
+    def test_code_created_tables_are_copied_in_window(self):
+        self.src_conn.execute(
+            "INSERT INTO support_episodes(namespace, episode_id,"
+            " session_day, expectation, detector, finding_id,"
+            " base_severity, current_severity, status, opened_at,"
+            " updated_at) VALUES('ns','e1','2026-12-11','x','d','f',"
+            "'SEV2','SEV2','OPEN','2026-12-11T10:00:00',"
+            "'2026-12-11T10:00:00')")
+        self.src_conn.execute(
+            "INSERT INTO paper_outage_checks VALUES"
+            "('ns','2026-12-10','2026-12-10T19:00:00'),"
+            "('ns','2026-11-01','2026-11-01T19:00:00')")
+        self.src_conn.commit()
+        report, code = self._run()
+        self.assertEqual(code, 0, report)
+        self.assertEqual(len(self._tgt_rows('support_episodes')), 1)
+        self.assertEqual(
+            [r['session_day'] for r in self._tgt_rows(
+                'paper_outage_checks')], ['2026-12-10'])
+
+    def test_excluded_support_and_runtime_tables_never_copied(self):
+        self.src_conn.execute(
+            "INSERT INTO support_monitor_findings VALUES"
+            "('2026-12-11T10:00:00','SEV2','c','{}','ns')")
+        self.src_conn.execute(
+            "INSERT INTO support_heartbeats(namespace, session_day,"
+            " heartbeat_at) VALUES('ns','2026-12-11',"
+            "'2026-12-11T10:00:00')")
+        self.src_conn.commit()
+        report, code = self._run()
+        self.assertEqual(code, 0, report)
+        tables = report['targets']['db1']['tables']
+        for name in ('support_monitor_findings', 'support_heartbeats',
+                     'support_exports', 'paper_runner_lease',
+                     'paper_runtime_kv', 'paper_monitor_health',
+                     'paper_guardian_health'):
+            self.assertEqual(tables[name]['written'], 0, name)
+            self.assertTrue(tables[name]['reason'], name)
+        self.assertEqual(
+            len(self._tgt_rows('support_monitor_findings')), 0)
+        self.assertEqual(len(self._tgt_rows('support_heartbeats')), 0)
+
+    def test_optional_table_missing_on_source_is_not_a_failure(self):
+        self.src_conn.execute('DROP TABLE support_episodes')
+        self.src_conn.commit()
+        report, code = self._run()
+        self.assertEqual(code, 0, report)
+        entry = report['targets']['db1']['tables']['support_episodes']
+        self.assertIn('optional', entry['reason'])
+        self.assertNotIn('support_episodes',
+                         report['targets']['db1']['failed'])
+
+    def test_required_table_missing_on_source_still_fails(self):
+        self.src_conn.execute('DROP TABLE paper_fills')
+        self.src_conn.commit()
+        report, code = self._run()
+        self.assertEqual(code, 3)
+        self.assertIn('paper_fills', report['targets']['db1']['failed'])
+
     # -- plan hygiene ---------------------------------------------------------
     def test_every_planned_table_and_column_exists_in_schema(self):
         conn = sqlite3.connect(':memory:')
         schema = (HERE.parent / 'schema.sql').read_text()
         render_schema = (HERE.parent / 'render_schema.sql').read_text()
         conn.executescript(schema + '\n' + render_schema + '\n'
-                           + DAILY_OHLCV_DDL)
+                           + DAILY_OHLCV_DDL + ';\n'
+                           + _CODE_CREATED_DDL)
         tables = {}
         for (name,) in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"):

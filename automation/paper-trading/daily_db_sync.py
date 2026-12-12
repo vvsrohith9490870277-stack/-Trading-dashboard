@@ -77,7 +77,23 @@ LIVE_ENV = 'DAILY_DB_SYNC_LIVE'
 
 # The archive DB must never be a sync source or target (paper_v1
 # history, must never be written to). Refuse any URL mentioning it.
-ARCHIVE_HOST_MARKER = 'tradinghistory'
+# Markers are matched case-insensitively as substrings of the URL.
+# NOT a bare 'rohithvvs': that is the Turso account suffix shared by
+# EVERY database URL (live DB, copy DB, DB1), so it would refuse the
+# real targets too. 'tradinghistory-rohithvvs' is the archive DB's
+# own name and is covered by the specific markers below.
+ARCHIVE_URL_MARKERS = ('tradinghistory', 'tradinghistory-rohithvvs',
+                       'paper_v1', 'paper-v1')
+# Back-compat alias for the first marker.
+ARCHIVE_HOST_MARKER = ARCHIVE_URL_MARKERS[0]
+
+
+def is_archive_url(url):
+    """True when `url` names the archive DB (paper_v1 /
+    tradinghistory-rohithvvs), which is never read from or written to
+    by the sync."""
+    text = str(url or '').lower()
+    return any(marker in text for marker in ARCHIVE_URL_MARKERS)
 
 # db.mjs reads PAPER_ENV_FILE when it exists and then ignores the
 # process env. The target child must use the target env vars, never
@@ -249,6 +265,42 @@ _TABLE_PLAN = [
      'reason': 'per-database runtime state (read-budget counters,'
                ' active-runner flag); copying it would corrupt the'
                ' target\'s own counters'},
+    # -- tables created in code, not in schema.sql / render_schema.sql
+    # (support_agent.EXTENDED_SUPPORT_SCHEMA, adaptive_logging.SCHEMA,
+    # automation.OUTAGE_CHECKS_SCHEMA). 'optional': a source that has
+    # not created the table yet is a clean skip, not a failed table
+    # (which would make every night exit 3).
+    {'table': 'paper_outage_checks', 'mode': 'window',
+     'col': 'session_day', 'bound': 'date', 'cap': 5000,
+     'optional': True},
+    {'table': 'support_episodes', 'mode': 'window',
+     'col': 'updated_at', 'bound': 'ts', 'cap': 5000,
+     'optional': True},
+    {'table': 'support_detector_runs', 'mode': 'window',
+     'col': 'ran_at', 'bound': 'ts', 'cap': 20000,
+     'optional': True},
+    {'table': 'support_alert_deliveries', 'mode': 'window',
+     'col': 'delivered_at', 'bound': 'ts', 'cap': 5000,
+     'optional': True},
+    {'table': 'support_approvals', 'mode': 'small', 'cap': 1000,
+     'optional': True},
+    {'table': 'adaptive_eod_markers', 'mode': 'window',
+     'col': 'trade_date', 'bound': 'date', 'cap': 5000,
+     'optional': True},
+    {'table': 'adaptive_parity', 'mode': 'window',
+     'col': 'trade_date', 'bound': 'date', 'cap': 5000,
+     'optional': True},
+    # -- deliberately NOT copied (explicit, so the report says why)
+    {'table': 'support_heartbeats', 'mode': 'skip',
+     'reason': 'support agent heartbeat state of this machine;'
+               ' recreated on the target'},
+    {'table': 'support_exports', 'mode': 'skip',
+     'reason': 'rows point at export files on this machine\'s disk;'
+               ' meaningless on the target'},
+    {'table': 'support_monitor_findings', 'mode': 'skip',
+     'reason': 'monitor\'s append-only sink with no primary key; an'
+               ' INSERT OR REPLACE copy would duplicate rows every'
+               ' night'},
 ]
 
 
@@ -345,7 +397,7 @@ class TursoStore:
         self._runner = runner or _run_node
         if env_overrides:
             url = self.env_overrides.get('TURSO_DATABASE_URL') or ''
-            if ARCHIVE_HOST_MARKER in url:
+            if is_archive_url(url):
                 raise ValueError(
                     'sync target must never be the archive DB')
             if source_url and url == source_url:
@@ -477,6 +529,11 @@ def sync_target(source, target, now, window_days=WINDOW_DAYS,
                              'reason': entry['reason']}
             continue
         if table not in source_tables:
+            if entry.get('optional'):
+                tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
+                                 'reason': 'optional table not on'
+                                 ' source'}
+                continue
             tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
                              'reason': 'table missing on source'}
             failed.append(table)
@@ -602,7 +659,7 @@ def run_sync(now=None, window_days=WINDOW_DAYS, dry_run=True,
                  'window_start': date_bound}, 0)
     if source is None:
         source_url = (env or os.environ).get('TURSO_DATABASE_URL', '')
-        if ARCHIVE_HOST_MARKER in (source_url or ''):
+        if is_archive_url(source_url):
             return ({'status': 'failed',
                      'error': 'source must never be the archive DB'},
                     1)
