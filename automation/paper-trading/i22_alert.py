@@ -10,7 +10,20 @@ Channels (free plans only, stdlib urllib only, no new dependency):
   {NTFY_URL}/{NTFY_TOPIC}. No account; the user subscribes to the
   secret topic in the ntfy phone app.
 - telegram (when ALERT_CHANNEL=telegram): one POST to the Bot API.
+- resend (Phase 2, second channel alongside the primary): one HTTPS
+  POST to https://api.resend.com/emails when RESEND_API_KEY and
+  RESEND_TO are set. Free tier 100/day, 3,000/month; the default
+  sender onboarding@resend.dev can send only to the account owner's
+  own address, which is fine for one recipient (VVS). The key is
+  VVS's to create and goes straight into Render env vars, never in
+  chat or code.
 - off / unconfigured: no network connection at all.
+
+A finding is delivered over every configured channel at once (the
+primary first, email second), with one delivery row per channel, and
+the result reports per-channel outcomes. Dedupe stays per finding,
+not per channel: one alert per finding per session day, whatever
+channels are configured.
 
 Env (values are never logged, returned, or committed):
 - ALERT_CHANNEL: 'ntfy', 'telegram', or 'off'. When unset, ntfy is
@@ -19,6 +32,8 @@ Env (values are never logged, returned, or committed):
 - NTFY_TOPIC: secret topic; required for ntfy.
 - NTFY_URL: optional, default https://ntfy.sh.
 - TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID: required for telegram.
+- RESEND_API_KEY, RESEND_TO: required for email. RESEND_FROM is
+  optional, default onboarding@resend.dev.
 
 Persistence: deliveries are recorded in the append-only support table
 support_alert_deliveries (see support_agent.EXTENDED_SUPPORT_SCHEMA).
@@ -45,6 +60,10 @@ ALERT_SEVERITIES = ('SEV1', 'SEV2')
 DEFAULT_NTFY_URL = 'https://ntfy.sh'
 DEFAULT_TIMEOUT_S = 5
 MAX_MESSAGE_LEN = 280
+# Phase 2 email (Resend): free tier 100/day, 3,000/month. The
+# default sender can send only to the account owner's own address.
+RESEND_API_URL = 'https://api.resend.com/emails'
+DEFAULT_RESEND_FROM = 'onboarding@resend.dev'
 # Phase 1 alert path: at most 3 delivery attempts per finding per
 # hour, with a 10-minute backoff after a failed attempt. Reminders
 # for a still-open finding: SEV1 every 2 h, SEV2 every 4 h.
@@ -152,18 +171,39 @@ def _redact(text, env):
 
 
 def resolve_channel(env=None):
-    """Return 'ntfy', 'telegram', or 'off' for the given env mapping."""
+    """Return 'ntfy', 'telegram', or 'off' for the given env mapping.
+
+    The primary channel only; see resolve_channels for the full list
+    (primary first, email second). Kept for backwards compatibility.
+    """
+    channels = resolve_channels(env)
+    return channels[0] if channels else 'off'
+
+
+def resolve_channels(env=None):
+    """Return the configured channels, primary first, email second.
+
+    Email (resend) is a second channel alongside the primary, never
+    a replacement for it: when both ntfy and the Resend credentials
+    are set, the finding goes out over both. An empty list means
+    nothing is configured. ALERT_CHANNEL='off' (or any unknown
+    value) disables all channels, exactly as resolve_channel did.
+    """
     env = os.environ if env is None else env
+    channels = []
     channel = str(env.get('ALERT_CHANNEL') or '').strip().lower()
-    if channel in ('ntfy', 'telegram', 'off'):
-        return channel
-    if channel:
-        return 'off'
-    if env.get('NTFY_TOPIC'):
-        return 'ntfy'
-    if env.get('TELEGRAM_BOT_TOKEN') and env.get('TELEGRAM_CHAT_ID'):
-        return 'telegram'
-    return 'off'
+    if channel in ('ntfy', 'telegram'):
+        channels.append(channel)
+    elif channel:
+        return []
+    elif env.get('NTFY_TOPIC'):
+        channels.append('ntfy')
+    elif env.get('TELEGRAM_BOT_TOKEN') and env.get('TELEGRAM_CHAT_ID'):
+        channels.append('telegram')
+    if (env.get('RESEND_API_KEY') and env.get('RESEND_TO')
+            and 'resend' not in channels):
+        channels.append('resend')
+    return channels
 
 
 def _channel_config(channel, env):
@@ -180,6 +220,13 @@ def _channel_config(channel, env):
         if not token or not chat_id:
             return None, 'unconfigured'
         return {'token': token, 'chat_id': chat_id}, None
+    if channel == 'resend':
+        api_key = str(env.get('RESEND_API_KEY') or '').strip()
+        to = str(env.get('RESEND_TO') or '').strip()
+        if not api_key or not to:
+            return None, 'unconfigured'
+        sender = str(env.get('RESEND_FROM') or DEFAULT_RESEND_FROM).strip()
+        return {'api_key': api_key, 'to': to, 'from': sender}, None
     return None, 'unconfigured'
 
 
@@ -247,6 +294,21 @@ def _default_transport(channel, message, target, timeout=DEFAULT_TIMEOUT_S):
         req = urllib.request.Request(
             url, data=payload, method='POST',
             headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+        return True
+    if channel == 'resend':
+        # Resend HTTPS API (Render free plan blocks SMTP ports).
+        # The API key travels only in the Authorization header, never
+        # in the URL or the body, so a transport error cannot echo it.
+        subject = message.split(':')[0].strip() or 'Signal Atlas alert'
+        payload = json.dumps(
+            {'from': target['from'], 'to': [target['to']],
+             'subject': subject, 'text': message}).encode('utf-8')
+        req = urllib.request.Request(
+            RESEND_API_URL, data=payload, method='POST',
+            headers={'Content-Type': 'application/json',
+                     'Authorization': 'Bearer ' + target['api_key']})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             resp.read()
         return True
@@ -359,6 +421,46 @@ def _record(db, namespace, key, session_day, channel, delivered_at,
     )])
 
 
+def _deliver_to_channels(db, namespace, dedupe_key, session_day,
+                         finding_id, severity, message, delivered_at,
+                         configured, transport, env=None):
+    """Send one message over every configured channel.
+
+    `configured` is a list of (channel, target) pairs. One delivery
+    row is recorded per channel (delivered or failed); the send
+    happens before any table write, so a channel still goes out when
+    Turso is down. Errors are redacted with `env` before they are
+    stored or returned. Returns (any_delivered, channel_results,
+    record_error): channel_results is one {'channel', 'delivered',
+    'error'} dict per channel, in configured order, and record_error
+    is the redacted exception type when a delivery row could not be
+    recorded (None otherwise). Never raises.
+    """
+    results = []
+    any_ok = False
+    record_error = None
+    for channel, target in configured:
+        ok, error = _send_via_transport(channel, message, target,
+                                        transport)
+        if ok:
+            any_ok = True
+            results.append({'channel': channel, 'delivered': True,
+                            'error': None})
+        else:
+            error = _redact(error, env)[:500]
+            results.append({'channel': channel, 'delivered': False,
+                            'error': error})
+        try:
+            _record(db, namespace, dedupe_key, session_day, channel,
+                    delivered_at, finding_id, severity,
+                    'delivered' if ok else 'failed',
+                    None if ok else results[-1]['error'])
+        except Exception as ex:  # noqa: BLE001 - the row is a record
+            if record_error is None:
+                record_error = _redact(type(ex).__name__, env)
+    return any_ok, results, record_error
+
+
 def send_alert(db, namespace, finding, env=None, transport=None, now=None):
     """Deliver one alert for one finding. Never raises.
 
@@ -368,7 +470,11 @@ def send_alert(db, namespace, finding, env=None, transport=None, now=None):
     on failure, a redacted 'error'. A 'delivered' result may also
     carry 'record_error' when the send worked but the delivery row
     could not be recorded (the in-memory dedupe still prevents a
-    re-send). No secrets appear in the result.
+    re-send). 'channels' lists one {'channel', 'delivered', 'error'}
+    dict per configured channel, in send order (primary first, email
+    second); one delivery row is recorded per channel. 'delivered'
+    is True when at least one channel delivered; 'failed' means every
+    channel failed. No secrets appear in the result.
 
     Order matters: the channel is resolved and the message is sent
     before any database write, and the dedupe read is best effort, so
@@ -393,10 +499,14 @@ def send_alert(db, namespace, finding, env=None, transport=None, now=None):
             'delivered_at': None, 'delivered': False, 'reminder': False}
     if severity not in ALERT_SEVERITIES:
         return {**base, 'status': 'skipped'}
-    channel = resolve_channel(env)
-    target, err = _channel_config(channel, env)
-    if target is None:
+    configured = []
+    for channel in resolve_channels(env):
+        target, _err = _channel_config(channel, env)
+        if target is not None:
+            configured.append((channel, target))
+    if not configured:
         return {**base, 'status': 'unconfigured'}
+    primary = configured[0][0]
     # Last successful send: process memory first, then the table.
     # When the table cannot be read, memory is the only guard; when
     # the process restarted, the table is the guard.
@@ -413,10 +523,10 @@ def send_alert(db, namespace, finding, env=None, transport=None, now=None):
         interval = REMINDER_INTERVAL_S.get(severity, 2 * 3600)
         if now_dt - last_sent < timedelta(seconds=interval):
             return {**base, 'status': 'already_delivered',
-                    'channel': channel}
+                    'channel': primary}
         is_reminder = True
     if _throttled(key, now_dt):
-        return {**base, 'status': 'throttled', 'channel': channel}
+        return {**base, 'status': 'throttled', 'channel': primary}
     try:
         ensure_alert_table(db)
     except Exception:
@@ -424,25 +534,18 @@ def send_alert(db, namespace, finding, env=None, transport=None, now=None):
     kind = 'reminder' if is_reminder else 'alert'
     message = _redact(build_message(finding, kind=kind), env)
     delivered_at = _now_iso(now)
-    ok, error = _send_via_transport(channel, message, target, transport)
-    if not ok:
-        error = _redact(error, env)[:500]
+    any_ok, channel_results, record_error = _deliver_to_channels(
+        db, namespace, key, session_day, finding_id, severity, message,
+        delivered_at, configured, transport, env)
+    if not any_ok:
         _note_failure(key, now_dt)
-        try:
-            _record(db, namespace, key, session_day, channel, delivered_at,
-                    finding_id, severity, 'failed', error)
-        except Exception:
-            pass
-        return {**base, 'status': 'failed', 'channel': channel,
-                'error': error}
+        first_error = next(
+            (r['error'] for r in channel_results if r['error']), None)
+        return {**base, 'status': 'failed', 'channel': primary,
+                'channels': channel_results, 'error': first_error}
     _SENT_AT[key] = now_dt
-    record_error = None
-    try:
-        _record(db, namespace, key, session_day, channel, delivered_at,
-                finding_id, severity, 'delivered')
-    except Exception as ex:
-        record_error = _redact(type(ex).__name__, env)
-    result = {**base, 'status': 'delivered', 'channel': channel,
+    result = {**base, 'status': 'delivered', 'channel': primary,
+              'channels': channel_results,
               'delivered_at': delivered_at, 'delivered': True,
               'reminder': is_reminder}
     if record_error is not None:
@@ -481,14 +584,18 @@ def deliver_resolved_findings(db, namespace, session_day, findings,
         base = {'finding_id': finding_id, 'detector': detector,
                 'severity': severity, 'dedupe_key': resolved_key,
                 'channel': None, 'delivered_at': None, 'delivered': False}
-        channel = resolve_channel(env)
-        target, err = _channel_config(channel, env)
-        if target is None:
+        configured = []
+        for channel in resolve_channels(env):
+            target, _err = _channel_config(channel, env)
+            if target is not None:
+                configured.append((channel, target))
+        if not configured:
             results.append({**base, 'status': 'unconfigured'})
             continue
+        primary = configured[0][0]
         if resolved_key in _SENT_AT:
             results.append({**base, 'status': 'already_delivered',
-                            'channel': channel})
+                            'channel': primary})
             continue
         _checked, base_last = _last_delivered_at(db, namespace, key)
         if base_last is None and key not in _SENT_AT:
@@ -498,7 +605,7 @@ def deliver_resolved_findings(db, namespace, session_day, findings,
             continue
         if _throttled(resolved_key, now_dt):
             results.append({**base, 'status': 'throttled',
-                            'channel': channel})
+                            'channel': primary})
             continue
         try:
             ensure_alert_table(db)
@@ -506,29 +613,23 @@ def deliver_resolved_findings(db, namespace, session_day, findings,
             pass
         message = _redact(build_message(finding, kind='resolved'), env)
         delivered_at = _now_iso(now)
-        ok, error = _send_via_transport(channel, message, target,
-                                        transport)
-        if not ok:
-            error = _redact(error, env)[:500]
+        any_ok, channel_results, _record_error = _deliver_to_channels(
+            db, namespace, resolved_key, day, finding_id, severity,
+            message, delivered_at, configured, transport, env)
+        if not any_ok:
             _note_failure(resolved_key, now_dt)
-            try:
-                _record(db, namespace, resolved_key, day, channel,
-                        delivered_at, finding_id, severity, 'failed',
-                        error)
-            except Exception:
-                pass
+            first_error = next(
+                (r['error'] for r in channel_results if r['error']),
+                None)
             results.append({**base, 'status': 'failed',
-                            'channel': channel, 'error': error})
+                            'channel': primary,
+                            'channels': channel_results,
+                            'error': first_error})
             continue
         _SENT_AT[resolved_key] = now_dt
-        try:
-            _record(db, namespace, resolved_key, day, channel,
-                    delivered_at, finding_id, severity, 'delivered')
-        except Exception:
-            pass
         results.append({**base, 'status': 'delivered',
-                        'channel': channel, 'delivered_at': delivered_at,
-                        'delivered': True})
+                        'channel': primary, 'channels': channel_results,
+                        'delivered_at': delivered_at, 'delivered': True})
     return results
 
 

@@ -97,7 +97,7 @@ def default_state(enabled=True):
             'last_session_day': None,
             'alerts_sent_total': 0, 'last_alert_at': None,
             'last_ops_pass_at': None, 'alerts_failed_total': 0,
-            'last_alert_error': None}
+            'last_alert_error': None, 'last_post_sync_pass_at': None}
 
 
 def in_agent_window(config, now):
@@ -213,6 +213,11 @@ class Agent:
         self._ops_loaded = False
         self._ops_not_before = None
         self._ops_blocked_reported = set()
+        # Phase 2 post-sync pass: last run (DB-backed, restart-proof)
+        # and the retry gate after a budget stop.
+        self._last_post_sync_pass_at = None
+        self._postsync_loaded = False
+        self._postsync_not_before = None
         self._backoff = 0
         self._tables_ensured = False
 
@@ -235,7 +240,11 @@ class Agent:
                     self._last_ops_pass_at.isoformat()
                     if self._last_ops_pass_at is not None else None),
                 'alerts_failed_total': self.alerts_failed_total,
-                'last_alert_error': self.last_alert_error}
+                'last_alert_error': self.last_alert_error,
+                'last_post_sync_pass_at': (
+                    self._last_post_sync_pass_at.isoformat()
+                    if self._last_post_sync_pass_at is not None
+                    else None)}
 
     def _publish(self):
         if self.state_fn is not None:
@@ -403,6 +412,67 @@ class Agent:
         self._publish()
         return result
 
+    def _maybe_run_post_sync_pass(self, now=None):
+        """Run the Phase 2 post-sync pass when due (once a day after
+        17:50 IST on a trading day).
+
+        Due-gated on the DB-backed last run time, so a restart never
+        re-runs the day's pass. Returns the pass result dict, or None
+        when the pass did not run. Never raises. A pass that stopped
+        early on the read budget does not advance
+        last_post_sync_pass_at and is retried after one ops interval.
+        """
+        if not self.enabled:
+            return None
+        now = now or self.now_fn()
+        if not sa.in_post_sync_window(now, self.config):
+            return None
+        if not self._postsync_loaded:
+            self._postsync_loaded = True
+            try:
+                stored = sa.last_post_sync_pass_at(self.adapter,
+                                                   self.namespace)
+                if stored:
+                    parsed = datetime.fromisoformat(str(stored))
+                    if getattr(parsed, 'tzinfo', None) is None:
+                        parsed = parsed.replace(tzinfo=IST)
+                    self._last_post_sync_pass_at = parsed
+            except Exception:
+                pass
+        if (self._postsync_not_before is not None
+                and now < self._postsync_not_before):
+            return None
+        last = self._last_post_sync_pass_at
+        if (last is not None
+                and last.astimezone(IST).date()
+                >= now.astimezone(IST).date()):
+            return None
+        if not self._tables_ensured:
+            try:
+                ensure_support_tables(self.adapter)
+                self._tables_ensured = True
+            except Exception:
+                return None
+        try:
+            result = sa.run_post_sync_pass(self.adapter, self.namespace,
+                                           self.config, now=now)
+        except Exception:
+            self._postsync_not_before = (
+                now + timedelta(seconds=sa.OPS_PASS_INTERVAL_S))
+            return None
+        if result.get('ran'):
+            error = str(result.get('error') or '')
+            if 'post_sync_read_budget_exceeded' in error:
+                self._postsync_not_before = (
+                    now + timedelta(seconds=sa.OPS_PASS_INTERVAL_S))
+            else:
+                self._last_post_sync_pass_at = now
+        else:
+            self._postsync_not_before = (
+                now + timedelta(seconds=sa.OPS_PASS_INTERVAL_S))
+        self._publish()
+        return result
+
     def _report_turso_read_blocked(self, ex, now):
         """Record a SEV1 turso_read_blocked finding from a cycle error.
 
@@ -496,6 +566,9 @@ class Agent:
         # even when the v3 agent window is closed, and before the v3
         # pass so its findings are delivered in this cycle.
         self._maybe_run_ops_pass(now)
+        # Phase 2 post-sync pass: once a day after 17:50 IST, on its
+        # own window and budget, also before the v3 pass.
+        self._maybe_run_post_sync_pass(now)
         try:
             if not in_agent_window(self.config, now):
                 # Fix round 1, gap 1: findings raised outside the
@@ -580,6 +653,9 @@ class Agent:
                 # so this is a no-op when the pass is not due.
                 if (second + 1) % 60 == 0:
                     self._maybe_run_ops_pass()
+                    # Phase 2: the post-sync pass is due-gated once
+                    # a day after 17:50, so this is a no-op until then.
+                    self._maybe_run_post_sync_pass()
 
 
 def start_agent_thread(store, namespace, config, state_fn, stop_fn,
