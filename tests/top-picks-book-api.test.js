@@ -22,10 +22,11 @@ async function fixture({picks=true,seed=true}={}){
  await db.executeMultiple(costsSchema);
  if(picks)await db.executeMultiple(picksSchema);
  if(seed){
-  const sig=(id,strategy,symbol,status='filled')=>db.execute({sql:'INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?,?,?,?)',args:['paper_v2',id,strategy,symbol,'2026-12-09','BUY',status,'daily_entry','2026-12-09T16:00:00+05:30','2026-12-10']});
+  const sig=(id,strategy,symbol,status='filled',side='BUY')=>db.execute({sql:'INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?,?,?,?)',args:['paper_v2',id,strategy,symbol,'2026-12-09',side,status,side==='SELL'?'daily_exit':'daily_entry','2026-12-09T16:00:00+05:30','2026-12-10']});
   await sig('sig-top1',1,'AAA-EQ');await sig('sig-rank2',1,'BBB-EQ');await sig('sig-prov',3,'CCC-EQ','pending');
   await sig('sig-plain',1,'DDD-EQ');await sig('sig-top-open',2,'EEE-EQ');
-  await sig('sig-sell-top',1,'AAA-EQ');await sig('sig-sell-plain',1,'DDD-EQ');
+  await sig('sig-sell-top',1,'AAA-EQ','filled','SELL');await sig('sig-sell-plain',1,'DDD-EQ','filled','SELL');
+  await sig('sig-sell-top-pending',2,'EEE-EQ','pending','SELL');await sig('sig-sell-rank2-pending',1,'BBB-EQ','pending','SELL');await sig('sig-sell-plain-pending',1,'DDD-EQ','pending','SELL');
   const fill=(id,signal,strategy,symbol,side,qty,price,at,pnl)=>db.execute({sql:'INSERT INTO paper_fills(id,namespace,signal_id,strategy,symbol,side,qty,price,quote_at,filled_at,reason,realized_pnl,cashflow) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',args:[id,'paper_v2',signal,strategy,symbol,side,qty,price,at,at,'daily_entry',pnl,side==='BUY'?-price*qty:price*qty]});
   await fill(1,'sig-top1',1,'AAA-EQ','BUY',10,100,'2026-12-10T09:20:00+05:30',0);
   await fill(2,'sig-sell-top',1,'AAA-EQ','SELL',10,110,'2026-12-11T09:20:00+05:30',100);
@@ -62,8 +63,8 @@ describe('top picks filtered book',()=>{
  it('signals, fills, positions and trades keep only FINAL rank-1 trades incl. closing SELLs',async()=>{
   const db=await fixture();
   const signals=await read(db,{view:'signals',book:'top_picks'});
-  expect(signals).toMatchObject({book:'top_picks',namespace:'paper_v2',isArchive:false,filteredBook:'top_picks',available:true,total:2});
-  expect(signals.rows.map(r=>r.id).sort()).toEqual(['sig-top-open','sig-top1']);
+  expect(signals).toMatchObject({book:'top_picks',namespace:'paper_v2',isArchive:false,filteredBook:'top_picks',available:true,total:4});
+  expect(signals.rows.map(r=>r.id).sort()).toEqual(['sig-sell-top','sig-sell-top-pending','sig-top-open','sig-top1']);
   const fills=await read(db,{view:'fills',book:'top_picks'});
   expect(fills.total).toBe(3);
   expect(fills.rows.map(r=>r.id)).toEqual([2,6,1]); // open BUY, closing SELL, opening BUY
@@ -82,13 +83,13 @@ describe('top picks filtered book',()=>{
   const db=await fixture();
   const o=await read(db,{view:'overview',book:'top_picks'});
   expect(o).toMatchObject({book:'top_picks',namespace:'paper_v2',isArchive:false,filteredBook:'top_picks',available:true,cappedLedger:null,dailyHistory:[],latestSnapshot:null});
-  expect(o.totals).toMatchObject({filledOrders:3,closedTrades:1,openPositions:1,realized:100,unrealized:40,total:140,daily:null,pendingSignals:0});
+  expect(o.totals).toMatchObject({filledOrders:3,closedTrades:1,openPositions:1,realized:100,unrealized:40,total:140,daily:null,pendingSignals:1});
   expect(o.closedStats).toMatchObject({count:1,winRate:100,matchedClosures:1});
   expect(o.performance.find(r=>r.strategy===1)).toMatchObject({closedTrades:1,realized:100,openPositions:0,unrealized:0});
   expect(o.performance.find(r=>r.strategy===2)).toMatchObject({closedTrades:0,realized:0,openPositions:1,unrealized:40});
   expect(o.positions.map(r=>r.symbol)).toEqual(['EEE-EQ']);
   expect(o.recentFills.map(r=>r.id)).toEqual([2,6,1]);
-  expect(o.recentSignals.map(r=>r.symbol).sort()).toEqual(['AAA-EQ','EEE-EQ']);
+  expect(o.recentSignals.map(r=>r.symbol+'/'+r.side+'/'+r.status).sort()).toEqual(['AAA-EQ/BUY/filled','AAA-EQ/SELL/filled','EEE-EQ/BUY/filled','EEE-EQ/SELL/pending']);
  });
 
  it('empty and missing paper_top_picks return clean empty responses, never a crash',async()=>{
@@ -122,5 +123,31 @@ describe('top picks filtered book',()=>{
   const archive=await read(db,{view:'fills',book:'paper_v1'});
   expect(archive).toMatchObject({book:'paper_v1',namespace:'paper_v1',isArchive:true,total:0,rows:[]});
   expect(archive).not.toHaveProperty('filteredBook');
+ });
+
+ it('analytics in top_picks mode returns unavailable with zero reads, never full-book numbers',async()=>{
+  let reads=0;const counting=async()=>{reads++;throw new Error('must not read');};
+  const r=await readDashboard(parseOptions({view:'analytics',book:'top_picks'}),counting,now);
+  expect(reads).toBe(0);
+  expect(r).toEqual({ok:true,available:false,book:'top_picks',namespace:'paper_v2',filteredBook:'top_picks',isArchive:false,reason:'not_applicable_filtered_book',message:'Net-of-cost book and EOD snapshots apply to the full paper_v2 ledger only, not the Top Picks filtered subset.'});
+  expect(r).not.toHaveProperty('totals');expect(r).not.toHaveProperty('eods');expect(r).not.toHaveProperty('capped_master_ledger');
+  const db=await fixture();
+  const full=await read(db,{view:'analytics',book:'paper_v2'});
+  expect(full.book).toBe('paper_v2');expect(full).not.toHaveProperty('filteredBook');expect(full.reason).not.toBe('not_applicable_filtered_book');
+ });
+
+ it('exit SELL signals of Top Pick positions show in signals and overview, others stay out',async()=>{
+  const db=await fixture();
+  const signals=await read(db,{view:'signals',book:'top_picks'});
+  const sells=signals.rows.filter(r=>r.side==='SELL');
+  expect(sells.map(r=>r.id).sort()).toEqual(['sig-sell-top','sig-sell-top-pending']);
+  expect(sells.find(r=>r.id==='sig-sell-top')).toMatchObject({status:'filled',fill_qty:10,fill_price:110});
+  expect(sells.find(r=>r.id==='sig-sell-top-pending')).toMatchObject({status:'pending',symbol:'EEE-EQ'});
+  expect(signals.rows.map(r=>r.id)).not.toContain('sig-sell-rank2-pending');
+  expect(signals.rows.map(r=>r.id)).not.toContain('sig-sell-plain');
+  expect(signals.rows.map(r=>r.id)).not.toContain('sig-sell-plain-pending');
+  const o=await read(db,{view:'overview',book:'top_picks'});
+  expect(o.totals.pendingSignals).toBe(1);
+  expect(o.recentSignals.filter(r=>r.side==='SELL').map(r=>r.symbol+'/'+r.status).sort()).toEqual(['AAA-EQ/filled','EEE-EQ/pending']);
  });
 });

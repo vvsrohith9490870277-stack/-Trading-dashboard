@@ -134,6 +134,11 @@ export async function readDashboard(options,execute,now=new Date()){
  const isArchive=book===ARCHIVE_BOOK;
  const fb=filtered?{filteredBook:TOP_PICKS_BOOK}:{};
  const day=istDay(now),ns=[nsBook];
+ // Analytics is the full-book net-of-cost ledger + EOD snapshots; it has
+ // no filtered-subset twin, so top_picks mode returns unavailable with
+ // zero Turso reads instead of full paper_v2 figures. available:false
+ // makes api/dashboard.js answer Cache-Control: no-store.
+ if(options.view==='analytics'&&filtered)return {ok:true,available:false,book:TOP_PICKS_BOOK,namespace:ACTIVE_BOOK,filteredBook:TOP_PICKS_BOOK,isArchive:false,reason:'not_applicable_filtered_book',message:'Net-of-cost book and EOD snapshots apply to the full paper_v2 ledger only, not the Top Picks filtered subset.'};
  if(['analytics','scan','qualifiers','prefilter'].includes(options.view)){try{return await readAutomation({...options,day,book:nsBook},select,now);}catch(error){const e=publicError(error);return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,available:false,error:e};}}
  if(options.view==='demo'){if(options.strategy!==null)throw new Error('BAD_REQUEST');const rows=await select(DEMO_SELECT,[DEMO_NAMESPACE]);return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,demoNamespace:DEMO_NAMESPACE,excludedFromPerformance:true,rows};}
  if(options.view==='history'||options.view==='history-batch'){
@@ -201,7 +206,7 @@ export async function readDashboard(options,execute,now=new Date()){
   if(options.accepted!==undefined){where+=' AND accepted=?';args.push(options.accepted);}
   // Today (IST): an index-friendly string range that covers both UTC 'Z' and IST-offset timestamps of the day, plus the exact IST date test.
   if(options.scope==='today'){where+=` AND date(${d.date},'+5 hours','+30 minutes')=? AND ${d.date}>=? AND ${d.date}<?`;args.push(day,shiftDay(day,-1),shiftDay(day,1));}
-  if(filtered&&options.view==='signals'){where+=' AND '+topPickSignalClause('paper_signals');args.push(nsBook);}
+  if(filtered&&options.view==='signals'){where+=' AND '+topPickSignalClause('paper_signals');args.push(nsBook,nsBook);}
   if(filtered&&options.view==='fills'){where+=' AND '+topPickFillClause('paper_fills');args.push(nsBook,nsBook);}
   if(filtered&&options.view==='positions'){where+=' AND '+topPickPositionClause('paper_positions');args.push(nsBook);}
   const pageArgs=[...args,options.limit,(options.page-1)*options.limit];
@@ -264,12 +269,12 @@ export async function readDashboard(options,execute,now=new Date()){
   filtered?Promise.resolve([]):select('SELECT day,as_of,report_json FROM paper_pnl WHERE namespace=? ORDER BY day DESC LIMIT 366',ns),
   select("SELECT strategy,SUM(CASE WHEN side='SELL' THEN 1 ELSE 0 END) AS closed_trades,SUM(CASE WHEN side='SELL' AND realized_pnl>0 THEN 1 ELSE 0 END) AS wins,COALESCE(SUM(realized_pnl),0) AS realized FROM paper_fills WHERE namespace=?"+fillF+" GROUP BY strategy ORDER BY strategy",[nsBook,...fArgs]),
   select('SELECT id,strategy,symbol,side,qty,price,quote_at,filled_at,reason,realized_pnl FROM paper_fills WHERE namespace=?'+fillF+' ORDER BY filled_at DESC,id DESC LIMIT 12',[nsBook,...fArgs]),
-  select('SELECT strategy,symbol,bar_date,side,status,reason,created_at,eligible_date FROM paper_signals WHERE namespace=?'+sigF+' ORDER BY created_at DESC LIMIT 12',[nsBook,...(filtered?[nsBook]:[])]),
+  select('SELECT strategy,symbol,bar_date,side,status,reason,created_at,eligible_date FROM paper_signals WHERE namespace=?'+sigF+' ORDER BY created_at DESC LIMIT 12',[nsBook,...(filtered?[nsBook,nsBook]:[])]),
   select('SELECT kind,at,status FROM paper_runs WHERE namespace=? ORDER BY at DESC,id DESC LIMIT 10',ns),
   select('SELECT symbol,observed_at,quote_at,price,accepted,reason,source FROM paper_quote_audit WHERE namespace=? ORDER BY observed_at DESC,id DESC LIMIT 8',ns),
   coverageCounts(select,nsBook,now.getTime()),
   filtered
-   ?select("SELECT (SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND status='pending'"+sigF+") AS pending_signals,(SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND date(created_at,'+5 hours','+30 minutes')=?"+sigF+") AS signals_today",[nsBook,nsBook,nsBook,day,nsBook])
+   ?select("SELECT (SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND status='pending'"+sigF+") AS pending_signals,(SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND date(created_at,'+5 hours','+30 minutes')=?"+sigF+") AS signals_today",[nsBook,nsBook,nsBook,nsBook,day,nsBook,nsBook])
    :select("SELECT (SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND status='pending') AS pending_signals,(SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND date(created_at,'+5 hours','+30 minutes')=?) AS signals_today",[nsBook,nsBook,day]),
   select("SELECT COUNT(*) AS closed_count,SUM(CASE WHEN s.realized_pnl>0 THEN 1 ELSE 0 END) AS wins,AVG(julianday(s.filled_at)-julianday((SELECT b.filled_at FROM paper_fills b WHERE b.namespace=s.namespace AND b.strategy=s.strategy AND b.symbol=s.symbol AND b.side='BUY' AND b.id<s.id ORDER BY b.id DESC LIMIT 1))) AS average_hold_days,COUNT((SELECT b.id FROM paper_fills b WHERE b.namespace=s.namespace AND b.strategy=s.strategy AND b.symbol=s.symbol AND b.side='BUY' AND b.id<s.id ORDER BY b.id DESC LIMIT 1)) AS matched_closures FROM paper_fills s WHERE s.namespace=? AND s.side='SELL'"+(filtered?' AND '+topPickTradeClause('s'):''),[nsBook,...(filtered?[nsBook]:[])]),
   select(DEMO_SELECT,[DEMO_NAMESPACE])
