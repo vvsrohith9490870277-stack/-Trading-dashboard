@@ -23,6 +23,23 @@ const missingTable=e=>/no such (table|column)/i.test(String(e?.message??''));
 const todayClause=col=>` AND date(${col},'+5 hours','+30 minutes')=?`;
 export const industryOf=symbol=>instruments[symbol]?.industry??null;
 
+// Top Picks filtered book (book=top_picks): the same paper_v2 rows, kept
+// only when they came from a FINAL rank-1 top pick. paper_fills.signal_id
+// is the exact key for opening BUY fills (UNIQUE(namespace,signal_id));
+// paper_positions has no signal_id, so an open position is matched by its
+// latest BUY fill for the same strategy+symbol (the fill that opened it);
+// a closing SELL is matched by the latest BUY before it, the same pairing
+// the trades view already uses. Each fragment's ? placeholders bind the
+// paper_v2 namespace (top_picks is never a stored namespace). The
+// paper_top_picks subquery is a namespace range on its
+// (namespace,bar_date,strategy,rank) PK: 21 rows per bar date.
+export const TOP_PICK_SIGNAL_IDS="SELECT signal_id FROM paper_top_picks WHERE namespace=? AND state='FINAL' AND rank=1 AND signal_id IS NOT NULL";
+export const topPickSignalClause=alias=>`${alias}.id IN (${TOP_PICK_SIGNAL_IDS})`;
+export const topPickFillClause=alias=>`(( ${alias}.side='BUY' AND ${alias}.signal_id IN (${TOP_PICK_SIGNAL_IDS})) OR (${alias}.side='SELL' AND (SELECT b.signal_id FROM paper_fills b WHERE b.namespace=${alias}.namespace AND b.strategy=${alias}.strategy AND b.symbol=${alias}.symbol AND b.side='BUY' AND b.id<${alias}.id ORDER BY b.id DESC LIMIT 1) IN (${TOP_PICK_SIGNAL_IDS})))`;
+export const topPickPositionClause=alias=>`(SELECT b.signal_id FROM paper_fills b WHERE b.namespace=${alias}.namespace AND b.strategy=${alias}.strategy AND b.symbol=${alias}.symbol AND b.side='BUY' ORDER BY b.id DESC LIMIT 1) IN (${TOP_PICK_SIGNAL_IDS})`;
+export const topPickTradeClause=alias=>`(SELECT b2.signal_id FROM paper_fills b2 WHERE b2.namespace=${alias}.namespace AND b2.strategy=${alias}.strategy AND b2.symbol=${alias}.symbol AND b2.side='BUY' AND b2.id<${alias}.id ORDER BY b2.id DESC LIMIT 1) IN (${TOP_PICK_SIGNAL_IDS})`;
+export const missingTopPicks=e=>/no such table/i.test(String(e?.message??''))&&/paper_top_picks/i.test(String(e?.message??''));
+
 export function parseJson(raw){if(typeof raw!=='string')return {};try{const v=JSON.parse(raw);return v&&typeof v==='object'&&!Array.isArray(v)?v:{};}catch{return {};}}
 
 // Fee components in integer paise. Unknown keys are dropped; a corrupt row is "unavailable", never zero.
@@ -99,10 +116,12 @@ export async function readLedgerView(options,select,day,publicRows){
  const lim=[options.limit,(options.page-1)*options.limit];
  if(options.view==='trades'){
   // Closed round trips: each SELL fill paired with the latest earlier BUY fill of the same strategy+symbol.
-  const args=[ns];const where='s.namespace=? AND s.side=\'SELL\''+strat('s.strategy',args)+today('s.filled_at',args);
-  const [count,raw]=await Promise.all([
+  const args=[ns];let where='s.namespace=? AND s.side=\'SELL\''+strat('s.strategy',args)+today('s.filled_at',args);
+  if(options.filteredBook){where+=' AND '+topPickTradeClause('s');args.push(ns);}
+  let count,raw;
+  try{[count,raw]=await Promise.all([
    select(`SELECT COUNT(*) AS total FROM paper_fills s WHERE ${where}`,args),
-   select(`SELECT s.id,s.strategy,s.symbol,s.qty,s.price AS exit_price,s.filled_at AS closed_at,s.quote_at AS exit_quote_at,s.reason AS exit_reason,s.realized_pnl,b.id AS entry_fill_id,b.qty AS entry_qty,b.price AS entry_price,b.filled_at AS opened_at,b.reason AS entry_reason,b.signal_id AS entry_signal_id FROM paper_fills s LEFT JOIN paper_fills b ON b.namespace=s.namespace AND b.id=(SELECT b2.id FROM paper_fills b2 WHERE b2.namespace=s.namespace AND b2.strategy=s.strategy AND b2.symbol=s.symbol AND b2.side='BUY' AND b2.id<s.id ORDER BY b2.id DESC LIMIT 1) WHERE ${where} ORDER BY s.filled_at DESC,s.id DESC LIMIT ? OFFSET ?`,[...args,...lim])]);
+   select(`SELECT s.id,s.strategy,s.symbol,s.qty,s.price AS exit_price,s.filled_at AS closed_at,s.quote_at AS exit_quote_at,s.reason AS exit_reason,s.realized_pnl,b.id AS entry_fill_id,b.qty AS entry_qty,b.price AS entry_price,b.filled_at AS opened_at,b.reason AS entry_reason,b.signal_id AS entry_signal_id FROM paper_fills s LEFT JOIN paper_fills b ON b.namespace=s.namespace AND b.id=(SELECT b2.id FROM paper_fills b2 WHERE b2.namespace=s.namespace AND b2.strategy=s.strategy AND b2.symbol=s.symbol AND b2.side='BUY' AND b2.id<s.id ORDER BY b2.id DESC LIMIT 1) WHERE ${where} ORDER BY s.filled_at DESC,s.id DESC LIMIT ? OFFSET ?`,[...args,...lim])]);}catch(e){if(options.filteredBook&&missingTopPicks(e))return page(options,[{total:0}],[],{available:true,costsAvailable:true,stopEventsAvailable:true,pairing:'Each exit is paired with the latest earlier BUY fill of the same strategy and stock. Unmatched exits show no entry.'});throw e;}
   const [c,hits]=await Promise.all([costsFor(select,ns,raw.flatMap(r=>[r.id,r.entry_fill_id]).filter(v=>v!==null&&v!==undefined)),stopHits(select,ns,raw.filter(r=>STOP_EXIT_REASONS.includes(r.exit_reason)))]);
   const rows=publicRows(raw.map(r=>({...r,reason:r.exit_reason}))).map(r=>{
    const {reason,...rest}=r;const exitCost=c.map.get(Number(r.id))??null,entryCost=r.entry_fill_id===null||r.entry_fill_id===undefined?null:c.map.get(Number(r.entry_fill_id))??null;
@@ -115,18 +134,20 @@ export async function readLedgerView(options,select,day,publicRows){
     charges_paise:charges,net_pnl_paise:net,entry_costs:entryCost,exit_costs:exitCost,industry:industryOf(r.symbol),exit_plan:closedPlan(r,reason,hits),
     entry_reason:word(r.entry_reason,/^[A-Za-z0-9_:.+-]{1,120}$/),entry_signal_id:word(r.entry_signal_id,/^[A-Za-z0-9_:.+-]{1,120}$/),
     break_even:matched&&charges!==null?closedBreakEven(entry,qty,charges):null,net_pnl_pct:matched&&net!==null&&entry>0?net/(Math.round(entry*100)*qty)*100:null};});
-  return page(options,count,rows,{costsAvailable:c.available,stopEventsAvailable:hits.available,pairing:'Each exit is paired with the latest earlier BUY fill of the same strategy and stock. Unmatched exits show no entry.'});
+  return page(options,count,rows,{...(options.filteredBook?{available:true}:{}),costsAvailable:c.available,stopEventsAvailable:hits.available,pairing:'Each exit is paired with the latest earlier BUY fill of the same strategy and stock. Unmatched exits show no entry.'});
  }
  if(options.view==='costs'){
   // Transaction log with the running per-sleeve cash: sleeve capital + cumulative net cash flow.
-  const args=[ns];const inner="SELECT c.fill_id,c.day,c.strategy,c.symbol,c.side,c.turnover_paise,c.total_paise,c.gross_cashflow_paise,c.net_cashflow_paise,c.policy_version,SUM(c.net_cashflow_paise) OVER (PARTITION BY c.strategy ORDER BY c.fill_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_net_paise,f.filled_at,f.qty,f.price FROM paper_fill_costs c LEFT JOIN paper_fills f ON f.namespace=c.namespace AND f.id=c.fill_id WHERE c.namespace=?";
+  const args=[ns];const inner0="SELECT c.fill_id,c.day,c.strategy,c.symbol,c.side,c.turnover_paise,c.total_paise,c.gross_cashflow_paise,c.net_cashflow_paise,c.policy_version,SUM(c.net_cashflow_paise) OVER (PARTITION BY c.strategy ORDER BY c.fill_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_net_paise,f.filled_at,f.qty,f.price FROM paper_fill_costs c LEFT JOIN paper_fills f ON f.namespace=c.namespace AND f.id=c.fill_id WHERE c.namespace=?";
+  const inner=options.filteredBook?inner0+' AND c.fill_id IN (SELECT id FROM paper_fills WHERE namespace=? AND '+topPickFillClause('paper_fills')+')':inner0;
+  if(options.filteredBook)args.push(ns,ns,ns);
   let where='1=1';if(options.strategy!==null){where+=' AND t.strategy=?';args.push(options.strategy);}if(options.scope==='today'){where+=' AND t.day=?';args.push(day);}
   try{
    const [count,raw]=await Promise.all([select(`SELECT COUNT(*) AS total FROM (${inner}) t WHERE ${where}`,args),select(`SELECT * FROM (${inner}) t WHERE ${where} ORDER BY t.fill_id DESC LIMIT ? OFFSET ?`,[...args,...lim])]);
    const sleeve=Math.round(capital.sleeve_capital_inr*100);
    const rows=raw.map(r=>({fill_id:int(r.fill_id),day:r.day,strategy:int(r.strategy),symbol:r.symbol,side:r.side==='SELL'?'SELL':'BUY',qty:int(r.qty),price:num(r.price),filled_at:r.filled_at??null,turnover_paise:int(r.turnover_paise),charges_paise:int(r.total_paise),gross_cashflow_paise:int(r.gross_cashflow_paise),net_cashflow_paise:int(r.net_cashflow_paise),policy_version:word(r.policy_version),sleeve_cash_after_paise:int(r.running_net_paise)===null?null:sleeve+int(r.running_net_paise)}));
    return page(options,count,rows,{available:true,sleeveCapitalPaise:sleeve,balanceNote:'Sleeve cash after each fill = sleeve capital + running net cash flow of that sleeve. Dividend or other cash credits are listed separately and are not folded into this running figure.'});
-  }catch(e){if(missingTable(e))return page(options,[{total:0}],[],{available:false,reason:'fee_ledger_unavailable'});throw e;}
+  }catch(e){if(options.filteredBook&&missingTopPicks(e))return page(options,[{total:0}],[],{available:true,sleeveCapitalPaise:Math.round(capital.sleeve_capital_inr*100),balanceNote:'Sleeve cash after each fill = sleeve capital + running net cash flow of that sleeve. Dividend or other cash credits are listed separately and are not folded into this running figure.'});if(missingTable(e))return page(options,[{total:0}],[],{available:false,reason:'fee_ledger_unavailable'});throw e;}
  }
  if(options.view==='credits'){
   const args=[ns];const where='namespace=?'+strat('strategy',args)+today('recorded_at',args);
@@ -201,7 +222,7 @@ export async function readLedgerView(options,select,day,publicRows){
   }catch(e){if(missingTable(e))return page(options,[{total:0}],[],{available:false,reason:'top_picks_unavailable'});throw e;}
  }
  if(options.view==='toppicks-performance')return readToppicksPerformance(select,ns);
- if(options.view==='results-2week')return readResults2Week(select,ns);
+ if(options.view==='results-2week')return readResults2Week(select,ns,options.filteredBook);
  throw new Error('BAD_REQUEST');
 }
 
@@ -350,7 +371,7 @@ const fmtDayShort=d=>{try{return new Intl.DateTimeFormat('en-GB',{day:'numeric',
 const shiftDay2=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
 // IST calendar date of a stored timestamp. Offset-less values are read as IST.
 const istDay=v=>{if(typeof v!=='string')return null;const s=v.trim().replace(' ','T');const t=Date.parse(/([zZ]|[+-]\d\d:?\d\d)$/.test(s)?s:s+'+05:30');return Number.isFinite(t)?new Date(t+19800000).toISOString().slice(0,10):null;};
-const FILL_COLS='id,strategy,symbol,side,qty,price,filled_at,realized_pnl';
+const FILL_COLS='id,signal_id,strategy,symbol,side,qty,price,filled_at,realized_pnl';
 function pairFills(fills){
  const groups=new Map();
  for(const f of [...fills].sort((a,b)=>a.id-b.id)){const k=f.strategy+'|'+f.symbol;if(!groups.has(k))groups.set(k,[]);groups.get(k).push(f);}
@@ -365,8 +386,10 @@ function pairFills(fills){
  }
  return {trades,unmatchedSells};
 }
-export async function readResults2Week(select,ns){
+export async function readResults2Week(select,ns,filteredBook){
  const unavailable=()=>({available:false,reason:'results_unavailable',window:null,rows:[],summary:null,max_rows_per_call:RESULTS2WEEK_MAX_ROWS,rows_read:0,truncated:false});
+ let topIds=null;
+ if(filteredBook){try{topIds=new Set((await select('SELECT signal_id FROM paper_top_picks WHERE namespace=? AND state=\'FINAL\' AND rank=1 AND signal_id IS NOT NULL LIMIT 5000',[ns])).map(r=>r.signal_id));}catch(e){if(missingTopPicks(e))return {available:true,window:null,rows:[],summary:null,max_rows_per_call:RESULTS2WEEK_MAX_ROWS,rows_read:0,truncated:false};throw e;}}
  try{
   const latestRows=await select('SELECT MAX(trade_date) AS latest FROM daily_ohlcv');
   const end=typeof latestRows[0]?.latest==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(latestRows[0].latest)?latestRows[0].latest:null;
@@ -380,7 +403,7 @@ export async function readResults2Week(select,ns){
   let rowsRead=1,truncated=false;
   const q1=await select('SELECT '+FILL_COLS+' FROM paper_fills WHERE namespace=? AND filled_at>=? AND filled_at<? ORDER BY id LIMIT '+RESULTS2WEEK_LIMIT,[ns,lo,hi]);
   rowsRead+=q1.length;if(q1.length===RESULTS2WEEK_LIMIT)truncated=true;
-  const norm=r=>({id:int(r.id),strategy:int(r.strategy),symbol:r.symbol??null,side:r.side,qty:int(r.qty),price:num(r.price),filled_at:r.filled_at??null,realized_pnl:num(r.realized_pnl)});
+  const norm=r=>({id:int(r.id),signal_id:r.signal_id??null,strategy:int(r.strategy),symbol:r.symbol??null,side:r.side,qty:int(r.qty),price:num(r.price),filled_at:r.filled_at??null,realized_pnl:num(r.realized_pnl)});
   let fills=q1.map(norm);
   let paired=pairFills(fills);
   const orphan=paired.unmatchedSells.filter(s=>inWin(s.filled_at));
@@ -391,7 +414,7 @@ export async function readResults2Week(select,ns){
    fills=fills.concat(older.map(norm));
    paired=pairFills(fills);
   }
-  const trades=paired.trades.filter(t=>inWin(t.buy.filled_at)||(t.sell&&inWin(t.sell.filled_at)));
+  const trades=paired.trades.filter(t=>(!topIds||topIds.has(t.buy.signal_id))&&(inWin(t.buy.filled_at)||(t.sell&&inWin(t.sell.filled_at))));
   let marks=new Map();
   if(trades.some(t=>!t.sell)){
    const pos=await select('SELECT strategy,symbol,mark_price,mark_at FROM paper_positions WHERE namespace=? AND qty>0 LIMIT '+RESULTS2WEEK_LIMIT,[ns]);

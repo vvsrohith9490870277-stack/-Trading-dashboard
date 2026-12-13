@@ -42,7 +42,7 @@ describe('book allowlist', () => {
     expect(cfg.namespace).toBe('paper_v2');
     expect(ACTIVE_BOOK).toBe(cfg.namespace);
     expect(NAMESPACE).toBe(ACTIVE_BOOK);
-    expect(BOOKS).toEqual(['paper_v2', 'paper_v1']);
+    expect(BOOKS).toEqual(['paper_v2', 'top_picks', 'paper_v1']);
     expect(ARCHIVE_BOOK).toBe('paper_v1');
     expect(isBook('paper_v2')).toBe(true);
     expect(isBook('paper_v1')).toBe(true);

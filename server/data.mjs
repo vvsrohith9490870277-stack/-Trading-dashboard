@@ -1,10 +1,10 @@
-import {ACTIVE_BOOK, isBook} from './books.mjs';
+import {ACTIVE_BOOK,ARCHIVE_BOOK,TOP_PICKS_BOOK,isBook} from './books.mjs';
 import {cappedLedger,PUBLIC_LABELS} from './capped-ledger.mjs';
 import {readAutomation} from './automation-read.mjs';
 import {DEMO_NAMESPACE,DEMO_SELECT} from './demo-read.mjs';
 import {createClient} from '@libsql/client/web';
 import {loadExitInputs,planFor,pauseStates,pauseFor,entryPlan,entryCosts,entrySignals,positionMoney} from './exit-plan.mjs';
-import {readLedgerView,runHealth,runSummary,enrichFills,industryOf,LEDGER_VIEWS,SIGNAL_STATUSES,RUN_KINDS,STRATEGY_VIEWS} from './ledger-read.mjs';
+import {readLedgerView,runHealth,runSummary,enrichFills,industryOf,LEDGER_VIEWS,SIGNAL_STATUSES,RUN_KINDS,STRATEGY_VIEWS,topPickFillClause,topPickPositionClause,topPickSignalClause,topPickTradeClause,missingTopPicks} from './ledger-read.mjs';
 export const NAMESPACE=ACTIVE_BOOK;
 export const IST='Asia/Kolkata';
 export function istDay(value=new Date()){return new Intl.DateTimeFormat('en-CA',{timeZone:IST,year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(value));}
@@ -58,7 +58,7 @@ let client;
 export function readConfig(env=process.env){
  const clean=v=>String(v??'').trim().replace(/^(["'])(.*)\1$/s,'$2').trim();
  const namespace=clean(env.PAPER_NAMESPACE),url=clean(env.TURSO_DATABASE_URL),authToken=clean(env.TURSO_AUTH_TOKEN);
- if(namespace&&!isBook(namespace))throw new Error('CONFIG_NAMESPACE');
+ if(namespace&&(!isBook(namespace)||namespace===TOP_PICKS_BOOK))throw new Error('CONFIG_NAMESPACE');
  if(!url)throw new Error('CONFIG_MISSING_URL');if(!authToken)throw new Error('CONFIG_MISSING_TOKEN');
  if(!/^(libsql|https):\/\/[^\s]+$/.test(url))throw new Error('CONFIG_URL_INVALID');
  return {url,authToken};
@@ -125,23 +125,31 @@ export async function readDashboard(options,execute,now=new Date()){
  const run=execute??(async(sql,args)=>(await getClient().execute({sql,args})).rows);
  const select=(sql,args=[])=>{if(!/^SELECT\s/i.test(sql))throw new Error('READ_ONLY_GUARD');return run(sql,args);};
  const book=options.book??ACTIVE_BOOK;
- const day=istDay(now),ns=[book];
- if(['analytics','scan','qualifiers','prefilter'].includes(options.view)){try{return await readAutomation({...options,day,book},select,now);}catch(error){const e=publicError(error);return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,available:false,error:e};}}
- if(options.view==='demo'){if(options.strategy!==null)throw new Error('BAD_REQUEST');const rows=await select(DEMO_SELECT,[DEMO_NAMESPACE]);return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,demoNamespace:DEMO_NAMESPACE,excludedFromPerformance:true,rows};}
+ // book=top_picks is a filtered view of the active book: every query
+ // still reads the paper_v2 namespace, trade-bearing views add the
+ // FINAL rank-1 top-pick filter, and the response carries
+ // filteredBook:'top_picks'. paper_v2/paper_v1 are unchanged.
+ const filtered=book===TOP_PICKS_BOOK;
+ const nsBook=filtered?ACTIVE_BOOK:book;
+ const isArchive=book===ARCHIVE_BOOK;
+ const fb=filtered?{filteredBook:TOP_PICKS_BOOK}:{};
+ const day=istDay(now),ns=[nsBook];
+ if(['analytics','scan','qualifiers','prefilter'].includes(options.view)){try{return await readAutomation({...options,day,book:nsBook},select,now);}catch(error){const e=publicError(error);return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,available:false,error:e};}}
+ if(options.view==='demo'){if(options.strategy!==null)throw new Error('BAD_REQUEST');const rows=await select(DEMO_SELECT,[DEMO_NAMESPACE]);return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,demoNamespace:DEMO_NAMESPACE,excludedFromPerformance:true,rows};}
  if(options.view==='history'||options.view==='history-batch'){
   // Newest 2000 accepted rows of the symbol by index (namespace,symbol,accepted,id), then the newest 60 by quote time.
   const readSymbolHistory=async symbol=>{
-   const raw=await select('SELECT quote_at,price FROM (SELECT id,quote_at,price FROM paper_quote_audit WHERE namespace=? AND symbol=? AND accepted=1 ORDER BY id DESC LIMIT 2000) WHERE price>0 AND quote_at IS NOT NULL ORDER BY quote_at DESC,id DESC LIMIT 60',[book,symbol]);
+   const raw=await select('SELECT quote_at,price FROM (SELECT id,quote_at,price FROM paper_quote_audit WHERE namespace=? AND symbol=? AND accepted=1 ORDER BY id DESC LIMIT 2000) WHERE price>0 AND quote_at IS NOT NULL ORDER BY quote_at DESC,id DESC LIMIT 60',[nsBook,symbol]);
    const seen=new Set();return raw.filter(r=>{if(seen.has(r.quote_at))return false;seen.add(r.quote_at);return numeric(r.price)>0;}).reverse();
   };
-  if(options.view==='history')return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,symbol:options.symbol,source:'Accepted recorded Fyers quotes',rows:await readSymbolHistory(options.symbol)};
+  if(options.view==='history')return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,symbol:options.symbol,source:'Accepted recorded Fyers quotes',rows:await readSymbolHistory(options.symbol)};
   // Turso read budget (fix/dashboard-read-burn): one batched request serves
   // every open position's sparkline. Each symbol still uses its own indexed
   // LIMIT query, so rows read per cold load are unchanged; the saving is
   // that routine refreshes reuse the client/API caches instead of firing
   // one cache-bypassing request per card.
   const entries=await Promise.all(options.symbols.map(async symbol=>[symbol,await readSymbolHistory(symbol)]));
-  return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,source:'Accepted recorded Fyers quotes',rowsBySymbol:Object.fromEntries(entries)};
+  return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,source:'Accepted recorded Fyers quotes',rowsBySymbol:Object.fromEntries(entries)};
  }
  if(options.view==='insights'){
   // Good Support Agent, Phase 2: the insights log as an endpoint, not a
@@ -157,7 +165,7 @@ export async function readDashboard(options,execute,now=new Date()){
   // or email stays the primary alarm.
   if(options.strategy!==null)throw new Error('BAD_REQUEST');
   const since=shiftDay(day,-3);
-  const raw=await select('SELECT finding_id,detector,severity,status,correlation_id,first_event_at,session_day,details_json,recorded_at FROM support_findings WHERE namespace=? AND recorded_at>=? ORDER BY recorded_at DESC,status_seq DESC LIMIT ?',[book,since+'T00:00:00+05:30',options.limit]);
+  const raw=await select('SELECT finding_id,detector,severity,status,correlation_id,first_event_at,session_day,details_json,recorded_at FROM support_findings WHERE namespace=? AND recorded_at>=? ORDER BY recorded_at DESC,status_seq DESC LIMIT ?',[nsBook,since+'T00:00:00+05:30',options.limit]);
   const seen=new Set();const rows=[];
   for(const r of raw){
    if(seen.has(r.finding_id))continue;seen.add(r.finding_id);
@@ -175,9 +183,9 @@ export async function readDashboard(options,execute,now=new Date()){
   const days=new Map();
   for(const r of rows){const d=days.get(r.session_day)??{day:r.session_day,findings:0,open_sev1:0,open_sev2:0,resolved:0};d.findings++;if(r.status==='OPEN'&&r.severity==='SEV1')d.open_sev1++;if(r.status==='OPEN'&&r.severity==='SEV2')d.open_sev2++;if(r.status==='RESOLVED')d.resolved++;days.set(r.session_day,d);}
   const summary={days:[...days.values()].sort((a,b)=>b.day.localeCompare(a.day)),total:rows.length,open_sev1:rows.filter(r=>r.status==='OPEN'&&r.severity==='SEV1').length,open_sev2:rows.filter(r=>r.status==='OPEN'&&r.severity==='SEV2').length};
-  return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,view:'insights',market:marketState(now),summary,rows};
+  return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,view:'insights',market:marketState(now),summary,rows};
  }
- if(LEDGER_VIEWS.includes(options.view)){if(options.strategy!==null&&!STRATEGY_VIEWS.includes(options.view))throw new Error('BAD_REQUEST');return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,view:options.view,market:marketState(now),...await readLedgerView({...options,namespace:book},select,day,publicRows)};}
+ if(LEDGER_VIEWS.includes(options.view)){if(options.strategy!==null&&!STRATEGY_VIEWS.includes(options.view))throw new Error('BAD_REQUEST');return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,view:options.view,market:marketState(now),...await readLedgerView({...options,namespace:nsBook,...(filtered?{filteredBook:TOP_PICKS_BOOK}:{})},select,day,publicRows)};}
  if(options.view!=='overview'){
   const definitions={
    fills:{table:'paper_fills',fields:'id,strategy,symbol,side,qty,price,quote_at,filled_at,reason,realized_pnl,cashflow',order:'filled_at DESC,id DESC',date:'filled_at'},
@@ -193,37 +201,42 @@ export async function readDashboard(options,execute,now=new Date()){
   if(options.accepted!==undefined){where+=' AND accepted=?';args.push(options.accepted);}
   // Today (IST): an index-friendly string range that covers both UTC 'Z' and IST-offset timestamps of the day, plus the exact IST date test.
   if(options.scope==='today'){where+=` AND date(${d.date},'+5 hours','+30 minutes')=? AND ${d.date}>=? AND ${d.date}<?`;args.push(day,shiftDay(day,-1),shiftDay(day,1));}
+  if(filtered&&options.view==='signals'){where+=' AND '+topPickSignalClause('paper_signals');args.push(nsBook);}
+  if(filtered&&options.view==='fills'){where+=' AND '+topPickFillClause('paper_fills');args.push(nsBook,nsBook);}
+  if(filtered&&options.view==='positions'){where+=' AND '+topPickPositionClause('paper_positions');args.push(nsBook);}
   const pageArgs=[...args,options.limit,(options.page-1)*options.limit];
   const rowsSql=fields=>`SELECT ${fields} FROM ${d.table} WHERE ${where} ORDER BY ${d.order} LIMIT ? OFFSET ?`;
   // Newer engine columns (pending_exit on positions, execution_path on fills) are read when present; older databases fall back to the base fields.
   const extra={positions:',pending_exit,pending_exit_since',fills:',execution_path'}[options.view];
   const readRows=async()=>{if(!extra)return select(rowsSql(d.fields),pageArgs);try{return await select(rowsSql(d.fields+extra),pageArgs);}catch(e){if(/no such column/i.test(String(e?.message??'')))return select(rowsSql(d.fields),pageArgs);throw e;}};
   const countSql=CAPPED_COUNT_VIEWS.has(options.view)?`SELECT COUNT(*) AS total FROM (SELECT 1 FROM ${d.table} WHERE ${where} LIMIT ${ROW_COUNT_CAP})`:`SELECT COUNT(*) AS total FROM ${d.table} WHERE ${where}`;
-  const [counts,rows]=await Promise.all([select(countSql,args),readRows()]);
-  const base={readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,view:options.view,market:marketState(now),page:options.page,limit:options.limit,total:Number(counts[0].total),...(CAPPED_COUNT_VIEWS.has(options.view)?{totalCapped:Number(counts[0].total)>=ROW_COUNT_CAP}:{})};
+  let counts,rows;
+  try{[counts,rows]=await Promise.all([select(countSql,args),readRows()]);}
+  catch(e){if(filtered&&missingTopPicks(e)){counts=[{total:0}];rows=[];}else throw e;}
+  const base={readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,...(filtered?{available:true}:{}),view:options.view,market:marketState(now),page:options.page,limit:options.limit,total:Number(counts[0].total),...(CAPPED_COUNT_VIEWS.has(options.view)?{totalCapped:Number(counts[0].total)>=ROW_COUNT_CAP}:{})};
   if(options.view==='positions'){
    // Stop / target / exit rule per position: S7 trail = trail_level(high_water) from config TRAIL; S1-6 rule levels only from stored completed bars.
-   const views=rows.map(r=>positionView(r,now.getTime()));const [inputs,pauses,costs,entries]=await Promise.all([loadExitInputs(select,book,views),pauseStates(select,book),entryCosts(select,book,views),entrySignals(select,book,views)]);
+   const views=rows.map(r=>positionView(r,now.getTime()));const [inputs,pauses,costs,entries]=await Promise.all([loadExitInputs(select,nsBook,views),pauseStates(select,nsBook),entryCosts(select,nsBook,views),entrySignals(select,nsBook,views)]);
    return {...base,pausesAvailable:pauses.available,rows:views.map(v=>{const {pending_exit,pending_exit_since,...p}=v;return {...p,industry:industryOf(v.symbol),pending_exit:pending_exit===undefined||pending_exit===null?null:Number(pending_exit)===1,pending_exit_since:typeof pending_exit_since==='string'?pending_exit_since:null,exit_plan:planFor(v,inputs),entry_pause:pauseFor(pauses,v.strategy),...positionMoney(v,costs,now.getTime()),entry_signal:entries.get(`${Number(v.strategy)}|${v.symbol}|${v.entry_at}`)??null};})};
   }
-  if(options.view==='runs'){const health=await runHealth(select,book);return {...base,health:{...health,latestByKind:publicRows(health.latestByKind)},rows:publicRows(rows.map(({details_json,...r})=>({...r,summary:runSummary(details_json)})))};}
-  if(options.view==='fills'){const e=await enrichFills(select,book,publicRows(rows));return {...base,...e};}
+  if(options.view==='runs'){const health=await runHealth(select,nsBook);return {...base,health:{...health,latestByKind:publicRows(health.latestByKind)},rows:publicRows(rows.map(({details_json,...r})=>({...r,summary:runSummary(details_json)})))};}
+  if(options.view==='fills'){const e=await enrichFills(select,nsBook,publicRows(rows));return {...base,...e};}
   if(options.view==='signals'){
    // Attach the fill (qty/price/time) that executed each signal, when one exists.
    const ids=rows.map(r=>r.id).filter(Boolean);let fills=[];
-   if(ids.length)fills=await select(`SELECT signal_id,qty,price,filled_at FROM paper_fills WHERE namespace=? AND signal_id IN (${ids.map(()=>'?').join(',')})`,[book,...ids]);
+   if(ids.length)fills=await select(`SELECT signal_id,qty,price,filled_at FROM paper_fills WHERE namespace=? AND signal_id IN (${ids.map(()=>'?').join(',')})`,[nsBook,...ids]);
    const byId=new Map(fills.map(f=>[f.signal_id,f]));
    // Pending orders: exits carry the held position's current stop / rule level; entries carry the policy sizing context and the signal-bar close.
    // Current price for each order's stock: the latest accepted recorded quote (never fetched live here).
    const qs=[...new Set(rows.map(r=>r.symbol))];const lastQuote=new Map();
    // One index seek per symbol on (namespace,symbol,accepted,id): newest accepted row with a positive price.
-   if(qs.length)for(const q of await select(`SELECT q.symbol,q.price,q.quote_at FROM paper_quote_audit q WHERE q.id IN (SELECT (SELECT m.id FROM paper_quote_audit m WHERE m.namespace=? AND m.symbol=s.value AND m.accepted=1 AND m.price>0 ORDER BY m.id DESC LIMIT 1) FROM json_each(?) s) LIMIT ${qs.length}`,[book,JSON.stringify(qs)]))lastQuote.set(q.symbol,{price:numeric(q.price),quote_at:q.quote_at??null});
+   if(qs.length)for(const q of await select(`SELECT q.symbol,q.price,q.quote_at FROM paper_quote_audit q WHERE q.id IN (SELECT (SELECT m.id FROM paper_quote_audit m WHERE m.namespace=? AND m.symbol=s.value AND m.accepted=1 AND m.price>0 ORDER BY m.id DESC LIMIT 1) FROM json_each(?) s) LIMIT ${qs.length}`,[nsBook,JSON.stringify(qs)]))lastQuote.set(q.symbol,{price:numeric(q.price),quote_at:q.quote_at??null});
    const pend=rows.filter(r=>r.status==='pending');let held=[],plans=new Map(),closes=new Map(),pauses={available:false,rows:[]};
    if(pend.length){
     const sells=pend.filter(r=>r.side==='SELL'),buys=pend.filter(r=>r.side==='BUY');
-    if(sells.length){const syms=[...new Set(sells.map(r=>r.symbol))];held=(await select(`SELECT strategy,symbol,qty,entry_price,entry_at,high_water,mark_price,mark_at,updated_at FROM paper_positions WHERE namespace=? AND qty>0 AND symbol IN (${syms.map(()=>'?').join(',')})`,[book,...syms])).map(r=>positionView(r,now.getTime()));const inputs=await loadExitInputs(select,book,held);plans=new Map(held.map(p=>[`${p.strategy}|${p.symbol}`,planFor(p,inputs)]));}
-    if(buys.length){try{const bs=[...new Set(buys.map(r=>r.symbol))],bd=[...new Set(buys.map(r=>r.bar_date))];const q=await select(`SELECT strategy,symbol,bar_date,plan_json FROM paper_qualifier_states WHERE namespace=? AND symbol IN (${bs.map(()=>'?').join(',')}) AND bar_date IN (${bd.map(()=>'?').join(',')})`,[book,...bs,...bd]);for(const r of q){let plan={};try{plan=JSON.parse(r.plan_json);}catch{/* unreadable plan stays unavailable */}closes.set(`${r.strategy}|${r.symbol}|${r.bar_date}`,plan&&typeof plan==='object'?plan:{});}}catch(e){if(!/no such (table|column)/i.test(String(e?.message??'')))throw e;}}
-    pauses=await pauseStates(select,book);
+    if(sells.length){const syms=[...new Set(sells.map(r=>r.symbol))];held=(await select(`SELECT strategy,symbol,qty,entry_price,entry_at,high_water,mark_price,mark_at,updated_at FROM paper_positions WHERE namespace=? AND qty>0 AND symbol IN (${syms.map(()=>'?').join(',')})`,[nsBook,...syms])).map(r=>positionView(r,now.getTime()));const inputs=await loadExitInputs(select,nsBook,held);plans=new Map(held.map(p=>[`${p.strategy}|${p.symbol}`,planFor(p,inputs)]));}
+    if(buys.length){try{const bs=[...new Set(buys.map(r=>r.symbol))],bd=[...new Set(buys.map(r=>r.bar_date))];const q=await select(`SELECT strategy,symbol,bar_date,plan_json FROM paper_qualifier_states WHERE namespace=? AND symbol IN (${bs.map(()=>'?').join(',')}) AND bar_date IN (${bd.map(()=>'?').join(',')})`,[nsBook,...bs,...bd]);for(const r of q){let plan={};try{plan=JSON.parse(r.plan_json);}catch{/* unreadable plan stays unavailable */}closes.set(`${r.strategy}|${r.symbol}|${r.bar_date}`,plan&&typeof plan==='object'?plan:{});}}catch(e){if(!/no such (table|column)/i.test(String(e?.message??'')))throw e;}}
+    pauses=await pauseStates(select,nsBook);
    }
    return {...base,rows:publicRows(rows).map(r=>{const f=byId.get(r.id);const lq=lastQuote.get(r.symbol);const out={...r,fill_qty:f?numeric(f.qty):null,fill_price:f?numeric(f.price):null,filled_at:f?.filled_at??null,current_price:lq?.price??null,current_quote_at:lq?.quote_at??null};
     if(r.status!=='pending')return out;const k=`${r.strategy}|${r.symbol}`;
@@ -233,24 +246,43 @@ export async function readDashboard(options,execute,now=new Date()){
   if(options.view==='quotes')return {...base,rows:publicRows(rows).map(r=>{const o=Date.parse(r.observed_at),q=Date.parse(r.quote_at);return {...r,price:numeric(r.price),lag_seconds:Number.isFinite(o)&&Number.isFinite(q)?(o-q)/1000:null};})};
   return {...base,rows:publicRows(rows)};
  }
- const [totals,positions,pnl,performance,recentFills,recentSignals,lastRuns,audit,coverageSlow,coverageLive,closedStats,demoTrades]=await Promise.all([
-  select("SELECT COUNT(*) AS filled_orders,COALESCE(SUM(realized_pnl),0) AS realized,COALESCE(SUM(CASE WHEN side='SELL' THEN 1 ELSE 0 END),0) AS closed_trades,COALESCE(SUM(CASE WHEN date(filled_at,'+5 hours','+30 minutes')=? THEN 1 ELSE 0 END),0) AS today_fills FROM paper_fills WHERE namespace=?",[day,book]),
-  select('SELECT strategy,symbol,qty,entry_price,entry_at,high_water,mark_price,mark_at,updated_at FROM paper_positions WHERE namespace=? AND qty>0 ORDER BY strategy,symbol LIMIT 5000',ns),
-  select('SELECT day,as_of,report_json FROM paper_pnl WHERE namespace=? ORDER BY day DESC LIMIT 366',ns),
-  select("SELECT strategy,SUM(CASE WHEN side='SELL' THEN 1 ELSE 0 END) AS closed_trades,SUM(CASE WHEN side='SELL' AND realized_pnl>0 THEN 1 ELSE 0 END) AS wins,COALESCE(SUM(realized_pnl),0) AS realized FROM paper_fills WHERE namespace=? GROUP BY strategy ORDER BY strategy",ns),
-  select('SELECT id,strategy,symbol,side,qty,price,quote_at,filled_at,reason,realized_pnl FROM paper_fills WHERE namespace=? ORDER BY filled_at DESC,id DESC LIMIT 12',ns),
-  select('SELECT strategy,symbol,bar_date,side,status,reason,created_at,eligible_date FROM paper_signals WHERE namespace=? ORDER BY created_at DESC LIMIT 12',ns),
+ // Overview. For book=top_picks every total below is recomputed from the
+ // filtered positions/fills/signals only; full-book-only figures are
+ // never invented for the subset: cappedLedger (master equity) is null,
+ // dailyHistory is [] and latestSnapshot/totals.daily are null because
+ // paper_pnl snapshots are full-book daily MTM with no filtered twin.
+ // lastRuns/quoteAudit/coverage watermarks stay paper_v2 engine data.
+ const fillF=filtered?' AND '+topPickFillClause('paper_fills'):'';
+ const posF=filtered?' AND '+topPickPositionClause('paper_positions'):'';
+ const sigF=filtered?' AND '+topPickSignalClause('paper_signals'):'';
+ const fArgs=filtered?[nsBook,nsBook]:[];
+ let totals,positions,pnl,performance,recentFills,recentSignals,lastRuns,audit,coverageSlow,coverageLive,closedStats,demoTrades;
+ try{
+ [totals,positions,pnl,performance,recentFills,recentSignals,lastRuns,audit,coverageSlow,coverageLive,closedStats,demoTrades]=await Promise.all([
+  select("SELECT COUNT(*) AS filled_orders,COALESCE(SUM(realized_pnl),0) AS realized,COALESCE(SUM(CASE WHEN side='SELL' THEN 1 ELSE 0 END),0) AS closed_trades,COALESCE(SUM(CASE WHEN date(filled_at,'+5 hours','+30 minutes')=? THEN 1 ELSE 0 END),0) AS today_fills FROM paper_fills WHERE namespace=?"+fillF,[day,nsBook,...fArgs]),
+  select('SELECT strategy,symbol,qty,entry_price,entry_at,high_water,mark_price,mark_at,updated_at FROM paper_positions WHERE namespace=? AND qty>0'+posF+' ORDER BY strategy,symbol LIMIT 5000',[nsBook,...(filtered?[nsBook]:[])]),
+  filtered?Promise.resolve([]):select('SELECT day,as_of,report_json FROM paper_pnl WHERE namespace=? ORDER BY day DESC LIMIT 366',ns),
+  select("SELECT strategy,SUM(CASE WHEN side='SELL' THEN 1 ELSE 0 END) AS closed_trades,SUM(CASE WHEN side='SELL' AND realized_pnl>0 THEN 1 ELSE 0 END) AS wins,COALESCE(SUM(realized_pnl),0) AS realized FROM paper_fills WHERE namespace=?"+fillF+" GROUP BY strategy ORDER BY strategy",[nsBook,...fArgs]),
+  select('SELECT id,strategy,symbol,side,qty,price,quote_at,filled_at,reason,realized_pnl FROM paper_fills WHERE namespace=?'+fillF+' ORDER BY filled_at DESC,id DESC LIMIT 12',[nsBook,...fArgs]),
+  select('SELECT strategy,symbol,bar_date,side,status,reason,created_at,eligible_date FROM paper_signals WHERE namespace=?'+sigF+' ORDER BY created_at DESC LIMIT 12',[nsBook,...(filtered?[nsBook]:[])]),
   select('SELECT kind,at,status FROM paper_runs WHERE namespace=? ORDER BY at DESC,id DESC LIMIT 10',ns),
   select('SELECT symbol,observed_at,quote_at,price,accepted,reason,source FROM paper_quote_audit WHERE namespace=? ORDER BY observed_at DESC,id DESC LIMIT 8',ns),
-  coverageCounts(select,book,now.getTime()),
-  select("SELECT (SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND status='pending') AS pending_signals,(SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND date(created_at,'+5 hours','+30 minutes')=?) AS signals_today",[book,book,day]),
-  select("SELECT COUNT(*) AS closed_count,SUM(CASE WHEN s.realized_pnl>0 THEN 1 ELSE 0 END) AS wins,AVG(julianday(s.filled_at)-julianday((SELECT b.filled_at FROM paper_fills b WHERE b.namespace=s.namespace AND b.strategy=s.strategy AND b.symbol=s.symbol AND b.side='BUY' AND b.id<s.id ORDER BY b.id DESC LIMIT 1))) AS average_hold_days,COUNT((SELECT b.id FROM paper_fills b WHERE b.namespace=s.namespace AND b.strategy=s.strategy AND b.symbol=s.symbol AND b.side='BUY' AND b.id<s.id ORDER BY b.id DESC LIMIT 1)) AS matched_closures FROM paper_fills s WHERE s.namespace=? AND s.side='SELL'",ns),
+  coverageCounts(select,nsBook,now.getTime()),
+  filtered
+   ?select("SELECT (SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND status='pending'"+sigF+") AS pending_signals,(SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND date(created_at,'+5 hours','+30 minutes')=?"+sigF+") AS signals_today",[nsBook,nsBook,nsBook,day,nsBook])
+   :select("SELECT (SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND status='pending') AS pending_signals,(SELECT COUNT(*) FROM paper_signals WHERE namespace=? AND date(created_at,'+5 hours','+30 minutes')=?) AS signals_today",[nsBook,nsBook,day]),
+  select("SELECT COUNT(*) AS closed_count,SUM(CASE WHEN s.realized_pnl>0 THEN 1 ELSE 0 END) AS wins,AVG(julianday(s.filled_at)-julianday((SELECT b.filled_at FROM paper_fills b WHERE b.namespace=s.namespace AND b.strategy=s.strategy AND b.symbol=s.symbol AND b.side='BUY' AND b.id<s.id ORDER BY b.id DESC LIMIT 1))) AS average_hold_days,COUNT((SELECT b.id FROM paper_fills b WHERE b.namespace=s.namespace AND b.strategy=s.strategy AND b.symbol=s.symbol AND b.side='BUY' AND b.id<s.id ORDER BY b.id DESC LIMIT 1)) AS matched_closures FROM paper_fills s WHERE s.namespace=? AND s.side='SELL'"+(filtered?' AND '+topPickTradeClause('s'):''),[nsBook,...(filtered?[nsBook]:[])]),
   select(DEMO_SELECT,[DEMO_NAMESPACE])
  ]);
+ }catch(e){
+  if(!(filtered&&missingTopPicks(e)))throw e;
+  // No paper_top_picks table yet: clean empty filtered overview, never a 500.
+  totals=[{filled_orders:0,realized:0,closed_trades:0,today_fills:0}];positions=[];pnl=[];performance=[];recentFills=[];recentSignals=[];lastRuns=[];audit=[];coverageSlow={watermarks:0,excluded_bars:0};coverageLive=[{pending_signals:0,signals_today:0}];closedStats=[{closed_count:0,wins:0,average_hold_days:null,matched_closures:0}];demoTrades=[];
+ }
  const coverage={watermarks:coverageSlow.watermarks,excluded_bars:coverageSlow.excluded_bars,pending_signals:Number(coverageLive[0]?.pending_signals??0),signals_today:Number(coverageLive[0]?.signals_today??0)};
- const capped=await cappedLedger(select,book,positions);
+ const capped=filtered?null:await cappedLedger(select,nsBook,positions);
  const pos=positions.map(r=>positionView(r,now.getTime()));const unrealized=pos.some(r=>r.unrealized_pnl===null)?null:pos.reduce((a,r)=>a+r.unrealized_pnl,0);
  const reports=pnl.map(r=>{let d={};try{d=JSON.parse(r.report_json);}catch{/* Corrupt snapshots stay unavailable. */}return {day:r.day,asOf:r.as_of,daily:numeric(d.daily_mark_to_market_pnl_INR),total:numeric(d.latest_known_total_pnl_INR),realizedClosuresToday:numeric(d.realized_on_closures_today_INR),valuationIsLive:d.valuation_is_live===true,missingDailyBasis:d.missing_daily_basis_symbols??[]};});
  const latest=reports[0]??null,today=latest?.day===day?latest:null,realized=numeric(totals[0].realized);
- return {readAt:now.toISOString(),namespace:book,book,isArchive:book!==ACTIVE_BOOK,day,market:marketState(now),cappedLedger:capped,publicLabels:PUBLIC_LABELS,totals:{filledOrders:Number(totals[0].filled_orders),closedTrades:Number(totals[0].closed_trades),todayFills:Number(totals[0].today_fills),openPositions:pos.length,realized,unrealized,total:unrealized===null?null:realized+unrealized,daily:today?.daily??null,staleMarks:pos.filter(r=>r.mark_stale).length,missingMarks:pos.filter(r=>r.unrealized_pnl===null).length,pendingSignals:coverage.pending_signals},closedStats:{count:Number(closedStats[0]?.closed_count??0),winRate:Number(closedStats[0]?.closed_count)>0?Number(closedStats[0].wins)/Number(closedStats[0].closed_count)*100:null,averageHoldDays:numeric(closedStats[0]?.average_hold_days),matchedClosures:Number(closedStats[0]?.matched_closures??0)},signalsToday:coverage.signals_today,demoTrades,positions:pos.slice(0,20),performance:Array.from({length:7},(_,i)=>{const row=performance.find(r=>Number(r.strategy)===i+1);const closed=Number(row?.closed_trades??0);return {strategy:i+1,closedTrades:closed,winRate:closed?Number(row.wins)/closed*100:null,realized:numeric(row?.realized??0),openPositions:pos.filter(r=>Number(r.strategy)===i+1).length};}),dailyHistory:reports.reverse(),latestSnapshot:latest,recentFills:publicRows(recentFills),recentSignals:publicRows(recentSignals),lastRuns:publicRows(lastRuns),quoteAudit:publicRows(audit),coverage};
+ return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,...(filtered?{available:true}:{}),day,market:marketState(now),cappedLedger:capped,publicLabels:PUBLIC_LABELS,totals:{filledOrders:Number(totals[0].filled_orders),closedTrades:Number(totals[0].closed_trades),todayFills:Number(totals[0].today_fills),openPositions:pos.length,realized,unrealized,total:unrealized===null?null:realized+unrealized,daily:today?.daily??null,staleMarks:pos.filter(r=>r.mark_stale).length,missingMarks:pos.filter(r=>r.unrealized_pnl===null).length,pendingSignals:coverage.pending_signals},closedStats:{count:Number(closedStats[0]?.closed_count??0),winRate:Number(closedStats[0]?.closed_count)>0?Number(closedStats[0].wins)/Number(closedStats[0].closed_count)*100:null,averageHoldDays:numeric(closedStats[0]?.average_hold_days),matchedClosures:Number(closedStats[0]?.matched_closures??0)},signalsToday:coverage.signals_today,demoTrades,positions:pos.slice(0,20),performance:Array.from({length:7},(_,i)=>{const row=performance.find(r=>Number(r.strategy)===i+1);const closed=Number(row?.closed_trades??0);const open=pos.filter(r=>Number(r.strategy)===i+1);return {strategy:i+1,closedTrades:closed,winRate:closed?Number(row.wins)/closed*100:null,realized:numeric(row?.realized??0),openPositions:open.length,...(filtered?{unrealized:open.some(r=>r.unrealized_pnl===null)?null:open.reduce((a,r)=>a+r.unrealized_pnl,0)}:{})};}),dailyHistory:reports.reverse(),latestSnapshot:latest,recentFills:publicRows(recentFills),recentSignals:publicRows(recentSignals),lastRuns:publicRows(lastRuns),quoteAudit:publicRows(audit),coverage};
 }
