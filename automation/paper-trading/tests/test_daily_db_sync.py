@@ -346,6 +346,50 @@ class SyncTest(unittest.TestCase):
         self.assertTrue(rep['total_cap_hit'])
         self.assertLessEqual(rep['written'], 3)
 
+    def test_raised_caps_cover_measured_3day_volume(self):
+        # Measured 3-day window counts, 9-11 Dec 2026 catch-up
+        # dry-run (total 184,771). The old caps were below real
+        # volume for quote_audit/events/archive, and the ascending
+        # window query dropped the newest rows on a cap hit.
+        measured = {
+            'paper_quote_audit': 41798,
+            'paper_events': 41272,
+            'bhavcopy_series_archive': 78027,
+            'paper_qualifier_states': 9688,
+        }
+        expected_caps = {
+            'paper_quote_audit': 150000,
+            'paper_events': 100000,
+            'bhavcopy_series_archive': 160000,
+            'paper_qualifier_states': 50000,
+        }
+        for table, count in measured.items():
+            cap = dds.PLAN[table]['cap']
+            self.assertEqual(cap, expected_caps[table], table)
+            self.assertGreaterEqual(cap, 2 * count, table)
+        self.assertEqual(dds.TOTAL_ROW_CAP, 400000)
+        self.assertGreaterEqual(dds.TOTAL_ROW_CAP, 2 * 184771)
+
+    def test_raised_table_still_exits_3_on_small_test_cap(self):
+        # Raising the caps must not weaken the partial signal: with
+        # a small test cap, paper_events still truncates, is listed
+        # as capped, and the run exits 3.
+        self.src_conn.executemany(
+            'INSERT INTO paper_events(namespace,event_id,run_id,'
+            'session_day,source_at,recorded_at,event_type,severity,'
+            'outcome,data_json) VALUES(?,?,?,?,?,?,?,?,?,?)',
+            [('paper_v2', 'ev-%d' % i, 'run-1', '2026-12-11',
+              '2026-12-11T09:15:00', '2026-12-11T09:15:00',
+              'QUOTE', 'INFO', 'OK', '{}') for i in range(3)])
+        self.src_conn.commit()
+        with mock.patch.dict(dds.PLAN['paper_events'], {'cap': 2}):
+            report, code = self._run()
+        self.assertEqual(code, 3)
+        self.assertEqual(report['status'], 'partial')
+        self.assertEqual(len(self._tgt_rows('paper_events')), 2)
+        self.assertIn('paper_events',
+                      report['targets']['db1']['capped'])
+
     # -- target safety ------------------------------------------------------
     def test_target_is_never_read(self):
         # The target fake has no .query at all (BatchOnlyTarget);

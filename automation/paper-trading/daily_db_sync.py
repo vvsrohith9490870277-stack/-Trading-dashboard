@@ -63,8 +63,11 @@ WINDOW_DAYS_MIN = 1
 WINDOW_DAYS_MAX = 7
 # Backstop on the whole run: the copy DB's write quota is the binding
 # constraint (36.9% used on 2026-12-11), so a runaway night must stop
-# here rather than copy the world into DB1.
-TOTAL_ROW_CAP = 150000
+# here rather than copy the world into DB1. Measured 3-day volume
+# 9-11 Dec 2026 was 184,771 rows (catch-up dry-run, incl. a backfill
+# burst in the archive), so the cap sits at ~2x that: high enough
+# that a normal night never truncates, still a firm stop.
+TOTAL_ROW_CAP = 400000
 # Rows per INSERT statement (multi-row VALUES): fewer round-trips
 # than one statement per row, same rows written.
 BATCH_ROWS = 200
@@ -114,10 +117,16 @@ _NAME_RE = re.compile(r'^[a-z_][a-z_0-9]*$')
 # the stated reason. Any table on the source that has no entry here is
 # skipped as "not in table plan" -- nothing is ever copied by default.
 #
-# Caps are per-table upper bounds for one run; the realistic daily
-# volume is far below them (a day is ~700 daily_ohlcv rows, ~4,800
-# qualifier-state rows, a few hundred decisions). A cap hit is
-# reported and the run exits 3 (partial), never silently short.
+# Caps are per-table upper bounds for one run, set with safe
+# headroom above the measured 3-day window volume (9-11 Dec 2026
+# catch-up dry-run: paper_quote_audit 41,798, paper_events 41,272,
+# bhavcopy_series_archive 78,027 recorded during backfill,
+# paper_qualifier_states 9,688, daily_ohlcv 2,074; a day is ~700
+# daily_ohlcv rows and a few hundred decisions). The original caps
+# were below real volume for quote_audit/events/archive, and
+# because the window query orders ascending, a cap hit drops the
+# NEWEST rows. A cap hit is reported and the run exits 3 (partial),
+# never silently short.
 _TABLE_PLAN = [
     # -- the paper book (mutating tables use their last-change column)
     {'table': 'paper_signals', 'mode': 'window', 'col': 'created_at',
@@ -137,7 +146,10 @@ _TABLE_PLAN = [
     {'table': 'paper_runs', 'mode': 'window', 'col': 'at',
      'bound': 'ts', 'cap': 20000},
     {'table': 'paper_quote_audit', 'mode': 'window',
-     'col': 'observed_at', 'bound': 'ts', 'cap': 10000},
+     'col': 'observed_at', 'bound': 'ts', 'cap': 150000,
+     'note': 'measured 41,798 rows in the 9-11 Dec 2026 3-day'
+             ' window (~14k/day); the old 10,000 cap truncated'
+             ' every night and dropped the newest rows'},
     {'table': 'paper_data_audit', 'mode': 'window', 'col': 'bar_date',
      'bound': 'date', 'cap': 20000},
     {'table': 'paper_meta', 'mode': 'small', 'cap': 1000},
@@ -151,7 +163,10 @@ _TABLE_PLAN = [
     {'table': 'paper_scan_batches', 'mode': 'window', 'col': 'bar_date',
      'bound': 'date', 'cap': 5000},
     {'table': 'paper_qualifier_states', 'mode': 'window',
-     'col': 'bar_date', 'bound': 'date', 'cap': 20000},
+     'col': 'bar_date', 'bound': 'date', 'cap': 50000,
+     'note': 'measured 9,688 rows in the 9-11 Dec 2026 window'
+             ' (which included a weekend); raised from 20,000 so'
+             ' a full 3-trading-day window keeps safe headroom'},
     {'table': 'paper_monitor_health', 'mode': 'skip',
      'reason': 'process heartbeat state of this machine; recreated'
                ' by the monitor on the target'},
@@ -169,7 +184,10 @@ _TABLE_PLAN = [
     {'table': 'paper_entry_input_proofs', 'mode': 'window',
      'col': 'bar_date', 'bound': 'date', 'cap': 20000},
     {'table': 'paper_events', 'mode': 'window', 'col': 'session_day',
-     'bound': 'date', 'cap': 20000},
+     'bound': 'date', 'cap': 100000,
+     'note': 'measured 41,272 rows in the 9-11 Dec 2026 3-day'
+             ' window (~14k/day); the old 20,000 cap truncated'
+             ' every night and dropped the newest rows'},
     {'table': 'paper_guardian_health', 'mode': 'skip',
      'reason': 'guardian heartbeat state of this machine; recreated'
                ' on the target'},
@@ -226,10 +244,13 @@ _TABLE_PLAN = [
     {'table': 'daily_prefilter_universe', 'mode': 'window',
      'col': 'trade_date', 'bound': 'date', 'cap': 20000},
     {'table': 'bhavcopy_series_archive', 'mode': 'window',
-     'col': 'recorded_at', 'bound': 'ts', 'cap': 50000,
+     'col': 'recorded_at', 'bound': 'ts', 'cap': 160000,
      'note': 'window is on recorded_at, not trade_date: the backfill'
              ' fills OLD dates, so only recorded_at catches newly'
-             ' filled dates whenever they land'},
+             ' filled dates whenever they land. Measured 78,027 rows'
+             ' recorded in the 9-11 Dec 2026 window during backfill;'
+             ' cap is 2x that burst (steady-state daily top-up is'
+             ' far smaller)'},
     {'table': 'daily_ohlcv', 'mode': 'window', 'col': 'trade_date',
      'bound': 'date', 'cap': 20000},
     # -- adaptive engine (shadow only)
