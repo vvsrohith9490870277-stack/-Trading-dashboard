@@ -1,13 +1,20 @@
-// Book switch for the portal. The live book is paper_v2; paper_v1 is the read-only
-// archive (9–18 Nov). The book comes only from the ?book= query param; anything
-// else (missing, unknown, demo) means the live book.
-export const BOOKS = ['paper_v2', 'paper_v1'];
+// Book switch for the portal. The live book is paper_v2; top_picks is a
+// filtered view of paper_v2 (rank = 1 Top Pick trades, 1 stock per
+// strategy); paper_v1 is the read-only archive (9–18 Nov). The book comes
+// only from the ?book= query param; anything else (missing, unknown, demo)
+// means the live book.
 export const ACTIVE_BOOK = 'paper_v2';
+export const TOP_PICKS_BOOK = 'top_picks';
 export const ARCHIVE_BOOK = 'paper_v1';
+export const BOOKS = [ACTIVE_BOOK, TOP_PICKS_BOOK, ARCHIVE_BOOK];
 export const ARCHIVE_LABEL = 'Archived book (paper_v1, 9–18 Nov)';
+export const TOP_PICKS_LABEL = 'Top Picks · 1/strategy (filtered paper_v2)';
 
 export function bookFromSearch(search) {
-  try { return new URLSearchParams(search).get('book') === ARCHIVE_BOOK ? ARCHIVE_BOOK : ACTIVE_BOOK; } catch { return ACTIVE_BOOK; }
+  try {
+    const book = new URLSearchParams(search).get('book');
+    return book === TOP_PICKS_BOOK ? TOP_PICKS_BOOK : book === ARCHIVE_BOOK ? ARCHIVE_BOOK : ACTIVE_BOOK;
+  } catch { return ACTIVE_BOOK; }
 }
 
 function parts(href) {
@@ -19,10 +26,11 @@ function join({base, hash, params}) {
   return base + (q ? '?' + q : '') + hash;
 }
 
-// Adds book=paper_v1 for the archive, removes the param for the active book.
+// Adds book=top_picks / book=paper_v1 for those modes, removes the param
+// for the active (live paper_v2) book.
 export function withBook(href, book) {
   const p = parts(href);
-  if (book === ARCHIVE_BOOK) p.params.set('book', ARCHIVE_BOOK); else p.params.delete('book');
+  if (book === TOP_PICKS_BOOK || book === ARCHIVE_BOOK) p.params.set('book', book); else p.params.delete('book');
   return join(p);
 }
 
