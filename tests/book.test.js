@@ -4,7 +4,7 @@ import {ACTIVE_BOOK, ARCHIVE_BOOK, ARCHIVE_LABEL, BOOKS, bookFromSearch, bookHre
 
 describe('portal book allowlist', () => {
   it('pins the active book to paper_v2 and the archive to paper_v1', () => {
-    expect(BOOKS).toEqual(['paper_v2', 'paper_v1']);
+    expect(BOOKS).toEqual(['paper_v2', 'top_picks', 'paper_v1']);
     expect(ACTIVE_BOOK).toBe('paper_v2');
     expect(ARCHIVE_BOOK).toBe('paper_v1');
     expect(ARCHIVE_LABEL).toBe('Archived book (paper_v1, 9–18 Nov)');

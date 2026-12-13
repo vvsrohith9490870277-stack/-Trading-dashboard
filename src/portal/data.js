@@ -2,7 +2,7 @@
 // or from the saved research exports in /public/data. Nothing here invents values.
 import {useEffect, useRef, useState} from 'react';
 import {manualFetchOptions, takeManualRefresh} from '../refreshToken';
-import {ARCHIVE_BOOK, bookFromSearch} from './book';
+import {ACTIVE_BOOK, bookFromSearch} from './book';
 
 const staticCache = new Map();
 
@@ -42,7 +42,7 @@ export function useStatic(path) {
 // in its refresh token and may bypass the caches.
 export function useDashboard(params, refreshKey = 0, enabled = true) {
   const book = bookFromSearch(window.location.search);
-  const query = new URLSearchParams({...params, ...(book === ARCHIVE_BOOK ? {book} : {})}).toString();
+  const query = new URLSearchParams({...params, ...(book !== ACTIVE_BOOK ? {book} : {})}).toString();
   const [state, setState] = useState({query: null, data: null, error: '', loading: enabled});
   const seenToken = useRef(null);
   useEffect(() => {
@@ -71,7 +71,8 @@ export function useDashboard(params, refreshKey = 0, enabled = true) {
 export const MAX_PAGES = 50;
 export async function fetchAllPages(params, signal, manual = false) {
   const all = {...params, ...(manual ? {refresh: '1'} : {})};
-  if (!all.book && bookFromSearch(window.location.search) === ARCHIVE_BOOK) all.book = ARCHIVE_BOOK;
+  const book = bookFromSearch(window.location.search);
+  if (!all.book && book !== ACTIVE_BOOK) all.book = book;
   const rows = [];
   let total = 0, page = 1, meta = null;
   for (; page <= MAX_PAGES; page++) {
@@ -88,7 +89,7 @@ export async function fetchAllPages(params, signal, manual = false) {
 
 export function useAllPages(params, refreshKey = 0, enabled = true) {
   const book = bookFromSearch(window.location.search);
-  const query = new URLSearchParams({...params, ...(book === ARCHIVE_BOOK ? {book} : {})}).toString();
+  const query = new URLSearchParams({...params, ...(book !== ACTIVE_BOOK ? {book} : {})}).toString();
   const [state, setState] = useState({query: null, data: null, error: '', loading: enabled});
   const seenToken = useRef(null);
   useEffect(() => {

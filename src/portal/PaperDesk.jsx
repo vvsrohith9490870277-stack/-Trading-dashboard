@@ -2,11 +2,13 @@ import {useState} from 'react';
 import LedgerBrowser from './LedgerBrowser';
 import {Link, stockHref} from './router';
 import {paiseToInr} from './data';
+import {TOP_PICKS_BOOK, bookFromSearch, withBook} from './book';
 import {fmt, inr, istTime, pct, signedInr, strategyName, STRATEGY_HUES, ticker, tone} from './format';
 import {Blank, Loading, Meter, Section, Tag, Tile} from './ui';
 
 function SleeveBoard({live}) {
   const capped = live.cappedLedger;
+  const topPicks = bookFromSearch(window.location.search) === TOP_PICKS_BOOK;
   const perf = live.performance ?? [];
   return <Section eyebrow="Capital sleeves" title="Seven strategy sleeves">
     <div className="ad-sleeves">{[1, 2, 3, 4, 5, 6, 7].map(id => {
@@ -22,6 +24,7 @@ function SleeveBoard({live}) {
         {max > 0 && used > max && <Tag tone="bad">Over slot limit — no new buys</Tag>}
       </article>;
     })}</div>
+    {topPicks && !capped && <p className="ad-muted ad-fine">Sleeve equity and net P&amp;L: not applicable to filtered subset.</p>}
   </Section>;
 }
 
@@ -30,18 +33,20 @@ export default function PaperDesk({overview, refreshKey}) {
   const [ledgerView, setLedgerView] = useState('positions');
   const openLedger = v => { setLedgerView(v); document.getElementById('ad-ledger')?.scrollIntoView?.({behavior: 'smooth', block: 'start'}); };
   if (!live) return overview.loading ? <Loading label="Reading the paper ledger…"/> : <Blank title="Live ledger unavailable" text="The paper ledger could not be read. Nothing is shown rather than placeholder numbers."/>;
-  const t = live.totals, c = live.cappedLedger;
+  const t = live.totals ?? {}, c = live.cappedLedger;
+  const book = bookFromSearch(window.location.search);
+  const subsetNa = book === TOP_PICKS_BOOK && !c;
   const net = paiseToInr(c?.headline_net_pnl_paise);
   return <div className="ad-screen">
     <div className="ad-hero">
       <div><span className="ad-eyebrow">Paper desk · {live.day} IST</span><h1>What the engine is holding right now</h1>
         <p>Orders are placed only by the scheduled paper engine. This desk is read-only — there is no order ticket and no broker connection.</p></div>
       <div className="ad-hero-figure"><span>Capped-ledger net P&amp;L</span><strong className={`ad-${tone(net)}`}>{signedInr(net)}</strong>
-        <small>{c?.capital_return_pct !== null && c?.capital_return_pct !== undefined ? `${pct(c.capital_return_pct, Math.abs(c.capital_return_pct) < 0.01 ? 4 : 2, true)} of ${inr(paiseToInr(c.master_capital_paise), 0)} paper capital` : c?.marks_missing ? 'Unavailable: some marks or fee rows are missing' : 'Unavailable'}</small></div>
+        <small>{subsetNa ? 'Not applicable to filtered subset' : c?.capital_return_pct !== null && c?.capital_return_pct !== undefined ? `${pct(c.capital_return_pct, Math.abs(c.capital_return_pct) < 0.01 ? 4 : 2, true)} of ${inr(paiseToInr(c.master_capital_paise), 0)} paper capital` : c?.marks_missing ? 'Unavailable: some marks or fee rows are missing' : 'Unavailable'}</small></div>
     </div>
     <div className="ad-tiles">
-      <Tile label="Equity (capped book)" value={inr(paiseToInr(c?.equity_paise), 0)} hint={`Cash ${inr(paiseToInr(c?.cash_paise), 0)}`}/>
-      <Tile label="Open positions" value={fmt(t.openPositions, 0)} hint={`${t.staleMarks} stale · ${t.missingMarks} missing marks`} tone={t.staleMarks ? 'warn' : 'flat'}/>
+      <Tile label="Equity (capped book)" value={inr(paiseToInr(c?.equity_paise), 0)} hint={subsetNa ? 'Not applicable to filtered subset' : `Cash ${inr(paiseToInr(c?.cash_paise), 0)}`}/>
+      <Tile label="Open positions" value={fmt(t.openPositions, 0)} hint={`${t.staleMarks ?? 0} stale · ${t.missingMarks ?? 0} missing marks`} tone={t.staleMarks ? 'warn' : 'flat'}/>
       <Tile label="Unrealized" value={signedInr(t.unrealized)} tone={tone(t.unrealized)} hint="Gross, from last marks"/>
       <Tile label="Realized" value={signedInr(t.realized)} tone={tone(t.realized)} hint={`${t.closedTrades} closed trades`}/>
       <Tile label="Today’s fills" value={fmt(t.todayFills, 0)} hint={`${t.filledOrders} fills all-time`}/>
@@ -52,7 +57,7 @@ export default function PaperDesk({overview, refreshKey}) {
       <Section eyebrow="Latest activity" title="Recent fills">
         {live.recentFills?.length ? <ul className="ad-feed">{live.recentFills.map(f => <li key={f.id}>
           <Tag tone={f.side === 'BUY' ? 'good' : 'bad'}>{f.side}</Tag>
-          <div><Link className="ad-sym" href={stockHref(f.symbol)}>{ticker(f.symbol)}</Link><small>{strategyName(f.strategy)} · {f.qty} @ {inr(f.price)}</small></div>
+          <div><Link className="ad-sym" href={withBook(stockHref(f.symbol), book)}>{ticker(f.symbol)}</Link><small>{strategyName(f.strategy)} · {f.qty} @ {inr(f.price)}</small></div>
           <time>{istTime(f.filled_at)}</time></li>)}</ul> : <Blank title="No fills yet"/>}
         {live.recentFills?.length > 0 && <div className="ad-pager wide"><span>Latest {live.recentFills.length} of {t.filledOrders} fills</span><div><button onClick={() => openLedger('fills')}>Open all {t.filledOrders} fills</button></div></div>}
       </Section>

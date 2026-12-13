@@ -1,5 +1,6 @@
 import {useState} from 'react';
 import {paiseToInr, useDashboard} from './data';
+import {TOP_PICKS_BOOK, bookFromSearch} from './book';
 import {fmt, inr, istTime, pct, signedInr, strategyName, STRATEGY_HUES, tone} from './format';
 import {Blank, Callout, Loading, Section, SortTable, Tabs, Tag, Tile} from './ui';
 import {Columns, Lines} from './charts';
@@ -97,7 +98,8 @@ function CostBook({refreshKey}) {
 export default function Performance({overview, refreshKey}) {
   const live = overview.data;
   if (!live) return overview.loading ? <Loading label="Reading performance…"/> : <Blank title="Live ledger unavailable" text="Performance is only shown from a successful ledger read."/>;
-  const t = live.totals, c = live.cappedLedger, cs = live.closedStats;
+  const t = live.totals ?? {}, c = live.cappedLedger, cs = live.closedStats ?? {};
+  const subsetNa = bookFromSearch(window.location.search) === TOP_PICKS_BOOK && !c;
   const days = (live.dailyHistory ?? []).filter(d => d.daily !== null || d.total !== null);
   return <div className="ad-screen">
     <div className="ad-hero"><div><span className="ad-eyebrow">Performance · live paper</span><h1>The record so far</h1>
@@ -107,8 +109,8 @@ export default function Performance({overview, refreshKey}) {
     </div>
     <div className="ad-tiles">
       <Tile label="Today (stored snapshot)" value={signedInr(t.daily)} tone={tone(t.daily)} hint={t.daily === null ? 'No snapshot for today yet' : 'Daily mark-to-market'}/>
-      <Tile label="Capital return (capped)" value={pct(c?.capital_return_pct, 3, true)} tone={tone(c?.capital_return_pct)} hint={`Net ${signedInr(paiseToInr(c?.headline_net_pnl_paise))}`}/>
-      <Tile label="Closed trades" value={fmt(cs.count, 0)} hint={`${cs.matchedClosures} matched to entries`}/>
+      <Tile label="Capital return (capped)" value={pct(c?.capital_return_pct, 3, true)} tone={tone(c?.capital_return_pct)} hint={subsetNa ? 'Not applicable to filtered subset' : `Net ${signedInr(paiseToInr(c?.headline_net_pnl_paise))}`}/>
+      <Tile label="Closed trades" value={fmt(cs.count, 0)} hint={`${cs.matchedClosures ?? 0} matched to entries`}/>
       <Tile label="Win rate" value={pct(cs.winRate)} hint={cs.count ? 'Closed trades only' : 'No closed trades yet'}/>
       <Tile label="Avg hold" value={cs.averageHoldDays === null ? '—' : `${fmt(cs.averageHoldDays, 1)} d`}/>
     </div>
@@ -130,6 +132,7 @@ export default function Performance({overview, refreshKey}) {
         {key: 'realized', title: 'Realized', align: 'right', render: money}, {key: 'equity', title: 'Sleeve equity', align: 'right', render: v => inr(v, 0)},
         {key: 'net', title: 'Sleeve net', align: 'right', render: money},
       ]}/>
+      {subsetNa && <p className="ad-muted ad-fine">Sleeve equity and sleeve net: not applicable to filtered subset.</p>}
     </Section>
     <Section eyebrow="After charges" title="Net-of-cost book"><CostBook refreshKey={refreshKey}/></Section>
     <p className="ad-muted ad-fine">Not shown on purpose: CAGR, Sharpe, drawdown and other risk ratios. The paper record is too short for them to mean anything, so they are not computed.</p>

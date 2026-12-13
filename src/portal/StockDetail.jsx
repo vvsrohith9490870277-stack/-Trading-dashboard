@@ -1,7 +1,7 @@
 import {useMemo, useState} from 'react';
 import {ArrowLeft, Check, X} from 'lucide-react';
 import {Link, runIdFor, stockHref} from './router';
-import {bookFromSearch} from './book';
+import {TOP_PICKS_BOOK, TOP_PICKS_LABEL, bookFromSearch, withBook} from './book';
 import {symbolCandidates, useAllPages, useDashboard, useStatic} from './data';
 import {closedStats, openStats, withoutDemo} from './paper-vs-research';
 import {fmt, inr, istTime, pct, signedInr, strategyName, STRATEGY_HUES, ticker, tone} from './format';
@@ -66,6 +66,7 @@ function SavedBacktest({file, strategyId, sym, runId}) {
 export default function StockDetail({route, refreshKey}) {
   const {symbol, runId} = route;
   const book = bookFromSearch(window.location.search);
+  const bookLabel = book === TOP_PICKS_BOOK ? TOP_PICKS_LABEL : book;
   const history = useStatic('/data/historical.json');
   const catalog = useStatic('/data/strategy-catalog.json');
   const candidates = symbolCandidates(symbol);
@@ -102,7 +103,7 @@ export default function StockDetail({route, refreshKey}) {
   const scanRow = scan.data?.rows?.[0];
 
   return <div className="ad-screen">
-    <Link href={runId?.kind === 'hist' ? `/strategy-tester?strategy=${strategyId}&source=hist` : runId?.kind === 'scan' ? `/strategy-tester?strategy=${strategyId}&source=scan` : '/paper'} className="ad-back"><ArrowLeft size={14}/>{runId ? 'Back to the test run' : 'Back to the paper desk'}</Link>
+    <Link href={withBook(runId?.kind === 'hist' ? `/strategy-tester?strategy=${strategyId}&source=hist` : runId?.kind === 'scan' ? `/strategy-tester?strategy=${strategyId}&source=scan` : '/paper', book)} className="ad-back"><ArrowLeft size={14}/>{runId ? 'Back to the test run' : 'Back to the paper desk'}</Link>
     <div className="ad-hero">
       <div><span className="ad-eyebrow">{resolved ?? symbol}{meta?.industry ? ` · ${meta.industry}` : ''}</span><h1>{ticker(resolved ?? symbol)}</h1>
         <p>{meta?.name ?? scanRow?.name ?? 'Company name not in the saved research set'}{runId ? ` · run ${runId.raw} (${strategyName(strategyId)})` : ''}</p></div>
@@ -119,7 +120,7 @@ export default function StockDetail({route, refreshKey}) {
       <Section eyebrow={`Bar ${scanRow.bar_date}`} title="Live checklist"><KeyValues value={scanRow.checklist}/></Section>
       <Section eyebrow="Engine plan" title="Trade plan"><KeyValues value={scanRow.plan}/></Section></div>)}
     {tab === 'live' && <>
-      <Section eyebrow={book} title="Open positions in this stock">
+      <Section eyebrow={bookLabel} title="Open positions in this stock">
         {positions.error ? <Callout tone="error">{positions.error}</Callout> : <SortTable caption="positions" rows={myPositions} columns={[
           {key: 'strategy', title: 'Strategy', render: v => <span className="ad-strat"><i style={{background: STRATEGY_HUES[v - 1]}}/>{strategyName(v)}</span>},
           {key: 'qty', title: 'Qty', align: 'right'}, {key: 'entry_price', title: 'Entry', align: 'right', render: v => inr(v)},
@@ -127,18 +128,18 @@ export default function StockDetail({route, refreshKey}) {
           {key: 'entry_at', title: 'Opened', render: v => istTime(v)},
         ]} empty={{title: 'Not held on paper', text: 'No strategy currently holds this stock.'}}/>}
       </Section>
-      <Section eyebrow={book} title="Fills">
+      <Section eyebrow={bookLabel} title="Fills">
         {fills.error ? <Callout tone="error">{fills.error}</Callout> : <SortTable caption="fills" rows={myFills} columns={[
           {key: 'filled_at', title: 'Filled', render: v => istTime(v)}, {key: 'strategy', title: 'Strategy', render: v => strategyName(v)},
           {key: 'side', title: 'Side', render: v => <Tag tone={v === 'BUY' ? 'good' : 'bad'}>{v}</Tag>}, {key: 'qty', title: 'Qty', align: 'right'},
           {key: 'price', title: 'Price', align: 'right', render: v => inr(v)}, {key: 'realized_pnl', title: 'Realized', align: 'right', render: v => (v === null || v === undefined ? '—' : signedInr(v))},
-        ]} empty={{title: 'No paper fills for this stock', text: `Searched every ${book} fill read.`}}/>}
+        ]} empty={{title: 'No paper fills for this stock', text: `Searched every ${bookLabel} fill read.`}}/>}
         <p className="ad-muted ad-fine">Searched {fills.data?.rows?.length ?? 0} of {fills.data?.total ?? 0} paper fills{fills.data && !fills.data.complete ? ' (partial record: 5,000-row cap)' : ''}.</p>
       </Section>
     </>}
     {tab === 'footprint' && <Section className="ad-ledger-palette ad-pvr" eyebrow={history.data ? `Saved runs · ${history.data.asOf}` : 'Saved runs'} title="How each strategy traded this stock: research vs paper">
       {history.error ? <Callout tone="error">{history.error}</Callout> : !history.data ? <Loading/> : <SortTable caption="footprint" rows={footprint} rowKey={r => r.strategy} columns={[
-        {key: 'strategy', title: 'Strategy', render: v => <Link className="ad-link" href={stockHref(resolved, runIdFor(history.data.asOf, v))}><span className="ad-strat"><i style={{background: STRATEGY_HUES[v - 1]}}/>{strategyName(v)}</span></Link>},
+        {key: 'strategy', title: 'Strategy', render: v => <Link className="ad-link" href={withBook(stockHref(resolved, runIdFor(history.data.asOf, v)), book)}><span className="ad-strat"><i style={{background: STRATEGY_HUES[v - 1]}}/>{strategyName(v)}</span></Link>},
         {key: 'closed', title: 'Closed', align: 'right', render: v => fmt(v, 0)}, {key: 'winRate', title: 'Win', align: 'right', render: v => pct(v)},
         {key: 'mean', title: 'Mean', align: 'right', render: ret}, {key: 'best', title: 'Best', align: 'right', render: ret}, {key: 'worst', title: 'Worst', align: 'right', render: ret},
         {key: 'matched', title: 'Matched', render: (v, r) => (v ? <Tag tone="good">{r.held ? 'held' : 'fresh'}</Tag> : '—')},
@@ -150,7 +151,7 @@ export default function StockDetail({route, refreshKey}) {
         {key: 'pUnrealized', title: 'Unrealized ₹', align: 'right', render: v => <span className={`ad-${tone(v)}`}>{signedInr(v)}</span>},
         {key: 'pNet', title: 'Net of charges ₹', align: 'right', render: v => <span className={`ad-${tone(v)}`}>{signedInr(v)}</span>},
       ]}/>}
-      <p className="ad-muted ad-fine">Closed / Win / Mean / Best / Worst are the saved research run ({history.data?.asOf ?? '—'}, gross % per closed trade, costs excluded). “Paper” columns are this stock’s real {book} record for the same strategy and are never blended with research. Paper win and mean need at least one closed paper trade; unrealized is open, not closed.</p>
+      <p className="ad-muted ad-fine">Closed / Win / Mean / Best / Worst are the saved research run ({history.data?.asOf ?? '—'}, gross % per closed trade, costs excluded). “Paper” columns are this stock’s real {bookLabel} record for the same strategy and are never blended with research. Paper win and mean need at least one closed paper trade; unrealized is open, not closed.</p>
     </Section>}
     <Section className="ad-stubbed" eyebrow="Not connected" title="Fundamentals, corporate events and news">
       <p className="ad-muted">Market cap, earnings and ex-dividend dates, and news are not available: the dashboard has no data source for them, so nothing is shown rather than made up.</p>

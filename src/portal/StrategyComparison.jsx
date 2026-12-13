@@ -1,6 +1,6 @@
 import {useMemo, useState} from 'react';
 import {Link, runIdFor, stockHref} from './router';
-import {bookFromSearch} from './book';
+import {TOP_PICKS_BOOK, TOP_PICKS_LABEL, bookFromSearch, withBook} from './book';
 import {useAllPages, useStatic} from './data';
 import {fmt, pct, strategyName, STRATEGY_HUES, ticker} from './format';
 import {Blank, Callout, Loading, Section} from './ui';
@@ -58,7 +58,7 @@ export default function StrategyComparison({overview, refreshKey = 0}) {
   const years = [...new Set(chosen.flatMap(s => s.yearly.map(y => y.period)))].sort().slice(-12);
   return <div className="ad-screen">
     <div className="ad-hero compact"><div><span className="ad-eyebrow">Strategy comparison</span><h1>Side by side</h1>
-      <p>Choose two to four strategies. Saved-run figures are gross closed-trade statistics from the {asOf} export; live paper figures come from the {book} ledger. Research figures are survivorship-biased (present-day universe). They sit side by side and are never blended or ranked together.</p></div></div>
+      <p>Choose two to four strategies. Saved-run figures are gross closed-trade statistics from the {asOf} export; live paper figures come from the {book === TOP_PICKS_BOOK ? TOP_PICKS_LABEL : `${book} ledger`}. Research figures are survivorship-biased (present-day universe). They sit side by side and are never blended or ranked together.</p></div></div>
     <div className="ad-chooser" role="group" aria-label="Strategies to compare">{[1, 2, 3, 4, 5, 6, 7].map(id => <button key={id} aria-pressed={ids.includes(id)} className={ids.includes(id) ? 'on' : ''} style={{'--ad-accent': STRATEGY_HUES[id - 1]}} onClick={() => toggle(id)}>
       <i/>{strategyName(id)}</button>)}</div>
     <div className="ad-ranges" role="group" aria-label="Strategies in the paper comparison">
@@ -76,7 +76,7 @@ export default function StrategyComparison({overview, refreshKey = 0}) {
           const best = better === null ? null : Math.max(...vals.filter(Number.isFinite));
           return <tr key={label}><th scope="row">{label}</th>{vals.map((v, i) => <td key={chosen[i].id} className={`r num ${best !== null && v === best ? 'ad-best' : ''}`}>{format(v)}</td>)}</tr>;
         })}
-          <tr><th scope="row">Run</th>{chosen.map(s => <td key={s.id} className="r"><Link className="ad-link" href={`/strategy-tester?strategy=${s.id}&source=hist`}>{runIdFor(asOf, s.id)}</Link></td>)}</tr>
+          <tr><th scope="row">Run</th>{chosen.map(s => <td key={s.id} className="r"><Link className="ad-link" href={withBook(`/strategy-tester?strategy=${s.id}&source=hist`, book)}>{runIdFor(asOf, s.id)}</Link></td>)}</tr>
         </tbody>
       </table></div>
       <p className="ad-muted ad-fine">Highlighted cells are the highest value in that row. No ranking is implied: these runs were not jointly tested and costs are excluded.</p>
@@ -97,7 +97,7 @@ export default function StrategyComparison({overview, refreshKey = 0}) {
         <p className="ad-muted ad-fine">Diagonal: names matched by that strategy. Off-diagonal: names matched by both.</p>
       </Section>
       <Section eyebrow={`Research scan · matched on ${asOf}`} title="Shared names (research scan)">
-        {all.intersection.length ? <ul className="ad-chips">{all.intersection.map(s => <li key={s}><Link className="ad-sym" href={stockHref(s, runIdFor(asOf, chosen[0].id))}>{ticker(s)}</Link></li>)}</ul>
+        {all.intersection.length ? <ul className="ad-chips">{all.intersection.map(s => <li key={s}><Link className="ad-sym" href={withBook(stockHref(s, runIdFor(asOf, chosen[0].id)), book)}>{ticker(s)}</Link></li>)}</ul>
           : <Blank title="No name matched every selected strategy" text="Exclusive names per strategy are listed below."/>}
         <h3 className="ad-sub">Exclusive</h3>
         <ul className="ad-excl">{chosen.map((s, i) => { const others = new Set(sets.filter((_, j) => j !== i).flat()); const own = sets[i].filter(x => !others.has(x));
