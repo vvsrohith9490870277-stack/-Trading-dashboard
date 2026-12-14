@@ -71,6 +71,13 @@ TOTAL_ROW_CAP = 400000
 # Rows per INSERT statement (multi-row VALUES): fewer round-trips
 # than one statement per row, same rows written.
 BATCH_ROWS = 200
+# Rows fetched per source query. The first live run (2026-12-14)
+# was killed at the 350 MB job RSS cap (peak 378 MB): whole tables
+# (up to the 150k/160k caps) were loaded as one JSON response, then
+# duplicated into one giant statement list before a single batch.
+# Paging reads and writing each page before fetching the next keeps
+# peak memory at one page, independent of table size.
+READ_CHUNK_ROWS = 5000
 
 TARGET_URL_ENV = 'TURSO_SYNC_TARGET_URL'
 TARGET_TOKEN_ENV = 'TURSO_SYNC_TARGET_AUTH_TOKEN'
@@ -467,21 +474,27 @@ class WriteOnlyStore:
 
 # -- core -----------------------------------------------------------------
 
-def _read_sql(entry, bound):
-    """The SELECT for one planned table: window (or whole-table for
-    'small'), fetching cap+1 rows so a cap hit is visible."""
+def _read_sql(entry, bound, limit, offset=0):
+    """One page of the SELECT for a planned table: window (or
+    whole-table for 'small'), at most `limit` rows from `offset`.
+    The caller pages until a short page or cap+1 rows fetched, so
+    a cap hit stays visible without loading the whole table.
+    ORDER BY the window column keeps pages stable for the static
+    part of the window; rows changing mid-run may repeat or slip
+    a page, which the idempotent upsert plus tomorrow's 3-day
+    window self-heals."""
     table = entry['table']
-    cap = entry['cap']
     if entry['mode'] == 'small':
-        return ('SELECT * FROM %s LIMIT ?' % table, (cap + 1,))
+        return ('SELECT * FROM %s LIMIT ? OFFSET ?' % table,
+                (limit, offset))
     where = '%s >= ?' % entry['col']
     args = [bound]
     if entry.get('extra_or'):
         where += ' OR (%s)' % entry['extra_or']
         args += [bound] * entry['extra_or'].count('?')
-    return ('SELECT * FROM %s WHERE %s ORDER BY %s LIMIT ?'
+    return ('SELECT * FROM %s WHERE %s ORDER BY %s LIMIT ? OFFSET ?'
             % (table, where, entry['col']),
-            tuple(args + [cap + 1]))
+            tuple(args + [limit, offset]))
 
 
 def _upsert_sql(table, columns):
@@ -522,7 +535,8 @@ def discover_source_tables(source):
 
 
 def sync_target(source, target, now, window_days=WINDOW_DAYS,
-                dry_run=True, total_cap=TOTAL_ROW_CAP):
+                dry_run=True, total_cap=TOTAL_ROW_CAP,
+                read_chunk=READ_CHUNK_ROWS):
     """Mirror the window from `source` into one `target`
     (a WriteOnlyStore). Returns the per-target report dict. Never
     raises for a single table: a failed table is recorded and the
@@ -561,58 +575,82 @@ def sync_target(source, target, now, window_days=WINDOW_DAYS,
             continue
         bound = (date_bound if entry.get('bound') == 'date'
                  else ts_bound)
-        sql, args = _read_sql(entry, bound)
-        try:
-            rows = source.query(sql, args)
-        except Exception as ex:  # noqa: BLE001 - per-table, continue
-            tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
-                             'reason': 'read failed: %s'
-                             % type(ex).__name__}
-            failed.append(table)
-            continue
         cap = entry['cap']
-        fetched = len(rows)
-        hit_cap = fetched > cap
-        rows = rows[:cap]
-        # Fetched cap+1 at most, so a cap hit means at least one row
-        # beyond the cap (the true total is unknown).
-        skipped = (fetched - cap) if hit_cap else 0
+        fetched = 0          # rows read, at most cap+1
+        wrote = 0            # rows actually written (live)
+        would = 0            # rows that would write (dry-run)
+        skipped = 0
+        hit_cap = False
+        read_error = None
+        write_error = None
+        offset = 0
+        while fetched <= cap:
+            remaining = total_cap - written_total - would - wrote
+            if remaining <= 0:
+                total_cap_hit = True
+                break
+            # Never fetch past cap+1 (cap detection) or past what
+            # the total cap could still accept (+1 to see the hit).
+            limit = min(read_chunk, cap + 1 - fetched,
+                        remaining + 1)
+            sql, args = _read_sql(entry, bound, limit, offset)
+            try:
+                rows = source.query(sql, args)
+            except Exception as ex:  # noqa: BLE001 - per-table
+                read_error = type(ex).__name__
+                break
+            if not rows:
+                break
+            offset += len(rows)
+            fetched += len(rows)
+            if fetched > cap:
+                hit_cap = True
+                skipped += fetched - cap
+                rows = rows[:len(rows) - (fetched - cap)]
+            statements, n = _chunked_upserts(table, rows, remaining)
+            skipped += len(rows) - n  # truncated by the total cap
+            if statements and not dry_run:
+                try:
+                    target.batch(statements)
+                    wrote += n
+                except Exception as ex:  # noqa: BLE001
+                    write_error = type(ex).__name__
+                    break
+            elif dry_run:
+                would += n
+            if len(rows) < limit and not hit_cap:
+                break  # short page: table exhausted
+            if n < len(rows):
+                total_cap_hit = True
+                break
         if hit_cap:
             capped.append(table)
-        remaining = total_cap - written_total
-        if remaining <= 0:
-            total_cap_hit = True
-            tables[table] = {'read': fetched, 'written': 0,
-                             'skipped': len(rows) + skipped,
-                             'reason': 'total cap reached'}
-            continue
-        statements, n = _chunked_upserts(table, rows, remaining)
-        skipped += len(rows) - n  # truncated by the total cap
-        wrote = 0
-        write_error = None
-        if statements and not dry_run:
-            try:
-                target.batch(statements)
-                wrote = n
-            except Exception as ex:  # noqa: BLE001 - per-table
-                write_error = type(ex).__name__
-        if write_error is not None:
-            tables[table] = {'read': fetched, 'written': 0,
-                             'skipped': len(rows) + skipped,
-                             'reason': 'write failed: %s' % write_error}
+        if read_error is not None and fetched == 0:
+            tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
+                             'reason': 'read failed: %s' % read_error}
             failed.append(table)
             continue
-        if len(rows) > n:  # truncated by the total cap
-            total_cap_hit = True
-        # Dry-run counts what WOULD be written against the same
-        # total cap, so a dry-run reports a total-cap hit too.
-        written_total += n if dry_run else wrote
+        if write_error is not None or read_error is not None:
+            # Pages already written stay written (idempotent; the
+            # next evening re-copies the window). Report the truth.
+            kind = 'write' if write_error else 'read'
+            tables[table] = {
+                'read': fetched, 'written': wrote,
+                'skipped': skipped + (would if dry_run else 0),
+                'capped': hit_cap,
+                'would_write': would if dry_run else 0,
+                'reason': '%s failed: %s'
+                          % (kind, write_error or read_error)}
+            failed.append(table)
+            written_total += would if dry_run else wrote
+            continue
+        written_total += would if dry_run else wrote
         tables[table] = {
             'read': fetched,
             'written': wrote,
             'skipped': skipped,
             'capped': hit_cap,
-            'would_write': n if dry_run else 0}
+            'would_write': would if dry_run else 0}
     for table in sorted(source_tables - set(PLAN)):
         tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
                          'reason': 'not in table plan -- add an'

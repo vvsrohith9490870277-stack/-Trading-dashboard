@@ -346,6 +346,49 @@ class SyncTest(unittest.TestCase):
         self.assertTrue(rep['total_cap_hit'])
         self.assertLessEqual(rep['written'], 3)
 
+    # -- memory: paged reads (2026-12-14 first live run) -------------
+    def _seed_pnl_days(self, n):
+        self.src_conn.executemany(
+            'INSERT INTO paper_pnl(namespace,day,as_of,report_json)'
+            ' VALUES(?,?,?,?)',
+            [('paper_v2', '2026-12-%02d' % (8 + i % 4),
+              '2026-12-11T18:%02d:00' % i, '{}') for i in range(n)])
+        self.src_conn.commit()
+
+    def test_reads_are_paged_and_written_page_by_page(self):
+        # Regression: the first live sync loaded whole tables (up
+        # to 150k rows) plus one giant statement list and was
+        # killed at the 350 MB job RSS cap. No source query may
+        # ask for more than one page, and every row still lands.
+        self._seed_pnl_days(4)
+        limits = []
+        real_query = self.source.query
+        def spy(sql, args=()):
+            if 'paper_pnl' in sql:
+                limits.append(args[-2])  # LIMIT ? OFFSET ?
+            return real_query(sql, args)
+        self.source.query = spy
+        rep = dds.sync_target(self.source, dds.WriteOnlyStore(
+            self.target), NOW, dry_run=False, read_chunk=2)
+        self.assertEqual(rep['tables']['paper_pnl']['written'], 4)
+        self.assertEqual(len(self._tgt_rows('paper_pnl')), 4)
+        self.assertTrue(limits)
+        self.assertLessEqual(max(limits), 2)
+        self.assertGreaterEqual(len(limits), 2)  # actually paged
+        self.assertGreaterEqual(self.target.batches, 2)
+
+    def test_cap_hit_detected_across_pages(self):
+        self._seed_pnl_days(4)
+        with mock.patch.dict(dds.PLAN['paper_pnl'], {'cap': 3}):
+            rep = dds.sync_target(self.source, dds.WriteOnlyStore(
+                self.target), NOW, dry_run=False, read_chunk=2)
+        t = rep['tables']['paper_pnl']
+        self.assertTrue(t['capped'])
+        self.assertEqual(t['written'], 3)
+        self.assertEqual(t['read'], 4)  # cap+1, no more
+        self.assertIn('paper_pnl', rep['capped'])
+        self.assertEqual(rep['status'], 'partial')
+
     def test_raised_caps_cover_measured_3day_volume(self):
         # Measured 3-day window counts, 9-11 Dec 2026 catch-up
         # dry-run (total 184,771). The old caps were below real
