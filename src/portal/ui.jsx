@@ -1,4 +1,4 @@
-import {useMemo, useState} from 'react';
+import {Fragment, useMemo, useState} from 'react';
 import {ArrowDown, ArrowUp, ChevronLeft, ChevronRight, CircleAlert, Inbox} from 'lucide-react';
 
 export function Section({eyebrow, title, actions, children, className = '', id}) {
@@ -50,7 +50,7 @@ function compare(a, b) {
 }
 
 // Sortable, paginated table. `columns`: [{key, title, render?, align?, sortValue?}].
-export function SortTable({rows = [], columns, pageSize = 12, empty, caption, rowKey = (r, i) => r.id ?? `${r.symbol ?? ''}-${r.strategy ?? ''}-${i}`, filter, onRowClick, selectedKey}) {
+export function SortTable({rows = [], columns, pageSize = 12, empty, caption, rowKey = (r, i) => r.id ?? `${r.symbol ?? ''}-${r.strategy ?? ''}-${i}`, filter, onRowClick, selectedKey, expandedKey, renderExpanded}) {
   const [sort, setSort] = useState({key: null, dir: 1});
   const [page, setPage] = useState(1);
   const [q, setQ] = useState('');
@@ -72,9 +72,12 @@ export function SortTable({rows = [], columns, pageSize = 12, empty, caption, ro
       <thead><tr>{columns.map(c => <th key={c.key} scope="col" className={c.align === 'right' ? 'r' : ''} aria-sort={sort.key === c.key ? (sort.dir > 0 ? 'ascending' : 'descending') : 'none'}>
         <button onClick={() => setSort(s => ({key: c.key, dir: s.key === c.key ? -s.dir : 1}))}>{c.title}{sort.key === c.key && (sort.dir > 0 ? <ArrowUp size={11}/> : <ArrowDown size={11}/>)}</button>
       </th>)}</tr></thead>
-      <tbody>{visible.map((r, i) => <tr key={rowKey(r, i)} className={onRowClick ? `ad-clickable ${selectedKey !== undefined && selectedKey === rowKey(r, i) ? 'on' : ''}` : undefined}
-        tabIndex={onRowClick ? 0 : undefined} onClick={onRowClick ? () => onRowClick(r, rowKey(r, i)) : undefined}
-        onKeyDown={onRowClick ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onRowClick(r, rowKey(r, i)); } } : undefined}>{columns.map(c => <td key={c.key} className={c.align === 'right' ? 'r num' : ''}>{c.render ? c.render(r[c.key], r) : (r[c.key] ?? '—')}</td>)}</tr>)}</tbody>
+      <tbody>{visible.map((r, i) => { const k = rowKey(r, i); const expandable = Boolean(renderExpanded); const expanded = expandable && expandedKey === k;
+        return <Fragment key={k}><tr className={onRowClick ? `ad-clickable${expandable ? ' ad-expandable' : ''} ${selectedKey !== undefined && selectedKey === k ? 'on' : ''}` : undefined}
+        tabIndex={onRowClick ? 0 : undefined} aria-expanded={expandable ? expanded : undefined}
+        onClick={onRowClick ? () => onRowClick(r, k) : undefined}
+        onKeyDown={onRowClick ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onRowClick(r, k); } } : undefined}>{columns.map(c => <td key={c.key} className={c.align === 'right' ? 'r num' : ''}>{c.render ? c.render(r[c.key], r) : (r[c.key] ?? '—')}</td>)}</tr>
+        {expanded && <tr className="ad-expand-row"><td colSpan={columns.length}>{renderExpanded(r)}</td></tr>}</Fragment>; })}</tbody>
     </table></div> : <Blank {...(empty ?? {})}/>}
     {pages > 1 && <div className="ad-pager">
       <button aria-label="Previous page" disabled={current <= 1} onClick={() => setPage(current - 1)}><ChevronLeft size={14}/></button>

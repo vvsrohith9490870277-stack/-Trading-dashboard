@@ -6,13 +6,13 @@ const cache=new Map(),clients=new Map();
 export const CACHE_OK='public, s-maxage=60, stale-while-revalidate=300';
 // Turso read budget (fix/dashboard-read-burn): views whose underlying data
 // changes at most once a day (morning scan, EOD analytics, top-pick
-// tracking, 14-day results) may be served from this in-memory cache and
+// tracking, 14-day results, one clicked EOD breakdown day) may be served from this in-memory cache and
 // the CDN for 10 minutes; top picks and symbol history for 5 minutes.
 // Live views (overview, positions, fills, signals, runs, quotes, ledger)
 // keep the 20-second in-memory TTL and 60-second CDN TTL. An explicit
 // refresh=1 always bypasses the in-memory cache, so a manual Refresh
 // still forces a fresh read.
-export const VIEW_TTL_MS={scan:600000,analytics:600000,qualifiers:600000,prefilter:600000,toppicks:300000,'toppicks-performance':600000,'results-2week':600000,history:300000,'history-batch':300000};
+export const VIEW_TTL_MS={scan:600000,analytics:600000,qualifiers:600000,prefilter:600000,toppicks:300000,'toppicks-performance':600000,'results-2week':600000,'eod-breakdown':600000,history:300000,'history-batch':300000};
 export const DEFAULT_TTL_MS=20000;
 export function resetDashboardCache(){cache.clear();}
 export function createHandler(reader=readDashboard){return async function handler(req,res){

@@ -107,6 +107,28 @@ export function useAllPages(params, refreshKey = 0, enabled = true) {
   return state;
 }
 
+// EOD breakdown (Part 2): fetched only when a day row is clicked, never on
+// initial Performance load, and never with refresh=1. Successful responses
+// are cached in memory for 10 minutes (matching the API TTL); failures and
+// unavailable days are never cached, so the next click retries.
+const eodBreakdownCache = new Map();
+export const EOD_BREAKDOWN_TTL_MS = 600000;
+export function clearEodBreakdownCache() { eodBreakdownCache.clear(); }
+export async function fetchEodBreakdown({day, book, signal} = {}) {
+  const key = `${book ?? ACTIVE_BOOK}|${day ?? 'days'}`;
+  const hit = eodBreakdownCache.get(key);
+  if (hit && Date.now() - hit.at < EOD_BREAKDOWN_TTL_MS) return hit.data;
+  const params = new URLSearchParams({view: 'eod-breakdown'});
+  if (day) params.set('day', day);
+  if (book && book !== ACTIVE_BOOK) params.set('book', book);
+  const r = await fetch('/api/dashboard?' + params, {signal});
+  const d = await r.json();
+  if (!r.ok || d.available === false || d.error)
+    throw new Error(d.error?.message ?? d.message ?? 'This breakdown is unavailable.');
+  eodBreakdownCache.set(key, {at: Date.now(), data: d});
+  return d;
+}
+
 export const paiseToInr = v => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v) / 100);
 
 // Candidate saved-research file names for a symbol typed in a URL (CUPID -> CUPID-EQ).

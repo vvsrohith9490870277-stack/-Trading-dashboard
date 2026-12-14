@@ -394,3 +394,13 @@
   .ad-book-switch a{min-height:44px;padding:0 12px}
   .ad-book-banner{white-space:normal;padding:10px 14px 0}
 }
+
+/* EOD breakdown (Part 2): expanded day row and its panel. The stock table
+   scrolls inside .ad-table-scroll on a phone; nothing has a fixed width. */
+.ad-table tr.ad-expandable td{height:44px}
+.ad-expand-row>td{white-space:normal;background:var(--ad-surface-2,#f7f8fa);padding:14px}
+.ad-eod-breakdown{display:grid;gap:12px;min-width:0}
+.ad-eod-tags{margin:0}
+.ad-eod-strategy{display:grid;gap:8px;min-width:0}
+.ad-eod-strategy-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px}
+.ad-eod-breakdown .ad-table-scroll{overflow-x:auto}
