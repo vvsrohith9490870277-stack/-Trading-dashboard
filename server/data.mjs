@@ -1,6 +1,7 @@
 import {ACTIVE_BOOK,ARCHIVE_BOOK,TOP_PICKS_BOOK,isBook} from './books.mjs';
 import {cappedLedger,PUBLIC_LABELS} from './capped-ledger.mjs';
 import {readAutomation} from './automation-read.mjs';
+import {readEodBreakdown} from './eod-breakdown.mjs';
 import {DEMO_NAMESPACE,DEMO_SELECT} from './demo-read.mjs';
 import {createClient} from '@libsql/client/web';
 import {loadExitInputs,planFor,pauseStates,pauseFor,entryPlan,entryCosts,entrySignals,positionMoney} from './exit-plan.mjs';
@@ -24,7 +25,7 @@ export function positionView(row,now=Date.now()){
 }
 export function publicRows(rows){return rows.map(row=>{const r={...row};if('reason' in r){const known=['trail_gap','trail_touch','pending_exit_carry','daily_entry:beta_momentum_v1','blocked_prefilter_missing_active_pass','daily_entry','observed_LTP_below_close_highwater_stop','market_closed_or_unverified','provider_quote_error','nonpositive_or_missing_price','missing_exchange_timestamp','stale_or_future_quote','quote_outside_verified_session','fresh','unverified_or_closed_session_candle','invalid_Fyers_OHLC','nonpositive_nonfinite_or_inconsistent_OHLC'];r.reason=known.includes(r.reason)||/^daily_entry:[A-Za-z0-9_.-]{1,60}$/.test(r.reason)?r.reason:/^daily_exit:\d{4}-\d{2}-\d{2}T[0-9:.+Z-]{8,40}$/.test(r.reason)?r.reason:'recorded_event';}if('status' in r&&!['blocked_prefilter','pending','filled','ignored_state','ignored_stale_position','ignored_same_bar','shadow_closed','expired','closed','ok','partial','failed','success','noop'].includes(r.status))r.status='recorded';if('kind' in r&&!['monitor','scan','bootstrap','probe','init','pnl','status'].includes(r.kind))r.kind='engine_run';if('source' in r)r.source=r.source==='FYERS_QUOTES'?'FYERS_QUOTES':'market_data';return r;});}
 export function parseOptions(query={}){
- const view=query.view??'overview';if(!['overview','fills','positions','signals','runs','quotes','history','history-batch','demo','analytics','scan','qualifiers','prefilter','insights',...LEDGER_VIEWS].includes(view))throw new Error('BAD_REQUEST');
+ const view=query.view??'overview';if(!['overview','fills','positions','signals','runs','quotes','history','history-batch','demo','analytics','scan','qualifiers','prefilter','insights','eod-breakdown',...LEDGER_VIEWS].includes(view))throw new Error('BAD_REQUEST');
  const integer=(v,def,max)=>{const n=v===undefined?def:Number(v);if(!Number.isInteger(n)||n<1||n>max)throw new Error('BAD_REQUEST');return n;};
  const page=integer(query.page,1,10000),limit=integer(query.limit,view==='insights'?200:25,view==='insights'?200:100);
  const strategy=query.strategy===undefined||query.strategy===''?null:integer(query.strategy,1,7);
@@ -39,7 +40,7 @@ export function parseOptions(query={}){
  if(['scan','analytics','qualifiers'].includes(view)&&scope!=='all'||['scan','analytics','prefilter'].includes(view)&&strategy!==null)throw new Error('BAD_REQUEST');
  if(view==='qualifiers'&&strategy===null)throw new Error('BAD_REQUEST');
  const q=query.q;if(q!==undefined&&(!['qualifiers','prefilter'].includes(view)||typeof q!=='string'||q.length>60||!/^[A-Za-z0-9&_. -]*$/.test(q)))throw new Error('BAD_REQUEST');
- const allowed=new Set(['q','view','page','limit','strategy','scope','symbol','symbols','refresh','status','kind','accepted','book','bar_date']);if(Object.keys(query).some(k=>!allowed.has(k)))throw new Error('BAD_REQUEST');
+ const allowed=new Set(['q','view','page','limit','strategy','scope','symbol','symbols','refresh','status','kind','accepted','book','bar_date','day']);if(Object.keys(query).some(k=>!allowed.has(k)))throw new Error('BAD_REQUEST');
  // Top picks only: an optional bar date, validated YYYY-MM-DD. Any other
  // view, or a malformed date, is rejected at the boundary (values are
  // bound, never interpolated, in the view itself).
@@ -51,8 +52,32 @@ export function parseOptions(query={}){
  if(kind!==undefined&&(view!=='runs'||!RUN_KINDS.includes(kind)))throw new Error('BAD_REQUEST');
  if(accepted!==undefined&&(view!=='quotes'||!['0','1'].includes(accepted)))throw new Error('BAD_REQUEST');
  if(LEDGER_VIEWS.includes(view)&&strategy!==null&&!STRATEGY_VIEWS.includes(view))throw new Error('BAD_REQUEST');
- const book=query.book;if(book!==undefined&&!isBook(book))throw new Error('BAD_REQUEST');
- return {view,page,limit,strategy,scope,book:book??ACTIVE_BOOK,...(q?{q}:{}),...(symbol?{symbol}:{}),...(symbols?{symbols}:{}),...(status?{status}:{}),...(kind?{kind}:{}),...(accepted?{accepted:Number(accepted)}:{}),...(refresh==='1'?{forceRefresh:true}:{}),...(barDate?{bar_date:barDate}:{})};
+ // EOD breakdown (Part 2): one stored day, Live or Top Picks only. The
+ // archive book is rejected here; `live` is an alias normalised to the
+ // active book before the cache key is built. The validated date rides as
+ // eod_day so it cannot clash with the dispatcher's own `day`.
+ let eodDay;
+ if(view==='eod-breakdown'){
+  if(page!==1||limit!==25||strategy!==null||scope!=='all')throw new Error('BAD_REQUEST');
+  if(query.day!==undefined){
+   if(typeof query.day!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(query.day))throw new Error('BAD_REQUEST');
+   const parsed=new Date(query.day+'T00:00:00Z');
+   if(Number.isNaN(parsed.getTime())||parsed.toISOString().slice(0,10)!==query.day)throw new Error('BAD_REQUEST');
+   if(query.day<'2026-11-01'||query.day>istDay())throw new Error('BAD_REQUEST');
+   eodDay=query.day;
+  }
+ }else if(query.day!==undefined)throw new Error('BAD_REQUEST');
+ const rawBook=query.book;let book;
+ if(view==='eod-breakdown'){
+  if(rawBook===undefined||rawBook==='live'||rawBook===ACTIVE_BOOK)book=ACTIVE_BOOK;
+  else if(rawBook===TOP_PICKS_BOOK)book=TOP_PICKS_BOOK;
+  else throw new Error('BAD_REQUEST');
+  if(book===ACTIVE_BOOK&&eodDay===undefined)throw new Error('BAD_REQUEST');
+ }else{
+  if(rawBook!==undefined&&!isBook(rawBook))throw new Error('BAD_REQUEST');
+  book=rawBook??ACTIVE_BOOK;
+ }
+ return {view,page,limit,strategy,scope,book,...(eodDay?{eod_day:eodDay}:{}),...(q?{q}:{}),...(symbol?{symbol}:{}),...(symbols?{symbols}:{}),...(status?{status}:{}),...(kind?{kind}:{}),...(accepted?{accepted:Number(accepted)}:{}),...(refresh==='1'?{forceRefresh:true}:{}),...(barDate?{bar_date:barDate}:{})};
 }
 let client;
 export function readConfig(env=process.env){
@@ -138,6 +163,7 @@ export async function readDashboard(options,execute,now=new Date()){
  // no filtered-subset twin, so top_picks mode returns unavailable with
  // zero Turso reads instead of full paper_v2 figures. available:false
  // makes api/dashboard.js answer Cache-Control: no-store.
+ if(options.view==='eod-breakdown'){try{return await readEodBreakdown(options,select,now);}catch(error){const e=String(error?.message)==='PRECISION_UNAVAILABLE'?{code:'PRECISION_UNAVAILABLE',message:'Money values exceed safe integer precision; breakdown unavailable.'}:publicError(error);return {readAt:now.toISOString(),namespace:ACTIVE_BOOK,book,isArchive:false,...fb,available:false,error:e};}}
  if(options.view==='analytics'&&filtered)return {ok:true,available:false,book:TOP_PICKS_BOOK,namespace:ACTIVE_BOOK,filteredBook:TOP_PICKS_BOOK,isArchive:false,reason:'not_applicable_filtered_book',message:'Net-of-cost book and EOD snapshots apply to the full paper_v2 ledger only, not the Top Picks filtered subset.'};
  if(['analytics','scan','qualifiers','prefilter'].includes(options.view)){try{return await readAutomation({...options,day,book:nsBook},select,now);}catch(error){const e=publicError(error);return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,available:false,error:e};}}
  if(options.view==='demo'){if(options.strategy!==null)throw new Error('BAD_REQUEST');const rows=await select(DEMO_SELECT,[DEMO_NAMESPACE]);return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,demoNamespace:DEMO_NAMESPACE,excludedFromPerformance:true,rows};}
