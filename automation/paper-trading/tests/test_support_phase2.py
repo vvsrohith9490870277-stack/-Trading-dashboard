@@ -317,6 +317,111 @@ class VercelProbeTests(unittest.TestCase):
                     detectors=[sa._ops_detector_vercel_dashboard])
             self.assertEqual(third['resolved'], 0)
 
+    def _ops_db(self):
+        db = sa.SupportStore(':memory:')
+        sa.init(db, include_extended=True)
+        self.addCleanup(db.close)
+        return db
+
+    def _latest_status(self, db):
+        rows = db.query(
+            'SELECT finding_id, detector, status, status_seq'
+            ' FROM support_findings WHERE namespace=?'
+            ' AND session_day=? ORDER BY finding_id, status_seq',
+            (NS, DAY))
+        latest = {}
+        for r in rows:
+            latest[r['finding_id']] = r
+        return {r['detector']: r['status'] for r in latest.values()}
+
+    def _pass(self, db, now, probe, env=None):
+        with unittest.mock.patch.dict(
+                os.environ, env if env is not None
+                else {'DASHBOARD_URL': URL}, clear=env == {}):
+            with unittest.mock.patch.object(
+                    sa, '_probe_dashboard_view', probe):
+                return sa.run_ops_pass(
+                    db, NS, {}, CONFIG, now=now,
+                    detectors=[sa._ops_detector_vercel_dashboard])
+
+    def test_vercel_alert_not_resolved_after_close(self):
+        db = self._ops_db()
+        down = FakeProbe(outcomes={
+            'overview': (503, {'error': {'code': 'X'}}, None),
+            'positions': _probe_ok(
+                'positions', '2026-11-23T15:09:00+05:30')})
+        first = self._pass(
+            db, datetime(2026, 11, 23, 15, 10, tzinfo=IST), down)
+        self.assertEqual(first['created'], 1)
+        # 15:41 probes only the toppicks views; overview not probed.
+        healthy = FakeProbe(read_at='2026-11-23T15:40:00+05:30')
+        second = self._pass(
+            db, datetime(2026, 11, 23, 15, 41, tzinfo=IST), healthy)
+        self.assertEqual(
+            [v for _, v in healthy.calls],
+            ['toppicks', 'toppicks-performance'])
+        self.assertEqual(second['resolved'], 0)
+        self.assertEqual(self._latest_status(db),
+                         {'vercel_dashboard_health': 'OPEN'})
+        # After all windows: nothing probed, still open.
+        third = self._pass(db, MONDAY_1755, FakeProbe())
+        self.assertEqual(third['resolved'], 0)
+        self.assertEqual(self._latest_status(db),
+                         {'vercel_dashboard_health': 'OPEN'})
+
+    def test_vercel_toppicks_alert_not_resolved_when_window_already_probed(self):
+        db = self._ops_db()
+        down = FakeProbe(outcomes={
+            'toppicks': (503, {'error': {'code': 'X'}}, None),
+            'toppicks-performance': _probe_ok(
+                'toppicks-performance',
+                '2026-11-23T08:49:00+05:30')})
+        first = self._pass(db, MONDAY_0850, down)
+        self.assertEqual(first['created'], 1)
+        # Same window: no re-probe, alert must stay open.
+        again = FakeProbe(read_at='2026-11-23T08:54:00+05:30')
+        second = self._pass(
+            db, datetime(2026, 11, 23, 8, 55, tzinfo=IST), again)
+        self.assertEqual(again.calls, [])
+        self.assertEqual(second['resolved'], 0)
+        self.assertEqual(self._latest_status(db),
+                         {'vercel_dashboard_health': 'OPEN'})
+        # After the window ends (before market open): still open.
+        third = self._pass(
+            db, datetime(2026, 11, 23, 9, 5, tzinfo=IST), FakeProbe())
+        self.assertEqual(third['resolved'], 0)
+        self.assertEqual(self._latest_status(db),
+                         {'vercel_dashboard_health': 'OPEN'})
+
+    def test_vercel_alert_resolves_after_real_healthy_probe(self):
+        db = self._ops_db()
+        down = FakeProbe(outcomes={
+            'toppicks': (503, {'error': {'code': 'X'}}, None),
+            'toppicks-performance': _probe_ok(
+                'toppicks-performance',
+                '2026-11-23T08:49:00+05:30')})
+        self.assertEqual(self._pass(db, MONDAY_0850, down)['created'], 1)
+        # Afternoon toppicks window probes toppicks healthy: resolves.
+        healthy = FakeProbe(read_at='2026-11-23T15:35:00+05:30')
+        second = self._pass(
+            db, datetime(2026, 11, 23, 15, 36, tzinfo=IST), healthy)
+        self.assertIn('toppicks', [v for _, v in healthy.calls])
+        self.assertEqual(second['resolved'], 1)
+        self.assertEqual(self._latest_status(db),
+                         {'vercel_dashboard_health': 'RESOLVED'})
+
+    def test_vercel_alert_unchanged_when_dashboard_url_unset(self):
+        db = self._ops_db()
+        down = FakeProbe(outcomes={
+            'overview': (503, {'error': {'code': 'X'}}, None),
+            'positions': _probe_ok('positions')})
+        self.assertEqual(self._pass(db, MONDAY, down)['created'], 1)
+        second = self._pass(
+            db, MONDAY + timedelta(minutes=15), FakeProbe(), env={})
+        self.assertEqual(second['resolved'], 0)
+        self.assertEqual(self._latest_status(db),
+                         {'vercel_dashboard_health': 'OPEN'})
+
 
 class MemDB:
     """Minimal query/batch store over an in-memory sqlite DB."""
