@@ -36,11 +36,15 @@ export const industryOf=symbol=>instruments[symbol]?.industry??null;
 export const TOP_PICK_SIGNAL_IDS="SELECT signal_id FROM paper_top_picks WHERE namespace=? AND state='FINAL' AND rank=1 AND signal_id IS NOT NULL";
 // Signals: a BUY is kept when its own id is a FINAL rank-1 pick; an exit
 // SELL has its own id, so it is kept when the position it exits came from
-// a FINAL rank-1 pick — the latest BUY fill before the SELL's own fill
-// (filled exit, same pairing as topPickFillClause), or the latest BUY
-// fill overall when the exit is still pending (the open position's entry).
+// a FINAL rank-1 pick, paired three ways: filled exit — the latest BUY
+// fill before the SELL's own fill (same pairing as topPickFillClause);
+// pending exit — the latest BUY fill overall (the open position's entry);
+// unfilled non-pending exit (ignored_stale_position, expired, ...) — the
+// latest BUY fill at or before the SELL's created_at, so a later re-buy
+// cannot pull a stale SELL into (or push it out of) the filtered book.
+// julianday() keeps the time comparison offset-safe (+05:30 vs Z).
 // Two ? placeholders: both bind the paper_v2 namespace.
-export const topPickSignalClause=alias=>`(( ${alias}.side='BUY' AND ${alias}.id IN (${TOP_PICK_SIGNAL_IDS})) OR (${alias}.side='SELL' AND (SELECT b.signal_id FROM paper_fills b WHERE b.namespace=${alias}.namespace AND b.strategy=${alias}.strategy AND b.symbol=${alias}.symbol AND b.side='BUY' AND b.id<COALESCE((SELECT f.id FROM paper_fills f WHERE f.namespace=${alias}.namespace AND f.signal_id=${alias}.id),9223372036854775807) ORDER BY b.id DESC LIMIT 1) IN (${TOP_PICK_SIGNAL_IDS})))`;
+export const topPickSignalClause=alias=>`(( ${alias}.side='BUY' AND ${alias}.id IN (${TOP_PICK_SIGNAL_IDS})) OR (${alias}.side='SELL' AND (SELECT b.signal_id FROM paper_fills b WHERE b.namespace=${alias}.namespace AND b.strategy=${alias}.strategy AND b.symbol=${alias}.symbol AND b.side='BUY' AND CASE WHEN (SELECT f.id FROM paper_fills f WHERE f.namespace=${alias}.namespace AND f.signal_id=${alias}.id) IS NOT NULL THEN b.id<(SELECT f.id FROM paper_fills f WHERE f.namespace=${alias}.namespace AND f.signal_id=${alias}.id) WHEN ${alias}.status='pending' THEN 1 ELSE julianday(b.filled_at)<=julianday(${alias}.created_at) END ORDER BY b.id DESC LIMIT 1) IN (${TOP_PICK_SIGNAL_IDS})))`;
 export const topPickFillClause=alias=>`(( ${alias}.side='BUY' AND ${alias}.signal_id IN (${TOP_PICK_SIGNAL_IDS})) OR (${alias}.side='SELL' AND (SELECT b.signal_id FROM paper_fills b WHERE b.namespace=${alias}.namespace AND b.strategy=${alias}.strategy AND b.symbol=${alias}.symbol AND b.side='BUY' AND b.id<${alias}.id ORDER BY b.id DESC LIMIT 1) IN (${TOP_PICK_SIGNAL_IDS})))`;
 export const topPickPositionClause=alias=>`(SELECT b.signal_id FROM paper_fills b WHERE b.namespace=${alias}.namespace AND b.strategy=${alias}.strategy AND b.symbol=${alias}.symbol AND b.side='BUY' ORDER BY b.id DESC LIMIT 1) IN (${TOP_PICK_SIGNAL_IDS})`;
 export const topPickTradeClause=alias=>`(SELECT b2.signal_id FROM paper_fills b2 WHERE b2.namespace=${alias}.namespace AND b2.strategy=${alias}.strategy AND b2.symbol=${alias}.symbol AND b2.side='BUY' AND b2.id<${alias}.id ORDER BY b2.id DESC LIMIT 1) IN (${TOP_PICK_SIGNAL_IDS})`;
