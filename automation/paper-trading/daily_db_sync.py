@@ -26,6 +26,15 @@ How it works
   bounded (per-table cap plus a total cap). The target is never read:
   the routine only ever sends it INSERT batches, so DB1's exhausted
   read quota is never touched.
+- Reads and writes are paged (PAGE_ROWS rows at a time, keyset
+  paging, never OFFSET): peak memory no longer grows with table
+  size. Each page is written in its own target batch/transaction,
+  so a table that fails midway keeps the pages already written and
+  a rerun re-copies the window with INSERT OR REPLACE, completing
+  the table with no duplicates and no checkpoint file (idempotent,
+  resumable). The 2026-12-14 19:00 run was memory-killed at
+  378 MB against the 350 MB supervisor cap because whole table
+  windows were loaded at once after the caps were raised.
 - Dry-run is the default: without --live (or DAILY_DB_SYNC_LIVE=1)
   the routine reads the source, reports what WOULD be copied per
   table, and writes nothing.
@@ -71,6 +80,11 @@ TOTAL_ROW_CAP = 400000
 # Rows per INSERT statement (multi-row VALUES): fewer round-trips
 # than one statement per row, same rows written.
 BATCH_ROWS = 200
+# Rows per source page: at most one page of row dicts (plus that
+# page's INSERT statements, PAGE_ROWS / BATCH_ROWS of them) is held
+# in memory at a time, however large the table window is. The page
+# is written and dropped before the next page is read.
+PAGE_ROWS = 2000
 
 TARGET_URL_ENV = 'TURSO_SYNC_TARGET_URL'
 TARGET_TOKEN_ENV = 'TURSO_SYNC_TARGET_AUTH_TOKEN'
@@ -116,6 +130,9 @@ _NAME_RE = re.compile(r'^[a-z_][a-z_0-9]*$')
 # copies a tiny table whole (row-capped); 'skip' never copies it, for
 # the stated reason. Any table on the source that has no entry here is
 # skipped as "not in table plan" -- nothing is ever copied by default.
+# `page_by` is the keyset paging order: 'rowid' (default, insertion
+# order) or 'col' for the two tables whose window column has an
+# index seek worth keeping (paper_price_bands, daily_ohlcv).
 #
 # Caps are per-table upper bounds for one run, set with safe
 # headroom above the measured 3-day window volume (9-11 Dec 2026
@@ -212,7 +229,10 @@ _TABLE_PLAN = [
     {'table': 'paper_top_picks', 'mode': 'window', 'col': 'bar_date',
      'bound': 'date', 'cap': 5000},
     {'table': 'paper_price_bands', 'mode': 'window',
-     'col': 'trade_date', 'bound': 'date', 'cap': 20000},
+     'col': 'trade_date', 'bound': 'date', 'cap': 20000,
+     'page_by': 'col',
+     'note': 'trade_date index seek: page by (trade_date, rowid)'
+             ' so the seek stays (rowid paging would scan)'},
     {'table': 'paper_upper_circuit_blocks', 'mode': 'window',
      'col': 'trade_date', 'bound': 'date', 'cap': 5000},
     {'table': 'paper_circuit_locks', 'mode': 'window',
@@ -252,7 +272,10 @@ _TABLE_PLAN = [
              ' cap is 2x that burst (steady-state daily top-up is'
              ' far smaller)'},
     {'table': 'daily_ohlcv', 'mode': 'window', 'col': 'trade_date',
-     'bound': 'date', 'cap': 20000},
+     'bound': 'date', 'cap': 20000, 'page_by': 'col',
+     'note': 'primary-key (trade_date, symbol) seek: page by'
+             ' (trade_date, symbol) so the seek stays and no sort'
+             ' is needed (rowid paging would scan)'},
     # -- adaptive engine (shadow only)
     {'table': 'adaptive_tracks', 'mode': 'window', 'col': 'updated_at',
      'bound': 'ts', 'cap': 5000},
@@ -341,6 +364,13 @@ def _validate_plan():
                     raise ValueError('bad date column for %s' % table)
                 if entry.get('bound') not in ('date', 'ts'):
                     raise ValueError('bad bound kind for %s' % table)
+        if entry.get('page_by', 'rowid') not in ('rowid', 'col'):
+            raise ValueError('bad page_by for %s' % table)
+        if entry.get('page_by') == 'col' and entry.get('extra_or'):
+            # Col keyset would skip extra_or rows older than the
+            # cursor; those tables page by rowid instead.
+            raise ValueError('page_by col with extra_or for %s'
+                             % table)
 
 
 _validate_plan()
@@ -467,21 +497,74 @@ class WriteOnlyStore:
 
 # -- core -----------------------------------------------------------------
 
-def _read_sql(entry, bound):
-    """The SELECT for one planned table: window (or whole-table for
-    'small'), fetching cap+1 rows so a cap hit is visible."""
+# Alias the rowid is selected under so the keyset cursor can be
+# read off each page's last row; stripped before writing, so the
+# written column list is exactly the table's own columns.
+_ROWID_ALIAS = '_sync_rowid'
+
+# Tie-break column for 'col' paging when it is not rowid:
+# daily_ohlcv's primary key is (trade_date, symbol), so paging in
+# that order follows the index exactly (seek, no sort). Every other
+# 'col' table pages by (window column, rowid), which is the order
+# of its window-column index entries.
+_COL_TIEBREAK = {'daily_ohlcv': 'symbol'}
+
+
+def _page_sql(entry, bound, cursor, limit):
+    """One page of the SELECT for a planned table.
+
+    Keyset paging only (never OFFSET, which would make Turso scan
+    the skipped rows again on every page): `cursor` is None for the
+    first page, else the last row of the previous page as
+    (key, tiebreak) -- (rowid, None) for rowid paging, (window
+    column value, tiebreak value) for col paging. `limit` is this
+    page's row limit (the caller never asks past cap+1 in total, so
+    a cap hit stays visible exactly as before).
+
+    Rowid order is insertion order: a cap hit drops the last rows
+    inserted, and paper_decisions (hash-chained) is copied in
+    ascending insertion order, so a partial copy stays a valid
+    prefix of the chain. The two 'col' tables keep their existing
+    index seek on the window column instead of scanning.
+    """
     table = entry['table']
-    cap = entry['cap']
     if entry['mode'] == 'small':
-        return ('SELECT * FROM %s LIMIT ?' % table, (cap + 1,))
-    where = '%s >= ?' % entry['col']
-    args = [bound]
-    if entry.get('extra_or'):
-        where += ' OR (%s)' % entry['extra_or']
-        args += [bound] * entry['extra_or'].count('?')
-    return ('SELECT * FROM %s WHERE %s ORDER BY %s LIMIT ?'
-            % (table, where, entry['col']),
-            tuple(args + [cap + 1]))
+        where, args = 'rowid > ?', [cursor[0] if cursor else 0]
+        order = 'rowid'
+    elif entry.get('page_by') == 'col':
+        col = entry['col']
+        tie = _COL_TIEBREAK.get(table, 'rowid')
+        where = '%s >= ?' % col
+        args = [bound]
+        if cursor is not None:
+            where += (' AND (%s > ? OR (%s = ? AND %s > ?))'
+                      % (col, col, tie))
+            args += [cursor[0], cursor[0], cursor[1]]
+        order = '%s, %s' % (col, tie)
+    else:
+        where = '%s >= ?' % entry['col']
+        args = [bound]
+        if entry.get('extra_or'):
+            where = '(%s OR (%s))' % (where, entry['extra_or'])
+            args += [bound] * entry['extra_or'].count('?')
+        where += ' AND rowid > ?'
+        args.append(cursor[0] if cursor else 0)
+        order = 'rowid'
+    return ('SELECT rowid AS %s, * FROM %s WHERE %s'
+            ' ORDER BY %s LIMIT ?'
+            % (_ROWID_ALIAS, table, where, order),
+            tuple(args + [limit]))
+
+
+def _page_cursor(entry, row):
+    """Keyset cursor after `row` (a page's last row, still carrying
+    the rowid alias)."""
+    if entry['mode'] != 'small' and entry.get('page_by') == 'col':
+        tie = _COL_TIEBREAK.get(entry['table'], 'rowid')
+        tie_value = (row[_ROWID_ALIAS] if tie == 'rowid'
+                     else row[tie])
+        return (row[entry['col']], tie_value)
+    return (row[_ROWID_ALIAS], None)
 
 
 def _upsert_sql(table, columns):
@@ -561,58 +644,98 @@ def sync_target(source, target, now, window_days=WINDOW_DAYS,
             continue
         bound = (date_bound if entry.get('bound') == 'date'
                  else ts_bound)
-        sql, args = _read_sql(entry, bound)
-        try:
-            rows = source.query(sql, args)
-        except Exception as ex:  # noqa: BLE001 - per-table, continue
-            tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
-                             'reason': 'read failed: %s'
-                             % type(ex).__name__}
-            failed.append(table)
-            continue
         cap = entry['cap']
-        fetched = len(rows)
+        # Paged copy: read one page, write that page, drop it, read
+        # the next. At most PAGE_ROWS row dicts (plus that page's
+        # INSERT statements) are held at a time, however large the
+        # window is. Each page is its own target batch/transaction:
+        # a page that fails leaves earlier pages written, marks the
+        # table failed, and a rerun re-copies the window with
+        # INSERT OR REPLACE, completing the table with no
+        # duplicates (idempotent, resumable, no checkpoint).
+        # Reading continues to cap+1 rows even once the total-cap
+        # budget is used up, so read/capped reporting is unchanged;
+        # only the writes stop. Dry-run reads and counts the same
+        # way and writes nothing.
+        fetched = 0        # rows read, incl. the cap+1th
+        intended = 0       # rows within cap and total budget
+        wrote = 0          # rows actually written (0 in dry-run)
+        budget_at_start = total_cap - written_total
+        cursor = None
+        read_error = None
+        write_error = None
+        while fetched <= cap:
+            limit = min(PAGE_ROWS, cap + 1 - fetched)
+            sql, args = _page_sql(entry, bound, cursor, limit)
+            try:
+                page = source.query(sql, args)
+            except Exception as ex:  # noqa: BLE001 - per-table
+                read_error = type(ex).__name__
+                break
+            if not page:
+                break
+            page_len = len(page)
+            cursor = _page_cursor(entry, page[-1])
+            fetched += len(page)
+            # Rows of this page inside the per-table cap (the
+            # cap+1th row is read only to make the cap hit
+            # visible, never written).
+            page_rows = page[:max(0, cap - (fetched - len(page)))]
+            for row in page_rows:
+                row.pop(_ROWID_ALIAS, None)
+            budget = total_cap - written_total - intended
+            statements, n = _chunked_upserts(
+                table, page_rows, max(0, budget))
+            intended += n
+            if statements and not dry_run:
+                try:
+                    target.batch(statements)
+                    wrote += n
+                except Exception as ex:  # noqa: BLE001 - per-table
+                    write_error = type(ex).__name__
+                    break
+            page = None
+            page_rows = None
+            statements = None
+            if page_len < limit:
+                break  # short page: the window is exhausted
         hit_cap = fetched > cap
-        rows = rows[:cap]
-        # Fetched cap+1 at most, so a cap hit means at least one row
-        # beyond the cap (the true total is unknown).
-        skipped = (fetched - cap) if hit_cap else 0
         if hit_cap:
             capped.append(table)
-        remaining = total_cap - written_total
-        if remaining <= 0:
+        if read_error is not None:
+            tables[table] = {'read': fetched, 'written': wrote,
+                             'skipped': fetched - wrote,
+                             'reason': 'read failed: %s' % read_error}
+            failed.append(table)
+            written_total += wrote
+            continue
+        if write_error is not None:
+            tables[table] = {'read': fetched, 'written': wrote,
+                             'skipped': fetched - wrote,
+                             'reason': 'write failed: %s'
+                             % write_error}
+            failed.append(table)
+            written_total += wrote
+            continue
+        if budget_at_start <= 0:
+            # Budget was already used up before this table: it was
+            # still read (cap reporting above), nothing written.
             total_cap_hit = True
             tables[table] = {'read': fetched, 'written': 0,
-                             'skipped': len(rows) + skipped,
+                             'skipped': fetched,
                              'reason': 'total cap reached'}
             continue
-        statements, n = _chunked_upserts(table, rows, remaining)
-        skipped += len(rows) - n  # truncated by the total cap
-        wrote = 0
-        write_error = None
-        if statements and not dry_run:
-            try:
-                target.batch(statements)
-                wrote = n
-            except Exception as ex:  # noqa: BLE001 - per-table
-                write_error = type(ex).__name__
-        if write_error is not None:
-            tables[table] = {'read': fetched, 'written': 0,
-                             'skipped': len(rows) + skipped,
-                             'reason': 'write failed: %s' % write_error}
-            failed.append(table)
-            continue
-        if len(rows) > n:  # truncated by the total cap
-            total_cap_hit = True
+        if min(fetched, cap) > intended:
+            total_cap_hit = True  # truncated by the total cap
         # Dry-run counts what WOULD be written against the same
         # total cap, so a dry-run reports a total-cap hit too.
-        written_total += n if dry_run else wrote
+        written_total += intended if dry_run else wrote
         tables[table] = {
             'read': fetched,
             'written': wrote,
-            'skipped': skipped,
+            'skipped': fetched - intended,
             'capped': hit_cap,
-            'would_write': n if dry_run else 0}
+            'would_write': intended if dry_run else 0}
     for table in sorted(source_tables - set(PLAN)):
         tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
                          'reason': 'not in table plan -- add an'
