@@ -2147,7 +2147,12 @@ OPS_FYERS_BUDGET_LIMIT = 4000
 OPS_RENDER_MEMORY_LIMIT_MB = 450
 OPS_HEARTBEAT_STALE_S = 600
 OPS_JOB_SLOT_GRACE_MIN = 30
-OPS_CALENDAR_EXPIRY_DAYS = 14
+# I13 year-end warning: warn from 16 days before an end date, so a
+# calendar / charge policy still ending 31 Dec 2026 warns from
+# 15 Dec 2026 IST. The dates themselves are frozen and never edited
+# here; updating them (real 2027 NSE list, re-checked charge rates)
+# is a later human task, and the warning goes silent once they move.
+OPS_CALENDAR_EXPIRY_DAYS = 16
 
 # Vercel dashboard probe (Good Support Agent, Phase 2). The
 # production dashboard URL comes from the DASHBOARD_URL env var
@@ -2379,31 +2384,71 @@ def _detect_adaptive_blocked(snapshot, day, now):
                                   'blocked_jobs_today': blocked})]
 
 
-def _detect_calendar_expiry(config, day, now):
-    """SEV2 within 14 days of the calendar expiring, SEV1 once it has.
+def _charge_policy_valid_through(config):
+    """Charge policy end date: config override, else the frozen file.
 
-    Reads the config value only; the calendar lines are frozen and
-    are never edited by this detector.
+    Read-only. charge_policy.json is a frozen file; this only reads
+    its valid_through so the year-end warning can name it. A missing
+    or unreadable file yields None (no charge-policy finding) rather
+    than breaking the ops pass.
     """
-    valid_through = (config or {}).get('calendar_valid_through')
-    if not valid_through:
-        return []
+    override = (config or {}).get('charge_policy_valid_through')
+    if override:
+        return override
     try:
-        end = date.fromisoformat(str(valid_through))
-    except ValueError:
-        return []
+        policy = json.loads(
+            (ROOT / 'charge_policy.json').read_text(encoding='utf8'))
+    except Exception:
+        return None
+    return policy.get('valid_through')
+
+
+def _detect_calendar_expiry(config, day, now):
+    """SEV2 from 15 Dec when calendar/charge policy still end 31 Dec.
+
+    I13 year-end warning. The NSE calendar (config
+    calendar_valid_through) and the charge policy (charge_policy.json
+    valid_through) are checked independently; each expiring item is
+    its own finding naming which one it is, so it resolves on its
+    own once that date is updated past year-end. SEV2 within
+    OPS_CALENDAR_EXPIRY_DAYS (16) of the end date — 15 Dec 2026 for
+    a 31 Dec 2026 end — and SEV1 once it has passed. Silent before
+    the window and once a date moves beyond it. Findings flow
+    through the existing support path: recorded finding (insights
+    dashboard) plus SEV1/SEV2 alert delivery. Reads config/file
+    values only; the frozen calendar and charge dates are never
+    edited by this detector.
+    """
     today = now.astimezone(IST).date() if getattr(now, 'tzinfo', None) else now.date()
-    days_left = (end - today).days
-    if days_left < 0:
-        severity, reason = 'SEV1', 'calendar_expired'
-    elif days_left <= OPS_CALENDAR_EXPIRY_DAYS:
-        severity, reason = 'SEV2', 'calendar_expiring'
-    else:
-        return []
-    return [_ops_finding('calendar_expiry', f'calendar_expiry:{day}',
-                         severity, {'reason': reason,
-                                    'calendar_valid_through': valid_through,
-                                    'days_left': days_left})]
+    checks = (
+        # (expiring, correlation suffix, valid_through, detail key)
+        ('calendar', '', (config or {}).get('calendar_valid_through'),
+         'calendar_valid_through'),
+        ('charge_policy', ':charge_policy',
+         _charge_policy_valid_through(config),
+         'charge_policy_valid_through'),
+    )
+    findings = []
+    for expiring, suffix, valid_through, detail_key in checks:
+        if not valid_through:
+            continue
+        try:
+            end = date.fromisoformat(str(valid_through))
+        except ValueError:
+            continue
+        days_left = (end - today).days
+        if days_left < 0:
+            severity, reason = 'SEV1', f'{expiring}_expired'
+        elif days_left <= OPS_CALENDAR_EXPIRY_DAYS:
+            severity, reason = 'SEV2', f'{expiring}_expiring'
+        else:
+            continue
+        findings.append(_ops_finding(
+            'calendar_expiry', f'calendar_expiry:{day}{suffix}',
+            severity, {'reason': reason, 'expiring': expiring,
+                       detail_key: valid_through,
+                       'days_left': days_left}))
+    return findings
 
 
 def _ops_detector_render_health(snapshot, config, day, now, budget):

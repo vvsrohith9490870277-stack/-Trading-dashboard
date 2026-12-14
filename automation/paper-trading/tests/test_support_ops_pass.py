@@ -377,21 +377,85 @@ class SnapshotDetectorTests(unittest.TestCase):
              if f['detector'] == 'adaptive_blocked'], [])
 
     def test_calendar_expiry_thresholds(self):
+        # I13: warn from 15 Dec 2026 (16 days before 31 Dec) for BOTH
+        # the NSE calendar and the charge policy, independently.
+        config = dict(CONFIG, charge_policy_valid_through='2026-12-31')
         cases = (
-            (datetime(2026, 11, 23, 10, 30, tzinfo=IST), None),
-            (datetime(2026, 12, 20, 10, 30, tzinfo=IST), 'SEV2'),
-            (datetime(2026, 12, 31, 10, 30, tzinfo=IST), 'SEV2'),
-            (datetime(2027, 1, 2, 10, 30, tzinfo=IST), 'SEV1'),
+            (datetime(2026, 11, 23, 10, 30, tzinfo=IST), []),
+            (datetime(2026, 12, 14, 10, 30, tzinfo=IST), []),
+            (datetime(2026, 12, 15, 10, 30, tzinfo=IST),
+             [('calendar_expiring', 'SEV2'),
+              ('charge_policy_expiring', 'SEV2')]),
+            (datetime(2026, 12, 20, 10, 30, tzinfo=IST),
+             [('calendar_expiring', 'SEV2'),
+              ('charge_policy_expiring', 'SEV2')]),
+            (datetime(2026, 12, 31, 10, 30, tzinfo=IST),
+             [('calendar_expiring', 'SEV2'),
+              ('charge_policy_expiring', 'SEV2')]),
+            (datetime(2027, 1, 2, 10, 30, tzinfo=IST),
+             [('calendar_expired', 'SEV1'),
+              ('charge_policy_expired', 'SEV1')]),
         )
         for now, expected in cases:
-            findings = self._run(_snapshot(), now=now)
+            findings = self._run(_snapshot(), now=now, config=config)
             flagged = [f for f in findings
                        if f['detector'] == 'calendar_expiry']
-            if expected is None:
-                self.assertEqual(flagged, [], now)
-            else:
-                self.assertEqual(len(flagged), 1, now)
-                self.assertEqual(flagged[0]['severity'], expected, now)
+            self.assertEqual(
+                [(f['details']['reason'], f['severity'])
+                 for f in flagged], expected, now)
+            # Each expiring item is its own finding so it resolves
+            # independently once that date is updated.
+            self.assertEqual(
+                len({f['correlation_id'] for f in flagged}),
+                len(flagged), now)
+
+    def test_year_end_warning_ist_boundary(self):
+        config = dict(CONFIG, charge_policy_valid_through='2026-12-31')
+        from datetime import timezone
+        # 14 Dec 23:30 IST: still silent.
+        findings = self._run(
+            _snapshot(), config=config,
+            now=datetime(2026, 12, 14, 18, 0, tzinfo=timezone.utc))
+        self.assertEqual(
+            [f for f in findings if f['detector'] == 'calendar_expiry'],
+            [])
+        # 15 Dec 01:00 IST (14 Dec 19:30 UTC): warns.
+        findings = self._run(
+            _snapshot(), config=config,
+            now=datetime(2026, 12, 14, 19, 30, tzinfo=timezone.utc))
+        self.assertEqual(
+            len([f for f in findings
+                 if f['detector'] == 'calendar_expiry']), 2)
+
+    def test_year_end_warning_silent_once_dates_updated(self):
+        now = datetime(2026, 12, 15, 10, 30, tzinfo=IST)
+        both_updated = dict(CONFIG, calendar_valid_through='2027-12-31',
+                            charge_policy_valid_through='2027-12-31')
+        self.assertEqual(
+            [f for f in self._run(_snapshot(), now=now,
+                                  config=both_updated)
+             if f['detector'] == 'calendar_expiry'], [])
+        # Only one still expiring: warn for that one only, by name.
+        only_calendar = dict(CONFIG,
+                             charge_policy_valid_through='2027-12-31')
+        flagged = [f for f in self._run(_snapshot(), now=now,
+                                        config=only_calendar)
+                   if f['detector'] == 'calendar_expiry']
+        self.assertEqual([f['details']['reason'] for f in flagged],
+                         ['calendar_expiring'])
+        self.assertEqual(flagged[0]['details']['expiring'], 'calendar')
+        only_charge = dict(CONFIG, calendar_valid_through='2027-12-31',
+                           charge_policy_valid_through='2026-12-31')
+        flagged = [f for f in self._run(_snapshot(), now=now,
+                                        config=only_charge)
+                   if f['detector'] == 'calendar_expiry']
+        self.assertEqual([f['details']['reason'] for f in flagged],
+                         ['charge_policy_expiring'])
+        self.assertEqual(flagged[0]['details']['expiring'],
+                         'charge_policy')
+        self.assertEqual(
+            flagged[0]['details']['charge_policy_valid_through'],
+            '2026-12-31')
 
     def test_calendar_detector_does_not_edit_config(self):
         config = dict(CONFIG)
