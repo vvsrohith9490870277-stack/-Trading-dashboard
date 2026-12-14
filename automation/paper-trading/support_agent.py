@@ -2516,10 +2516,18 @@ def _toppicks_window_now(now):
 # twice-a-day cap.
 _TOPPICKS_PROBED = set()
 
+# Views actually probed in the current ops pass. An open
+# vercel_dashboard_health alert may auto-resolve only when its own
+# view was probed this pass and came back healthy; a pass that did
+# not probe the view (after the close, window already probed,
+# DASHBOARD_URL unset) must leave the alert unchanged.
+_VERCEL_PROBED_THIS_PASS = set()
+
 
 def _reset_vercel_probe_state():
     """Clear the toppicks probe state (tests only)."""
     _TOPPICKS_PROBED.clear()
+    _VERCEL_PROBED_THIS_PASS.clear()
 
 
 def _evaluate_probe(view, status, payload, error, day, now):
@@ -2587,6 +2595,7 @@ def _detect_vercel_dashboard(snapshot, config, day, now, budget,
     empty). Never raises for a probe failure: a failed probe is a
     finding, not an exception.
     """
+    _VERCEL_PROBED_THIS_PASS.clear()
     url = vercel_probe_url(env)
     if not url:
         return []
@@ -2608,6 +2617,7 @@ def _detect_vercel_dashboard(snapshot, config, day, now, budget,
         except Exception as ex:  # noqa: BLE001 - probe is a finding
             status, payload, error = None, None, (
                 '%s: %s' % (type(ex).__name__, ex))
+        _VERCEL_PROBED_THIS_PASS.add(view)
         found = _evaluate_probe(view, status, payload, error, day, now)
         if found is not None:
             findings.append(found)
@@ -2662,11 +2672,14 @@ def _store_rows_read(db):
 
 
 def _resolve_cleared_ops_findings(db, namespace, day, covered, detected,
-                                  stamp):
+                                  stamp, probed_views=None):
     """Resolve today's OPEN ops findings not re-detected this pass.
 
     Only detectors in `covered` (ran successfully this pass) are
     considered, so a failing detector never resolves its findings.
+    A vercel_dashboard_health finding resolves only when its own
+    view is in `probed_views` (really probed this pass and not
+    re-detected, i.e. healthy); unprobed views stay unchanged.
     Transitions go through transition_finding (append-only, support
     tables only). Returns (resolved_count, errors)."""
     covered = [d for d in OPS_DETECTOR_NAMES if d in covered]
@@ -2699,6 +2712,11 @@ def _resolve_cleared_ops_findings(db, namespace, day, covered, detected,
             continue
         if (row.get('detector'), row.get('correlation_id')) in detected:
             continue
+        if row.get('detector') == 'vercel_dashboard_health':
+            view = str(row.get('correlation_id') or '').rsplit(
+                ':', 1)[-1]
+            if view not in (probed_views or set()):
+                continue
         try:
             transition_finding(
                 db, namespace, row['finding_id'], 'RESOLVED',
@@ -2757,6 +2775,7 @@ def run_ops_pass(db, namespace, snapshot, config, now=None, detectors=None,
     ran_detectors = []
     covered = set()
     detected = set()
+    _VERCEL_PROBED_THIS_PASS.clear()
     rows_read_before, rows_read_source = _store_rows_read(db)
     for detector in detectors:
         name = getattr(detector, '__name__', str(detector))
@@ -2803,7 +2822,8 @@ def run_ops_pass(db, namespace, snapshot, config, now=None, detectors=None,
                 errors.append(
                     f'record_error:{name}:{type(ex).__name__}')
     resolved, resolve_errors = _resolve_cleared_ops_findings(
-        db, namespace, day, covered, detected, stamp)
+        db, namespace, day, covered, detected, stamp,
+        probed_views=set(_VERCEL_PROBED_THIS_PASS))
     errors.extend(resolve_errors)
     error = '; '.join(errors) if errors else None
     run_id = f'ops:{day}:{uuid.uuid4().hex[:12]}'
