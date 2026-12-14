@@ -150,4 +150,40 @@ describe('top picks filtered book',()=>{
   expect(o.totals.pendingSignals).toBe(1);
   expect(o.recentSignals.filter(r=>r.side==='SELL').map(r=>r.symbol+'/'+r.status).sort()).toEqual(['AAA-EQ/filled','EEE-EQ/pending']);
  });
+
+ it('stale unfilled SELLs match the BUY open at their creation, both directions',async()=>{
+  const db=await fixture({seed:false});
+  const sig=(id,strategy,symbol,status,side,created)=>db.execute({sql:'INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?,?,?,?)',args:['paper_v2',id,strategy,symbol,'2026-12-10',side,status,side==='SELL'?'daily_exit':'daily_entry',created,'2026-12-11']});
+  const fill=(id,signal,strategy,symbol,side,at)=>db.execute({sql:'INSERT INTO paper_fills(id,namespace,signal_id,strategy,symbol,side,qty,price,quote_at,filled_at,reason,realized_pnl,cashflow) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',args:[id,'paper_v2',signal,strategy,symbol,side,5,100,at,at,'daily_entry',0,side==='BUY'?-500:500]});
+  const pick=(strategy,symbol,sid)=>db.execute({sql:'INSERT INTO paper_top_picks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',args:['paper_v2','2026-12-10',strategy,1,'FINAL','TOP_PICK',symbol,sid,80,0,comp,3,3,0,'[]',100,150,0,15000,'top_pick_v1','2026-12-10T16:00:00+05:30','2026-12-10T16:00:00+05:30']});
+  // Direction 1 (leak): non-Top-Pick BUY, stale SELL today, later Top Pick re-buy.
+  await sig('sig-fff-plain',1,'FFF-EQ','filled','BUY','2026-12-09T16:00:00+05:30');
+  await fill(1,'sig-fff-plain',1,'FFF-EQ','BUY','2026-12-10T09:20:00+05:30');
+  await sig('sig-fff-stale',1,'FFF-EQ','ignored_stale_position','SELL','2026-12-11T09:00:00+05:30');
+  await sig('sig-fff-top',1,'FFF-EQ','filled','BUY','2026-12-10T16:00:00+05:30');
+  await fill(2,'sig-fff-top',1,'FFF-EQ','BUY','2026-12-11T09:30:00+05:30');
+  await pick(1,'FFF-EQ','sig-fff-top');
+  await sig('sig-fff-pending',1,'FFF-EQ','pending','SELL','2026-12-10T16:30:00+05:30');
+  // Direction 2 (drop-out): Top Pick BUY, stale SELL today (Z offset), close, later plain re-buy.
+  await sig('sig-ggg-top',2,'GGG-EQ','filled','BUY','2026-12-10T16:00:00+05:30');
+  await fill(3,'sig-ggg-top',2,'GGG-EQ','BUY','2026-12-11T08:00:00+05:30');
+  await pick(2,'GGG-EQ','sig-ggg-top');
+  await sig('sig-ggg-stale',2,'GGG-EQ','ignored_stale_position','SELL','2026-12-11T03:30:00Z');
+  await sig('sig-ggg-sell',2,'GGG-EQ','filled','SELL','2026-12-10T16:30:00+05:30');
+  await fill(4,'sig-ggg-sell',2,'GGG-EQ','SELL','2026-12-11T09:10:00+05:30');
+  await sig('sig-ggg-plain',2,'GGG-EQ','filled','BUY','2026-12-10T16:00:00+05:30');
+  await fill(5,'sig-ggg-plain',2,'GGG-EQ','BUY','2026-12-11T09:40:00+05:30');
+  const signals=await read(db,{view:'signals',book:'top_picks'});
+  const ids=signals.rows.map(r=>r.id);
+  expect(ids).not.toContain('sig-fff-stale');
+  expect(ids).toContain('sig-ggg-stale');
+  expect(ids).toContain('sig-fff-pending'); // pending still matches latest BUY overall (Top Pick)
+  expect(ids).toContain('sig-ggg-sell'); // filled still matches BUY before its own fill
+  const o=await read(db,{view:'overview',book:'top_picks'});
+  const recent=o.recentSignals.map(r=>r.symbol+'/'+r.side+'/'+r.status);
+  expect(recent).not.toContain('FFF-EQ/SELL/ignored_stale_position');
+  expect(recent).toContain('GGG-EQ/SELL/ignored_stale_position');
+  expect(o.signalsToday).toBe(1); // only the GGG stale SELL was created today and kept
+  expect(o.totals.pendingSignals).toBe(1); // the FFF pending SELL; stale SELLs are not pending
+ });
 });
