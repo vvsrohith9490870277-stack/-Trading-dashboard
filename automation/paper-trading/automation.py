@@ -663,7 +663,7 @@ def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
  with (os.fdopen(int(fd),'a+') if fd else (rm.state_path(e.ROOT,'monitor.lock')).open('a+')) as lease:
   try:fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
   except BlockingIOError:return {'status':'already_running','polls':0}
-  failures=0;polls=0;last_pnl=-1000;api=None;paused=False;factory=api_factory or e.MarketData
+  failures=0;polls=0;last_pnl=-1000;api=None;paused=False;factory=api_factory or e.MarketData;outage_reason=None
   state={'in_cycle':False,'stop':False};db.enable_helper() if hasattr(db,'enable_helper') else None
   def on_term(signum,frame):
    # Between cycles exit at once; mid-cycle finish the cycle (fills stay atomic) and exit after it.
@@ -684,7 +684,7 @@ def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
      try:
       state['in_cycle']=True;heartbeat(e,db,'polling',polls=polls)
       with CycleHeartbeat(e,db,polls):
-       api=api or factory();r=e.monitor(db,api);polls+=1;failures=0
+       api=api or factory();r=e.monitor(db,api);polls+=1;failures=0;outage_reason=None
        if time.monotonic()-last_pnl>=e.CFG['pnl_snapshot_seconds']:e.pnl(db);last_pnl=time.monotonic()
       heartbeat(e,db,'healthy',polls=polls,last_result=r,db_helper=db.helper_stats() if hasattr(db,'helper_stats') else None)
       if watch is not None and watch.wakes>reported:
@@ -697,14 +697,22 @@ def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
       reason=al.classified_error(ex);failures+=1;polls+=1
       try:e.log('monitor_check',status='failed',error_code=reason,failures=failures,error_detail=al.error_detail(ex))
       except Exception:pass
-      al.emit(e,db,'worker_failure',outcome='failed',severity='ERROR',error_code=reason,error_detail=al.error_detail(ex),failures=failures)
+      # SM-6: one worker_failure finding per outage. Repeats of the same
+      # failure reason are suppressed until a cycle succeeds (or the reason
+      # changes); monitor_check below still records every failed cycle.
+      if reason!=outage_reason:
+       outage_reason=reason
+       al.emit(e,db,'worker_failure',outcome='failed',severity='ERROR',error_code=reason,error_detail=al.error_detail(ex),failures=failures)
       try:al.emit(e,db,'monitor_check',outcome='failed',severity='WARN',error_code=reason,error_detail=al.error_detail(ex),failures=failures,poll_seconds=delay)
       except Exception:pass
       heartbeat(e,db,'backoff',error=reason,error_detail=al.error_detail(ex),failures=failures)
       if 'auth' in reason.lower() or 'token_refresh' in reason.lower():paused=True;heartbeat(e,db,'paused_auth',error=reason);return {'status':'paused_auth','polls':polls}
       backoff_max=int(e.CFG.get('worker_backoff_max_seconds',30))
       if 'rate_limit' in reason:
-       delay=min(backoff_max,max(int(e.CFG['market_data'].get('rate_limit_cooloff_seconds',180)),min(300,30*2**min(failures,4))));full_cooloff=True
+       # SM-6: the rate-limit cooloff must win over worker_backoff_max_seconds.
+       # Capping it at 30 s retried every poll through a 16-minute outage and
+       # risks a full-day Fyers block for repeated per-minute violations.
+       delay=max(int(e.CFG['market_data'].get('rate_limit_cooloff_seconds',180)),min(300,30*2**min(failures,4)));full_cooloff=True
       else:
        delay=min(backoff_max,min(300,30*2**min(failures,4)))
       if watch is not None and watch.wakes!=gen and 'rate_limit' not in reason:
@@ -714,7 +722,20 @@ def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
        except Exception:pass
      finally:state['in_cycle']=False
     if state['stop']:break
-    nap(delay if full_cooloff else max(0,delay-(time.monotonic()-start)))
+    if full_cooloff:
+     # SM-6: sleep the whole cooloff (never shortened by cycle elapsed), in
+     # chunks no longer than the heartbeat interval, refreshing the 'backoff'
+     # heartbeat between chunks so a 180 s cooloff never looks stale
+     # (backoff_heartbeat_stale_seconds) to the supervisor.
+     chunk=max(1,min(int(e.CFG.get('worker_heartbeat_interval_seconds',30)),int(e.CFG.get('backoff_heartbeat_stale_seconds',90))//2))
+     remaining=delay
+     while remaining>0 and not state['stop']:
+      step=min(chunk,remaining);nap(step);remaining-=step
+      if remaining>0:
+       try:heartbeat(e,db,'backoff',error=outage_reason,failures=failures,cooloff_remaining_seconds=remaining)
+       except Exception:pass
+    else:
+     nap(max(0,delay-(time.monotonic()-start)))
   finally:
    if watch is not None:watch.__exit__(None,None,None)
    if previous is not None and not state['stop']:signal.signal(signal.SIGTERM,previous)
