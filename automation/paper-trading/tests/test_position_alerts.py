@@ -68,6 +68,10 @@ class SellAlertTests(unittest.TestCase):
              "strategy INTEGER,symbol TEXT,qty INTEGER,"
              "entry_price REAL,mark_price REAL,pending_exit INTEGER,"
              "pending_exit_since TEXT)", ()),
+            ("CREATE TABLE paper_signals(namespace TEXT,id TEXT,"
+             "strategy INTEGER,symbol TEXT,bar_date TEXT,side TEXT,"
+             "status TEXT,reason TEXT,created_at TEXT,"
+             "eligible_date TEXT)", ()),
         ])
         self.clock = FakeClock()
         self.transport = TimedTransport(self.clock)
@@ -84,6 +88,28 @@ class SellAlertTests(unittest.TestCase):
             " VALUES(?,?,?,'SELL',?,?,?,?,?)",
             (NS, strategy, symbol, qty, price, filled_at, reason,
              signal_id))])
+
+    def _position(self, symbol='ICIL-EQ', strategy=7, qty=84,
+                  mark_price=692.65, pending_exit=0,
+                  pending_exit_since=None):
+        self.db.batch([(
+            "INSERT INTO paper_positions(namespace,strategy,symbol,"
+            "qty,entry_price,mark_price,pending_exit,"
+            "pending_exit_since) VALUES(?,?,?,?,588.91,?,?,?)",
+            (NS, strategy, symbol, qty, mark_price, pending_exit,
+             pending_exit_since))])
+
+    def _sell_signal(self, symbol='ICIL-EQ', strategy=7,
+                     signal_id='sig-exit-1',
+                     reason='missed_trail_touch', status='pending',
+                     created_at='2026-12-15T08:50:00',
+                     eligible_date='2026-12-16'):
+        self.db.batch([(
+            "INSERT INTO paper_signals(namespace,id,strategy,symbol,"
+            "bar_date,side,status,reason,created_at,eligible_date)"
+            " VALUES(?,?,?,?,'2026-12-14','SELL',?,?,?,?)",
+            (NS, signal_id, strategy, symbol, status, reason,
+             created_at, eligible_date))])
 
     def _deliver(self, env=TELEGRAM_ENV, now=NOW):
         return position_alerts.deliver_sell_alerts(
@@ -162,6 +188,80 @@ class SellAlertTests(unittest.TestCase):
         # same exit is messaged.
         results = self._deliver()
         self.assertEqual(len(self.transport.calls), 2)
+        self.assertTrue(results[0]['delivered'])
+
+    def test_pending_sell_signal_held_position_one_message(self):
+        # Normal exit queued, not yet filled: the message goes out
+        # now, naming the exact rule from the signal reason.
+        self._position()
+        self._sell_signal()
+        results = self._deliver()
+        self.assertEqual(len(self.transport.calls), 2)
+        message = self.transport.calls[0][1]
+        self.assertIn('ICIL-EQ', message)
+        self.assertIn('missed_trail_touch', message)
+        self.assertIn('692.65', message)
+        self.assertIn('consider selling', message.lower())
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]['delivered'])
+        # Second cycle: never repeated.
+        results = self._deliver(now='2026-12-15T10:45:00+05:30')
+        self.assertEqual(len(self.transport.calls), 2)
+        self.assertFalse(any(r['delivered'] for r in results))
+        # Restart (in-memory dedupe cleared): delivery row still
+        # suppresses a repeat.
+        i22_alert._reset_delivery_state()
+        results = self._deliver(now='2026-12-15T11:15:00+05:30')
+        self.assertEqual(len(self.transport.calls), 2)
+        self.assertFalse(any(r['delivered'] for r in results))
+
+    def test_later_fill_of_same_signal_no_second_message(self):
+        self._position()
+        self._sell_signal()
+        self._deliver()
+        self.assertEqual(len(self.transport.calls), 2)
+        # Next open: the exit fills, signal flips to filled, the
+        # position closes. Same signal_id: no second message.
+        self.db.batch([
+            ("UPDATE paper_signals SET status='filled'"
+             " WHERE namespace=? AND id='sig-exit-1'", (NS,)),
+            ("UPDATE paper_positions SET qty=0 WHERE namespace=?",
+             (NS,)),
+        ])
+        self._sell_fill(signal_id='sig-exit-1',
+                        filled_at='2026-12-16T09:16:00')
+        results = position_alerts.deliver_sell_alerts(
+            self.db, NS, '2026-12-16', env=TELEGRAM_ENV,
+            transport=self.transport,
+            now='2026-12-16T10:15:00+05:30',
+            sleep_fn=self.clock.sleep, clock_fn=self.clock.clock)
+        self.assertEqual(len(self.transport.calls), 2)
+        self.assertFalse(any(r['delivered'] for r in results))
+
+    def test_filled_or_ignored_signal_no_position_no_message(self):
+        self._sell_signal(signal_id='sig-exit-filled',
+                          status='filled')
+        self._sell_signal(symbol='DLF-EQ', signal_id='sig-exit-ign',
+                          status='ignored_state',
+                          reason='daily_exit:2026-11-25T09:16:00')
+        # Pending but nothing held: no message either.
+        self._sell_signal(symbol='BSE-EQ', signal_id='sig-exit-nopos')
+        results = self._deliver()
+        self.assertEqual(self.transport.calls, [])
+        self.assertEqual(results, [])
+
+    def test_pending_exit_deduped_against_pending_signal(self):
+        # Lower-circuit pending_exit plus the queued SELL signal for
+        # the same position: one message, exact rule named.
+        self._position(pending_exit=1,
+                       pending_exit_since='2026-12-15T09:15:00')
+        self._sell_signal(reason='stale_held_exit:2026-11-25')
+        results = self._deliver()
+        self.assertEqual(len(self.transport.calls), 2)
+        message = self.transport.calls[0][1]
+        self.assertIn('stale_held_exit:2026-11-25', message)
+        self.assertEqual(message.count('ICIL-EQ'), 1)
+        self.assertEqual(len(results), 1)
         self.assertTrue(results[0]['delivered'])
 
     def test_missing_paper_tables_no_exception(self):
