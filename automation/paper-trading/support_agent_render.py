@@ -55,6 +55,7 @@ import time
 from datetime import datetime, time as dt_time, timedelta
 from zoneinfo import ZoneInfo
 
+import i22_alert
 import support_agent as sa
 import support_monitor as sm
 
@@ -89,6 +90,24 @@ def agent_interval_seconds(env=None):
     return max(MIN_INTERVAL_S, min(MAX_INTERVAL_S, value))
 
 
+def _alert_channel_fields():
+    """WP-1 /health alert channel fields (names only, no secrets).
+
+    alerts_configured False means no channel can send:
+    alerts_status is 'degraded' instead of silently ok. The
+    top-level /health status stays the supervisor's (existing
+    supervisor tests require 'ok' with no alert env set, and an
+    exact top-level key set), so the degraded signal lives here
+    in the support_agent dict that /health already carries.
+    """
+    state = i22_alert.alert_channel_state()
+    return {'alerts_configured': state['configured'],
+            'alert_channel': state['primary'],
+            'alert_channels': state['channels'],
+            'alerts_status': ('ok' if state['configured']
+                              else 'degraded')}
+
+
 def default_state(enabled=True):
     """The /health support_agent dict when the agent never ran."""
     return {'enabled': bool(enabled), 'last_run_at': None,
@@ -97,7 +116,8 @@ def default_state(enabled=True):
             'last_session_day': None,
             'alerts_sent_total': 0, 'last_alert_at': None,
             'last_ops_pass_at': None, 'alerts_failed_total': 0,
-            'last_alert_error': None, 'last_post_sync_pass_at': None}
+            'last_alert_error': None, 'last_post_sync_pass_at': None,
+            **_alert_channel_fields()}
 
 
 def in_agent_window(config, now):
@@ -244,7 +264,8 @@ class Agent:
                 'last_post_sync_pass_at': (
                     self._last_post_sync_pass_at.isoformat()
                     if self._last_post_sync_pass_at is not None
-                    else None)}
+                    else None),
+                **_alert_channel_fields()}
 
     def _publish(self):
         if self.state_fn is not None:
@@ -253,30 +274,19 @@ class Agent:
             except Exception:
                 pass
 
-    def _deliver_open_findings(self, session_day, now):
-        """Deliver I22 alerts for OPEN SEV1/SEV2 findings (brief 5 Dec).
+    def _deliver_findings(self, findings, session_day, now):
+        """Deliver I22 alerts for a findings list (one cycle batch).
 
-        Uses sa.current_findings, so a finding created in an earlier
-        cycle is still delivered in this one. Delivery is a separate
-        step from detection: observation_only stays True, and a
-        delivery failure never stops the cycle. Returns
-        (delivered_count, error_or_None). On success the finding is
-        marked notified append-only: an evidence row carrying
-        i22_notified_at is appended (update_finding_evidence); the
-        support_findings rows themselves are never UPDATED.
-
-        Phase 1: RESOLVED SEV1/SEV2 findings that were previously
-        alerted get one RESOLVED message (deliver_resolved_findings),
-        and every failed delivery is counted in alerts_failed_total
-        with the last redacted error in last_alert_error.
+        WP-1: the whole batch (today + yesterday, OPEN + RESOLVED)
+        is handed to i22_alert in one call each, so a batch of due
+        findings goes out as one aggregated, paced message per
+        channel instead of one POST per finding. Returns
+        (delivered_count, error_or_None); a delivered finding is
+        marked notified append-only (evidence row), and every failed
+        delivery is counted in alerts_failed_total with the last
+        redacted error in last_alert_error.
         """
         try:
-            import i22_alert
-        except Exception:
-            return 0, 'i22_alert_unavailable'
-        try:
-            findings = sa.current_findings(
-                self.adapter, self.namespace, session_day)
             results = i22_alert.deliver_open_findings(
                 self.adapter, self.namespace, session_day, findings,
                 transport=self.transport_fn, now=now)
@@ -312,6 +322,22 @@ class Agent:
             self.last_alert_error = last_error
         return delivered, ('i22_alert_error' if failed else None)
 
+    def _deliver_open_findings(self, session_day, now):
+        """Deliver I22 alerts for OPEN SEV1/SEV2 findings (brief 5 Dec).
+
+        Uses sa.current_findings, so a finding created in an earlier
+        cycle is still delivered in this one. Delivery is a separate
+        step from detection: observation_only stays True, and a
+        delivery failure never stops the cycle. Returns
+        (delivered_count, error_or_None).
+        """
+        try:
+            findings = sa.current_findings(
+                self.adapter, self.namespace, session_day)
+        except Exception:
+            return 0, 'i22_alert_error'
+        return self._deliver_findings(findings, session_day, now)
+
     @staticmethod
     def _delivery_days(day):
         """Today and yesterday: yesterday catches 17:00-18:00 and
@@ -327,22 +353,68 @@ class Agent:
             days.append(prev)
         return days
 
+    def _deliver_sell_alerts(self, session_day, now):
+        """WP-1 sell messages for recorded/pending paper exits.
+
+        One aggregated "consider selling" message per cycle, once
+        per exit, never repeated (position_alerts). Message only,
+        no orders. Returns (delivered_count, error_or_None); a
+        failure is counted like a finding delivery failure but
+        never stops the cycle.
+        """
+        try:
+            import position_alerts
+            results = position_alerts.deliver_sell_alerts(
+                self.adapter, self.namespace, session_day,
+                transport=self.transport_fn, now=now)
+        except Exception:
+            return 0, 'sell_alert_error'
+        delivered = sum(1 for r in results if r.get('delivered'))
+        failed = [r for r in results if r.get('status') == 'failed']
+        if failed:
+            self.alerts_failed_total += len(failed)
+            for res in failed:
+                if res.get('error'):
+                    self.last_alert_error = res['error']
+        return delivered, ('sell_alert_error' if failed else None)
+
     def _deliver_for_days(self, now, days):
         """Deliver open SEV1/SEV2 findings for each day in `days`.
 
-        Returns (delivered_count, error_or_None) and updates
-        alerts_sent_total / last_alert_at. Delivery is deduped
-        (table + process memory), so delivering a day twice is a
-        no-op; a still-open finding is only re-sent as a reminder
-        after its interval (SEV1 2 h, SEV2 4 h).
+        WP-1: findings for all days are gathered first and
+        delivered as one cycle batch (one aggregated message per
+        channel), then sell messages for paper exits go out in the
+        same cycle. Returns (delivered_count, error_or_None) and
+        updates alerts_sent_total / last_alert_at. Delivery is
+        deduped (table + process memory), so delivering a day twice
+        is a no-op; a still-open finding is only re-sent as a
+        reminder after its interval (SEV1 2 h, SEV2 4 h).
         """
-        delivered_total = 0
+        findings = []
+        seen = set()
         error = None
         for day in days:
-            delivered, day_error = self._deliver_open_findings(day, now)
-            delivered_total += delivered
-            if day_error:
-                error = day_error
+            try:
+                day_findings = sa.current_findings(
+                    self.adapter, self.namespace, day)
+            except Exception:
+                error = 'i22_alert_error'
+                continue
+            for finding in day_findings:
+                finding_id = finding.get('finding_id')
+                if finding_id in seen:
+                    continue
+                seen.add(finding_id)
+                findings.append(finding)
+        delivered_total, delivery_error = self._deliver_findings(
+            findings, days[0], now)
+        if delivery_error:
+            error = delivery_error
+        sell_delivered, sell_error = self._deliver_sell_alerts(
+            days[0], now)
+        delivered_total += sell_delivered
+        if sell_error and error is None:
+            error = sell_error
         if delivered_total:
             self.alerts_sent_total += delivered_total
             self.last_alert_at = now
