@@ -6,6 +6,14 @@ sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent / 'automation'
 import adaptive_daily as ad, adaptive_engine as ae, adaptive_guard as ag, adaptive_policy as apol
 import bhavcopy_backfill as bb
 
+def ist_today():
+    # JM-31: the runner stamps report dirs with the IST session date
+    # (adaptive_runner: datetime.now(IST).date()); date.today() here is the
+    # host-local date and disagrees at UTC night.
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()
+
 def node_ro(sql):
     js = f"import('{HERE / 'turso_ro.mjs'}').then(m=>{{try{{m.assertReadOnly({json.dumps(sql)});console.log('ALLOWED')}}catch(e){{console.log(e.message)}}}})"
     return subprocess.run(['node', '-e', js], capture_output=True, text=True, cwd=HERE).stdout.strip()
@@ -74,7 +82,7 @@ class ReadOnlyClient(unittest.TestCase):
                 if old_env is None: os.environ.pop('ADAPTIVE_REPORT_DIR', None)
                 else: os.environ['ADAPTIVE_REPORT_DIR'] = old_env
             self.assertEqual(ctx.exception.code, 0)
-            today = __import__('datetime').date.today().isoformat()
+            today = ist_today()
             self.assertTrue((Path(t) / today / 'runner-status.json').exists())
 
 class Candidates(unittest.TestCase):
@@ -220,7 +228,7 @@ class PortableSidecar(unittest.TestCase):
             r = self._run_py("import adaptive_runner as ar; ar.main(['status'])",
                              env_extra={'ADAPTIVE_REPORT_DIR': str(out)})
             self.assertEqual(r.returncode, 0, r.stderr)
-            today = __import__('datetime').date.today().isoformat()
+            today = ist_today()
             self.assertTrue((out / today / 'runner-status.json').exists())
 
     def test_adaptive_daily_report_dir_default_uses_env(self):
@@ -265,7 +273,7 @@ class StructuredFailureReports(unittest.TestCase):
                                                'ADAPTIVE_REPORT_DIR': str(reports),
                                                'ADAPTIVE_TEST_SECRET': secret})
             self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
-            today = __import__('datetime').date.today().isoformat()
+            today = ist_today()
             failed = reports / today / 'runner-preflight-FAILED.json'
             self.assertTrue(failed.exists(), r.stdout + r.stderr)
             rep = json.loads(failed.read_text())
@@ -285,7 +293,7 @@ class StructuredFailureReports(unittest.TestCase):
             reports = Path(t) / 'reports'
             r = self._run_main(['status'], {'ADAPTIVE_REPORT_DIR': str(reports)})
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            today = __import__('datetime').date.today().isoformat()
+            today = ist_today()
             self.assertTrue((reports / today / 'runner-status.json').exists())
             self.assertFalse((reports / today / 'runner-status-FAILED.json').exists())
 

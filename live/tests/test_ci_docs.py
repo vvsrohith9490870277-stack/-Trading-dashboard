@@ -28,6 +28,13 @@ class CiWorkflowTests(unittest.TestCase):
         for line in text.splitlines():
             if 'FYERS' in line or 'TURSO' in line:
                 self.assertTrue(line.lstrip().startswith('#'), line)
+        # WP-8/JM-11: Track A + live suites outgrew the 30-min cap; the job
+        # gets 60 min and pip/npm caches so installs stop eating the budget.
+        py_job = doc['jobs']['adaptive-python']
+        self.assertEqual(py_job.get('timeout-minutes'), 60)
+        setup = {s.get('uses', ''): s.get('with', {}) for s in py_job['steps']}
+        self.assertEqual(setup['actions/setup-python@v5'].get('cache'), 'pip')
+        self.assertEqual(setup['actions/setup-node@v4'].get('cache'), 'npm')
         # The adaptive-python job also runs the live/ unit tests (command A).
         steps = doc['jobs']['adaptive-python']['steps']
         runs = [s.get('run', '') for s in steps]
