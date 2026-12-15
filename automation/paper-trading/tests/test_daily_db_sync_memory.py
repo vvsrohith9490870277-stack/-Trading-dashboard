@@ -194,7 +194,10 @@ class MemorySyncTest(unittest.TestCase):
                 continue  # table discovery, bounded by schema size
             self.assertLessEqual(n, 7, sql)
             self.assertNotIn('OFFSET', sql.upper())
-        for sql, _n in event_queries:
+        # Keyset seek on every page after the first; the first
+        # page has no rowid lower bound (rowid 0/negative rows
+        # must not be dropped).
+        for sql, _n in event_queries[1:]:
             self.assertIn('rowid >', sql)
 
     # -- 3: target batches are bounded ------------------------------------
@@ -476,6 +479,146 @@ class MemorySyncTest(unittest.TestCase):
         got = [r[0] for r in self.tgt_conn.execute(
             'SELECT seq FROM paper_decisions ORDER BY seq')]
         self.assertEqual(got, [1, 2, 3, 4, 5, 6])
+
+    # -- 10: dropped-row regression (ids at/below zero) ---------------------
+    # Grok's review run: 42,000 paper_quote_audit rows seeded with
+    # ids 0..41999 copied only 41,999. The first page bound the
+    # keyset cursor at rowid > 0, so the id=0 row (and any
+    # negative-rowid row) was never read. Main's whole-window
+    # query had no such bound.
+    def _seed_quote_audit(self, ids):
+        self.src_conn.executemany(
+            'INSERT INTO paper_quote_audit(id,namespace,symbol,'
+            'observed_at,quote_at,price,accepted,reason,source)'
+            ' VALUES(?,?,?,?,?,?,?,?,?)',
+            [(i, 'paper_v2', 'SYM%06d' % i, '2026-12-11T09:15:00',
+              '2026-12-11T09:15:00', 100.0, 1, 'ok', 'FYERS_QUOTES')
+             for i in ids])
+        self.src_conn.commit()
+
+    def _quote_ids(self, conn):
+        return {r[0] for r in conn.execute(
+            'SELECT id FROM paper_quote_audit')}
+
+    def test_dropped_row_regression_id_zero_42000(self):
+        self._require_paging()
+        self._seed_quote_audit(range(42000))  # ids 0..41999
+        rep = dds.sync_target(
+            self.source, dds.WriteOnlyStore(self.target), NOW,
+            dry_run=False)
+        entry = rep['tables']['paper_quote_audit']
+        self.assertEqual(entry['read'], 42000)
+        self.assertEqual(entry['written'], 42000)
+        self.assertEqual(self._tgt_count('paper_quote_audit'), 42000)
+        self.assertEqual(self._quote_ids(self.tgt_conn),
+                         set(range(42000)))
+
+    def test_negative_and_zero_rowids_copied(self):
+        self._require_paging()
+        ids = list(range(-5, 16))  # -5..15, page 7 crosses zero
+        self._seed_quote_audit(ids)
+        with mock.patch.object(dds, 'PAGE_ROWS', 7):
+            rep = dds.sync_target(
+                self.source, dds.WriteOnlyStore(self.target), NOW,
+                dry_run=False)
+        self.assertEqual(
+            rep['tables']['paper_quote_audit']['written'], len(ids))
+        self.assertEqual(self._quote_ids(self.tgt_conn), set(ids))
+
+    # -- 11: parity at page-boundary row counts ------------------------------
+    def test_parity_page_boundary_counts(self):
+        self._require_paging()
+        page = 7
+        for n in (3 * page - 1, 3 * page, 3 * page + 1,
+                  page - 1, page, page + 1, 1):
+            with self.subTest(n=n):
+                self.src_conn.execute(
+                    'DELETE FROM paper_quote_audit')
+                self.tgt_conn.execute(
+                    'DELETE FROM paper_quote_audit')
+                self.src_conn.commit()
+                self.tgt_conn.commit()
+                ids = list(range(n))  # includes id 0
+                self._seed_quote_audit(ids)
+                with mock.patch.object(dds, 'PAGE_ROWS', page):
+                    rep = dds.sync_target(
+                        self.source,
+                        dds.WriteOnlyStore(self.target), NOW,
+                        dry_run=False)
+                entry = rep['tables']['paper_quote_audit']
+                self.assertEqual(entry['read'], n)
+                self.assertEqual(entry['written'], n)
+                self.assertFalse(entry['capped'])
+                self.assertEqual(self._quote_ids(self.tgt_conn),
+                                 set(ids))
+                src_rows = sorted(
+                    tuple(r) for r in self.src_conn.execute(
+                        'SELECT * FROM paper_quote_audit'))
+                tgt_rows = sorted(
+                    tuple(r) for r in self.tgt_conn.execute(
+                        'SELECT * FROM paper_quote_audit'))
+                self.assertEqual(tgt_rows, src_rows)
+
+    # -- 12: ties across a page boundary, incl. first row id 0 ---------------
+    def test_ties_across_page_boundary_with_id_zero(self):
+        self._require_paging()
+        # Rowid-paged table: every row shares one observed_at, ids
+        # start at 0, page 4 -> ties straddle every boundary.
+        self._seed_quote_audit(range(25))
+        # Col-paged tables: same trade_date ties (existing shape).
+        self.src_conn.executemany(
+            'INSERT INTO paper_price_bands(symbol,trade_date,'
+            'upper_price,lower_price,source) VALUES(?,?,?,?,?)',
+            [('SYM%02d' % i, '2026-12-10', 110.0, 90.0, 'test')
+             for i in range(25)])
+        self.src_conn.executemany(
+            'INSERT INTO daily_ohlcv(trade_date,symbol,close)'
+            ' VALUES(?,?,?)',
+            [('2026-12-10', 'SYM%02d' % i, 100.0) for i in range(25)])
+        self.src_conn.commit()
+        with mock.patch.object(dds, 'PAGE_ROWS', 4):
+            rep = dds.sync_target(
+                self.source, dds.WriteOnlyStore(self.target), NOW,
+                dry_run=False)
+        self.assertEqual(rep['status'], 'ok', rep['failed'])
+        self.assertEqual(self._quote_ids(self.tgt_conn),
+                         set(range(25)))
+        for table in ('paper_price_bands', 'daily_ohlcv'):
+            self.assertEqual(self._tgt_count(table), 25, table)
+            self.assertEqual(rep['tables'][table]['written'], 25,
+                             table)
+
+    # -- 13: cap / total cap keep the FIRST cap rows, incl. id 0 -------------
+    def test_cap_writes_first_cap_rows_including_id_zero(self):
+        self._require_paging()
+        self._seed_quote_audit(range(30))  # ids 0..29
+        with mock.patch.dict(dds.PLAN['paper_quote_audit'],
+                             {'cap': 10}), \
+                mock.patch.object(dds, 'PAGE_ROWS', 3):
+            rep = dds.sync_target(
+                self.source, dds.WriteOnlyStore(self.target), NOW,
+                dry_run=False)
+        entry = rep['tables']['paper_quote_audit']
+        self.assertTrue(entry['capped'])
+        self.assertEqual(entry['read'], 11)
+        self.assertEqual(entry['written'], 10)
+        self.assertEqual(self._quote_ids(self.tgt_conn),
+                         set(range(10)))
+
+    def test_total_cap_writes_first_rows_including_id_zero(self):
+        self._require_paging()
+        # paper_quote_audit is planned after paper_runs etc., all
+        # empty here, so a total cap of 10 truncates it mid-page:
+        # exactly ids 0..9 written, total_cap_hit reported.
+        self._seed_quote_audit(range(30))
+        with mock.patch.object(dds, 'PAGE_ROWS', 4):
+            rep = dds.sync_target(
+                self.source, dds.WriteOnlyStore(self.target), NOW,
+                dry_run=False, total_cap=10)
+        self.assertTrue(rep['total_cap_hit'])
+        self.assertEqual(rep['written'], 10)
+        self.assertEqual(self._quote_ids(self.tgt_conn),
+                         set(range(10)))
 
 
 if __name__ == '__main__':

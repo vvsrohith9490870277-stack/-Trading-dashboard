@@ -526,10 +526,19 @@ def _page_sql(entry, bound, cursor, limit):
     ascending insertion order, so a partial copy stays a valid
     prefix of the chain. The two 'col' tables keep their existing
     index seek on the window column instead of scanning.
+
+    The first page carries NO rowid lower bound: rowids can be
+    zero or negative (explicit-id inserts), and a `rowid > 0`
+    start silently dropped those rows (42,000 seeded quote-audit
+    rows with ids 0..41999 copied 41,999). Later pages seek with
+    `rowid > <last rowid seen>`, which is exact for any rowid.
     """
     table = entry['table']
     if entry['mode'] == 'small':
-        where, args = 'rowid > ?', [cursor[0] if cursor else 0]
+        if cursor is None:
+            where, args = '1', []
+        else:
+            where, args = 'rowid > ?', [cursor[0]]
         order = 'rowid'
     elif entry.get('page_by') == 'col':
         col = entry['col']
@@ -547,8 +556,9 @@ def _page_sql(entry, bound, cursor, limit):
         if entry.get('extra_or'):
             where = '(%s OR (%s))' % (where, entry['extra_or'])
             args += [bound] * entry['extra_or'].count('?')
-        where += ' AND rowid > ?'
-        args.append(cursor[0] if cursor else 0)
+        if cursor is not None:
+            where += ' AND rowid > ?'
+            args.append(cursor[0])
         order = 'rowid'
     return ('SELECT rowid AS %s, * FROM %s WHERE %s'
             ' ORDER BY %s LIMIT ?'
