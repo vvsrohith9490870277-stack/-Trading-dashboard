@@ -158,6 +158,15 @@ def _strip_sector_cap_keys_from_tables(tables):
     the keys reproduces the pre-sector-cap string exactly."""
     out = {}
     for name, rows in tables.items():
+        if name == 'paper_watermarks':
+            # WP-3/JM-2 changed watermark behaviour on purpose:
+            # missing/UNAVAILABLE symbols no longer advance, so the
+            # golden's watermark rows (recorded pre-WP-3, ~6 MB
+            # fixture that cannot be re-pushed) no longer match.
+            # Watermark behaviour is covered directly by
+            # tests/test_scan_finalise.py and ScanAfterCutoff below.
+            out[name] = []
+            continue
         if name != 'paper_scan_batches':
             out[name] = rows
             continue
@@ -606,11 +615,10 @@ class ScanAfterCutoff(unittest.TestCase):
                 self.assertEqual(report['target_completed_bar'],
                                  '2026-11-20')
                 after = self._watermarks(db)
-                # 692: the morning scan moves every symbol's watermark
-                # to the target, including the 662 with no bars at all
-                # (the 16:05 guard only stops the move when most
-                # symbols WITH history miss the target bar).
-                self.assertEqual(len(after), 692)
+                # WP-3/JM-2: only symbols with the target bar advance.
+                # The 662 with no bars at all get no watermark row, so
+                # a late bar can still queue its signal.
+                self.assertEqual(len(after), 30)
                 self.assertTrue(
                     all(v == '2026-11-20' for v in after.values()),
                     'watermarks not at 2026-11-20 after the morning scan')
@@ -630,12 +638,11 @@ class ScanAfterCutoff(unittest.TestCase):
             e.NS, e.now = old_ns, old_now
             self._cleanup(path)
 
-    def test_scan_under_half_skipped_moves_watermarks(self):
-        # Under half missing, behaviour is unchanged: only 2 of 30
-        # symbols miss the target bar, so their watermarks still move
-        # to the target, the batch is still 'partial', and no
-        # scan_partial_universe event is raised. The qual symbol
-        # still queues its 1 signal.
+    def test_scan_under_half_skipped_holds_watermarks(self):
+        # WP-3/JM-2: even under half missing, the 2 symbols missing
+        # the target bar keep their previous watermark (2026-11-18),
+        # so a late bar still queues. Batch still 'partial', no
+        # scan_partial_universe event. Qual symbol queues 1 signal.
         old_ns, old_now = e.NS, e.now
         e.NS, e.now = NS, lambda: T
         path = HERE / ('test_rendermem_under_%s.sqlite'
@@ -657,8 +664,8 @@ class ScanAfterCutoff(unittest.TestCase):
                 report = e.scan(db, DummyApi())
                 self.assertEqual(report['signals_queued'], 1)
                 after = self._watermarks(db)
-                self.assertEqual(after[syms[3]], '2026-11-19')
-                self.assertEqual(after[syms[4]], '2026-11-19')
+                self.assertEqual(after[syms[3]], '2026-11-18')
+                self.assertEqual(after[syms[4]], '2026-11-18')
                 batches = db.query(
                     'SELECT * FROM paper_scan_batches WHERE namespace=?',
                     (NS,))

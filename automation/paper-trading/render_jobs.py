@@ -225,10 +225,10 @@ def run_job(store, namespace, job, session_day, owner_id, runner):
     on the budget reserve), the attempt is recorded 'partial'
     with exit_code 0 and the report fields merged into result_json
     (sync-partial brief Task 2, P5-01) — so the day is not counted
-    as done and one bounded evening retry stays possible. Other
-    jobs keep today's behaviour: a scan whose report says 'partial'
-    is still recorded 'ok' on exit 0, so the I23 scan retry is not
-    reopened. The runner's returned dict is never modified; the
+    as done and one bounded evening retry stays possible. WP-3/JM-2:
+    scan and scan_finalise get the same treatment — a partial scan
+    is never recorded 'ok'/done; bounded retries (attempt cap in
+    render_app) plus the 09:10 finalise replace the old behaviour. The runner's returned dict is never modified; the
     stored result_json merges in this attempt's start (the breaker
     count).
     """
@@ -317,7 +317,8 @@ def run_job(store, namespace, job, session_day, owner_id, runner):
              json.dumps({**result, 'starts': starts}),
              namespace, job, session_day))
         return result
-    status = ('partial' if job == 'sync_history'
+    status = ('partial' if job in ('sync_history', 'scan',
+                                   'scan_finalise')
               and isinstance(result, dict)
               and result.get('report_status') == 'partial' else
               ('blocked' if isinstance(sim, str)
