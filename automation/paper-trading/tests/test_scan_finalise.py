@@ -59,7 +59,8 @@ class EngineScanFinaliseTests(unittest.TestCase):
             (e.NS, strategy, symbol))
         return rows[0]['bar_date'] if rows else None
 
-    def run_scan(self, frame, clock=WED_0850, gate=None):
+    def run_scan(self, frame, clock=WED_0850, gate=None,
+                 bootstrap=False):
         end = str(frame['trade_date'].max())
         with patch.object(e, 'now', return_value=clock), \
                 patch.object(e, 'universe',
@@ -70,7 +71,7 @@ class EngineScanFinaliseTests(unittest.TestCase):
                              side_effect=gate or make_gate()), \
                 patch.object(e, 'indicator',
                              side_effect=make_indicator(1)):
-            return e.scan(self.db, None)
+            return e.scan(self.db, None, bootstrap=bootstrap)
 
     def test_minority_missing_watermark_held_late_bar_queues(self):
         # 1 of 4 symbols missing the target bar (minority): the old
@@ -113,6 +114,39 @@ class EngineScanFinaliseTests(unittest.TestCase):
         self.run_scan(frame, gate=gate)
         self.assertEqual(self.wm(1, 'BBB-EQ'), '2026-11-08')
         self.assertEqual(self.wm(1, 'AAA-EQ'), '2026-11-09')
+
+    def test_bootstrap_writes_all_watermarks_normal_scan_holds(self):
+        # WP-3 rework: bootstrap / trial init writes a watermark for
+        # every symbol (PASS, UNAVAILABLE gate, and missing target
+        # bar alike), exactly as on main; a normal scan afterwards
+        # still holds the UNAVAILABLE and missing symbols.
+        def gate(g, benchmark, target):
+            sym = str(g['symbol'].iloc[0]) if len(g) else None
+            if sym == 'BBB-EQ':
+                return {'status': 'UNAVAILABLE',
+                        'reasons': ['incomplete_latest_200_session_'
+                                    'stock_history']}
+            return {'status': 'PASS', 'relative63': 0.12,
+                    'volume_ratio': 1.3}
+
+        frame = pd.concat([
+            frame_for(['AAA-EQ', 'BBB-EQ'], end='2026-11-09'),
+            frame_for(['CCC-EQ'], end='2026-11-06')], ignore_index=True)
+        self.run_scan(frame, gate=gate, bootstrap=True)
+        for sym in ('AAA-EQ', 'BBB-EQ', 'CCC-EQ'):
+            for strategy in range(1, 8):
+                self.assertEqual(self.wm(strategy, sym), '2026-11-09',
+                                 (strategy, sym))
+        # Normal scan: rewind strategy 1 and prove the hold still
+        # applies to the UNAVAILABLE and missing symbols only.
+        self.db.batch([(
+            'UPDATE paper_watermarks SET bar_date=? WHERE namespace=? '
+            'AND strategy=1 AND symbol=?', ('2026-11-08', e.NS, sym))
+            for sym in ('AAA-EQ', 'BBB-EQ', 'CCC-EQ')])
+        self.run_scan(frame, gate=gate)
+        self.assertEqual(self.wm(1, 'AAA-EQ'), '2026-11-09')
+        self.assertEqual(self.wm(1, 'BBB-EQ'), '2026-11-08')
+        self.assertEqual(self.wm(1, 'CCC-EQ'), '2026-11-08')
 
     def test_finalise_stamps_final_and_records_missing(self):
         for sym in ('AAA-EQ', 'BBB-EQ', 'CCC-EQ', 'DDD-EQ'):

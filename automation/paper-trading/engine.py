@@ -1195,9 +1195,12 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
     if snapshot_only:continue
     previous=wm.get(key)
     if bootstrap or previous is None:
-     # WP-3/JM-2: an UNAVAILABLE gate is missing data, not a decision;
-     # latching the watermark would block the symbol forever.
-     if gate['status']!='UNAVAILABLE':_stm_append(db,stm,('INSERT INTO paper_watermarks(namespace,strategy,symbol,bar_date) VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,bar)))
+     # WP-3/JM-2: on a normal scan an UNAVAILABLE gate is missing
+     # data, not a decision; latching the watermark would block the
+     # symbol forever. Bootstrap / trial init is different: it must
+     # write a watermark for every symbol exactly as on main, or the
+     # trial comparison sees no rows and init is not idempotent.
+     if bootstrap or gate['status']!='UNAVAILABLE':_stm_append(db,stm,('INSERT INTO paper_watermarks(namespace,strategy,symbol,bar_date) VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,bar)))
      continue
     if previous>=bar:continue
     newbars=f[(f.trade_date>previous)&(f.trade_date>=datetime.fromisoformat(p['entry_at']).date().isoformat())] if p else f.iloc[0:0]
@@ -1322,9 +1325,13 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
                                universe_symbols=len(with_data) if with_data else len(syms),
                                target_completed_bar=str(target)))
  for sym in sorted(set(skipped)):
-  # WP-3/JM-2: skipped (missing target bar / no usable history) symbols
-  # never move their watermarks, majority or minority: moving them made
-  # the next scan see no new bar and silently drop the signal.
+  # WP-3/JM-2: on a normal scan skipped (missing target bar / no
+  # usable history) symbols never move their watermarks, majority or
+  # minority: moving them made the next scan see no new bar and
+  # silently drop the signal. Bootstrap / trial init still latches
+  # every skipped symbol at the target, as on main.
+  if bootstrap and not snapshot_only:
+   for strategy in range(1,8):_stm_append(db,stm,('INSERT INTO paper_watermarks VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,str(target))))
   for strategy in range(1,8):_stm_append(db,stm,('INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,strategy,symbol) DO UPDATE SET qualified=0,checklist_json=excluded.checklist_json,scanned_at=excluded.scanned_at',(NS,str(target),strategy,sym,0,js({'data_current':False,'reason':'NOT_EVALUATED_PREFILTER','prefilter':gates[sym],'entry_evaluated':False,'all_filters_satisfied':None}),'{}',t.isoformat())))
  _flush_stm(db,stm)
  for sym,decisions in strategy_audit.items():audit_events.append(al.event(sys.modules[__name__],'strategy_decisions',symbol=sym,bar_date=str(target),decisions=decisions))

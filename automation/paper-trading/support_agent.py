@@ -15,6 +15,7 @@ from datetime import date, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 import reconciliation as rec
 import capital
+import support_monitor
 import support_taxonomy as taxonomy
 import support_severity as sev
 
@@ -2147,6 +2148,11 @@ OPS_FYERS_BUDGET_LIMIT = 4000
 OPS_RENDER_MEMORY_LIMIT_MB = 450
 OPS_HEARTBEAT_STALE_S = 600
 OPS_JOB_SLOT_GRACE_MIN = 30
+# Cleared-finding resolution lookback: an OPEN ops finding left
+# behind on an earlier session day still resolves on a later clean
+# pass, up to this many previous session days back. Older findings
+# are left alone (a human decision, not an auto-resolve).
+OPS_RESOLVE_LOOKBACK_SESSION_DAYS = 7
 # I13 year-end warning: warn from 16 days before an end date, so a
 # calendar / charge policy still ending 31 Dec 2026 warns from
 # 15 Dec 2026 IST. The dates themselves are frozen and never edited
@@ -2227,7 +2233,35 @@ def detect_turso_read_blocked(error_text, session_day):
                         f'turso_read_blocked:{session_day}', 'SEV1', details)
 
 
-def _detect_render_health(snapshot, day, now):
+def _worker_window_opened_at(config, now):
+    """When today's worker window opened (IST datetime), or None.
+
+    The worker runs only from 2 minutes before the session open to
+    the session close (render_app._worker_window_open); outside
+    that window a stale heartbeat is expected, not a fault. The
+    session window itself comes from
+    support_monitor.session_window_for, the light mirror of
+    render_app.session_window (a cross-check test pins the two to
+    agree); importing render_app here would be circular
+    (render_app -> support_agent_render -> support_agent) and
+    would pull the whole supervisor stack into the support agent.
+    None on a non-trading day or outside the verified calendar.
+    """
+    local = now.astimezone(IST) if getattr(now, 'tzinfo', None) \
+        else now.replace(tzinfo=IST)
+    window = support_monitor.session_window_for(
+        config or CFG, local.date())
+    if not window:
+        return None
+    opened = datetime.combine(local.date(), window[0], tzinfo=IST) \
+        - timedelta(minutes=2)
+    closes = datetime.combine(local.date(), window[1], tzinfo=IST)
+    if not opened <= local < closes:
+        return None
+    return opened
+
+
+def _detect_render_health(snapshot, day, now, config=None):
     """SEV1 when Render memory is over the 450 MB cap; SEV2 when the
     worker heartbeat is stale by more than 10 minutes.
 
@@ -2235,7 +2269,13 @@ def _detect_render_health(snapshot, day, now):
     rss_mb is the same value in the snapshot) plus job children
     (children_rss_mb), which are separate processes. Comparing the
     supervisor alone misses a fat job child (should-fix, Grok review
-    2.1 item 6)."""
+    2.1 item 6).
+
+    The heartbeat check only applies while the worker window is
+    open and at least OPS_HEARTBEAT_STALE_S has passed since it
+    opened, so the 07:45 ops pass, the minutes after the close and
+    holidays no longer flag a worker that is meant to be stopped,
+    and a normal start is not flagged either."""
     findings = []
     memory = snapshot.get('memory_mb')
     if memory is None:
@@ -2264,11 +2304,17 @@ def _detect_render_health(snapshot, day, now):
         except (TypeError, ValueError):
             heartbeat_age = None
     if heartbeat_age is not None and heartbeat_age > OPS_HEARTBEAT_STALE_S:
-        findings.append(_ops_finding(
-            'render_health', f'render_health:heartbeat:{day}', 'SEV2',
-            {'reason': 'worker_heartbeat_stale',
-             'last_heartbeat_age_s': heartbeat_age,
-             'heartbeat_stale_seconds': OPS_HEARTBEAT_STALE_S}))
+        opened = _worker_window_opened_at(config, now)
+        local = now.astimezone(IST) if getattr(now, 'tzinfo', None) \
+            else now.replace(tzinfo=IST)
+        if opened is not None and local >= opened + timedelta(
+                seconds=OPS_HEARTBEAT_STALE_S):
+            findings.append(_ops_finding(
+                'render_health', f'render_health:heartbeat:{day}',
+                'SEV2',
+                {'reason': 'worker_heartbeat_stale',
+                 'last_heartbeat_age_s': heartbeat_age,
+                 'heartbeat_stale_seconds': OPS_HEARTBEAT_STALE_S}))
     return findings
 
 
@@ -2400,6 +2446,10 @@ def _charge_policy_valid_through(config):
             (ROOT / 'charge_policy.json').read_text(encoding='utf8'))
     except Exception:
         return None
+    if not isinstance(policy, dict):
+        # Valid JSON but not an object (list, string, number):
+        # same as unreadable, never an AttributeError in the pass.
+        return None
     return policy.get('valid_through')
 
 
@@ -2452,7 +2502,7 @@ def _detect_calendar_expiry(config, day, now):
 
 
 def _ops_detector_render_health(snapshot, config, day, now, budget):
-    return _detect_render_health(snapshot, day, now)
+    return _detect_render_health(snapshot, day, now, config=config)
 
 
 def _ops_detector_job_slots(snapshot, config, day, now, budget):
@@ -2687,9 +2737,10 @@ OPS_PASS_DETECTORS = (
 )
 
 # Finding detector names the ops pass owns. At the end of a pass,
-# today's OPEN findings from a detector that ran successfully but
-# were not re-detected are resolved (should-fix, Grok review 2.1
-# item 4). turso_read_blocked is deliberately not here: it is
+# OPEN findings from today and the previous 7 session days, from a
+# detector that ran successfully but were not re-detected, are
+# resolved (should-fix, Grok review 2.1 item 4). turso_read_blocked
+# is deliberately not here: it is
 # reported from cycle errors, and a quiet ops pass does not prove
 # the block cleared.
 OPS_DETECTOR_NAMES = (
@@ -2716,46 +2767,115 @@ def _store_rows_read(db):
         return None, 'rows_read_unavailable'
 
 
-def _resolve_cleared_ops_findings(db, namespace, day, covered, detected,
-                                  stamp, probed_views=None):
-    """Resolve today's OPEN ops findings not re-detected this pass.
+def _ops_resolve_earliest_day(day, config=None):
+    """Earliest session_day the resolver may touch: the
+    OPS_RESOLVE_LOOKBACK_SESSION_DAYS-th previous session day
+    before `day` (today itself is always included by the caller).
+    Walks the calendar with is_trading_day, capped so a broken
+    config cannot loop forever."""
+    try:
+        cur = date.fromisoformat(str(day)[:10])
+    except ValueError:
+        return str(day)
+    remaining = OPS_RESOLVE_LOOKBACK_SESSION_DAYS
+    earliest = cur
+    for _ in range(31):
+        if remaining <= 0:
+            break
+        cur -= timedelta(days=1)
+        if is_trading_day(cur, cfg=config):
+            remaining -= 1
+            earliest = cur
+    return earliest.isoformat()
 
-    Only detectors in `covered` (ran successfully this pass) are
-    considered, so a failing detector never resolves its findings.
-    A vercel_dashboard_health finding resolves only when its own
-    view is in `probed_views` (really probed this pass and not
-    re-detected, i.e. healthy); unprobed views stay unchanged.
-    Transitions go through transition_finding (append-only, support
-    tables only). Returns (resolved_count, errors)."""
+
+def _resolve_cleared_ops_findings(db, namespace, day, covered, detected,
+                                  stamp, probed_views=None,
+                                  budget=None, config=None):
+    """Resolve OPEN ops findings not re-detected this pass.
+
+    Covers today plus the previous
+    OPS_RESOLVE_LOOKBACK_SESSION_DAYS session days, so a finding
+    left OPEN on an earlier day does not stay OPEN forever; older
+    findings are left alone. Only detectors in `covered` (ran
+    successfully this pass) are considered, so a failing detector
+    never resolves its findings. A vercel_dashboard_health finding
+    resolves only when its own view is in `probed_views` (really
+    probed this pass and not re-detected, i.e. healthy); unprobed
+    views stay unchanged. A SEV1/SEV2 finding from yesterday that
+    was never notified (no i22_notified_at evidence) is not
+    resolved yet: delivery scans today and yesterday, so resolving
+    it here would suppress its first alert; a later clean pass
+    resolves it once delivered. Older unnotified findings do
+    resolve, because delivery never scans them again.
+    Transitions go through transition_finding (append-only,
+    support tables only).
+
+    The one SELECT is charged against the ops-pass read budget
+    (300 rows / 5 statements) when `budget` is given: its LIMIT is
+    the rows the budget has left, newest session_day first, so
+    today's findings are never starved by stale ones and whatever
+    does not fit stays OPEN for the next pass. With no budget the
+    LIMIT is the 300-row cap and nothing is charged.
+    Returns (resolved_count, errors)."""
     covered = [d for d in OPS_DETECTOR_NAMES if d in covered]
     if not covered:
         return 0, []
+    if budget is not None:
+        limit = budget.max_rows - budget.rows
+        if budget.max_statements - budget.statements < 1 or limit < 1:
+            # No read budget left this pass: leave every finding
+            # for the next pass rather than break the cap.
+            return 0, []
+    else:
+        limit = 300
     placeholders = ','.join('?' * len(covered))
+    earliest = _ops_resolve_earliest_day(day, config=config)
     try:
         rows = db.query(
             'SELECT finding_id,detector,correlation_id,status,'
-            'status_seq,details_json FROM support_findings f'
-            ' WHERE namespace=? AND session_day=?'
+            'status_seq,session_day,severity,details_json'
+            ' FROM support_findings f'
+            ' WHERE namespace=? AND session_day>=? AND session_day<=?'
             f' AND detector IN ({placeholders})'
             ' AND status_seq=(SELECT MAX(status_seq)'
             ' FROM support_findings'
             ' WHERE namespace=f.namespace'
-            ' AND finding_id=f.finding_id)',
-            (namespace, day, *covered))
+            ' AND finding_id=f.finding_id)'
+            ' ORDER BY session_day DESC, finding_id LIMIT ?',
+            (namespace, earliest, day, *covered, limit))
     except Exception as ex:  # noqa: BLE001 - resolve is best effort
         return 0, [f'resolve_error:{type(ex).__name__}']
+    if budget is not None:
+        # len(rows) <= limit = rows the budget had left, and one
+        # statement was reserved above, so this cannot raise.
+        budget.charge(rows=len(rows))
+    try:
+        yesterday = (date.fromisoformat(str(day)[:10])
+                     - timedelta(days=1)).isoformat()
+    except ValueError:
+        yesterday = None
     resolved = 0
     errors = []
     for row in rows:
         try:
-            chain = json.loads(row.get('details_json') or '{}').get(
-                '_chain', {})
+            details = json.loads(row.get('details_json') or '{}')
         except Exception:
-            chain = {}
+            details = {}
+        chain = details.get('_chain', {})
         status = chain.get('status', row.get('status'))
         if status != 'OPEN':
             continue
         if (row.get('detector'), row.get('correlation_id')) in detected:
+            continue
+        if (yesterday is not None
+                and row.get('session_day') == yesterday
+                and chain.get('severity', row.get('severity'))
+                in ('SEV1', 'SEV2')
+                and not details.get('i22_notified_at')):
+            # Yesterday's never-notified alert: delivery still
+            # scans yesterday, so leave it OPEN for its first
+            # alert instead of resolving it away.
             continue
         if row.get('detector') == 'vercel_dashboard_health':
             view = str(row.get('correlation_id') or '').rsplit(
@@ -2785,9 +2905,10 @@ def run_ops_pass(db, namespace, snapshot, config, now=None, detectors=None,
     and stops the pass. Findings already recorded stand, and the
     pass's support_detector_runs row records the error.
 
-    At the end of the pass, today's OPEN ops findings from detectors
-    that ran successfully but were not re-detected are transitioned
-    to RESOLVED (so reminders stop and the RESOLVED message fires);
+    At the end of the pass, OPEN ops findings from today and the
+    previous 7 session days, from detectors that ran successfully
+    but were not re-detected, are transitioned to RESOLVED (so
+    reminders stop and the RESOLVED message fires);
     a resolved finding that recurs is transitioned back to OPEN.
     The store's real rows_read delta around the whole pass (detector
     reads, finding recording and resolve reads) is measured and
@@ -2868,7 +2989,8 @@ def run_ops_pass(db, namespace, snapshot, config, now=None, detectors=None,
                     f'record_error:{name}:{type(ex).__name__}')
     resolved, resolve_errors = _resolve_cleared_ops_findings(
         db, namespace, day, covered, detected, stamp,
-        probed_views=set(_VERCEL_PROBED_THIS_PASS))
+        probed_views=set(_VERCEL_PROBED_THIS_PASS),
+        budget=budget, config=config)
     errors.extend(resolve_errors)
     error = '; '.join(errors) if errors else None
     run_id = f'ops:{day}:{uuid.uuid4().hex[:12]}'

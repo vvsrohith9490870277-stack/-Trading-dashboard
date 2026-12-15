@@ -617,8 +617,17 @@ class ScanAfterCutoff(unittest.TestCase):
                 after = self._watermarks(db)
                 # WP-3/JM-2: only symbols with the target bar advance.
                 # The 662 with no bars at all get no watermark row, so
-                # a late bar can still queue its signal.
+                # a late bar can still queue its signal. Of the 30
+                # fixture symbols, 29 advance to 2026-11-20; the one
+                # differing value is 3MINDIA-EQ (syms[1], the fixture's
+                # invalid-OHLC symbol), whose prefilter gate is
+                # UNAVAILABLE, so WP-3 holds its watermark at the
+                # seeded 2026-11-18 (all 7 strategies) instead of
+                # latching it to 2026-11-20 as pre-WP-3 code did.
+                # That hold is the intended behaviour: missing /
+                # unusable data is not a decision.
                 self.assertEqual(len(after), 30)
+                self.assertEqual(after.pop('3MINDIA-EQ'), '2026-11-18')
                 self.assertTrue(
                     all(v == '2026-11-20' for v in after.values()),
                     'watermarks not at 2026-11-20 after the morning scan')
@@ -955,10 +964,21 @@ class RerunIdempotent(unittest.TestCase):
         # row's report_json differs too. Every other table must match
         # the golden exactly, and the batch report must match except
         # for signals_queued.
+        # WP-3 rework: route both sides through the same strip
+        # helper as ScanGolden. It blanks paper_watermarks (golden
+        # recorded pre-WP-3 watermark behaviour; covered directly
+        # by test_scan_finalise.py / ScanAfterCutoff) and strips
+        # sector-cap keys from scan-batch report_json. Every other
+        # table (signals, qualifier/prefilter states, data audit)
+        # is still compared exactly, so a rerun that changes them
+        # still fails here.
         self.assertEqual(
-            {k: v for k, v in tables.items()
+            {k: v for k, v in
+             _strip_sector_cap_keys_from_tables(tables).items()
              if k != 'paper_scan_batches'},
-            {k: v for k, v in want['tables'].items()
+            {k: v for k, v in
+             _strip_sector_cap_keys_from_tables(
+                 want['tables']).items()
              if k != 'paper_scan_batches'},
             'tables differ')
         self.assertEqual(batches[0][1], '2026-11-19')

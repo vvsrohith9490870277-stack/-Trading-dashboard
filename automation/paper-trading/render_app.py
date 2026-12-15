@@ -166,6 +166,11 @@ PARTIAL_REPORT_KINDS = {'sync_history': 'sync-history', 'scan': 'scan',
 # ~09:15 at 15-min spacing) plus one 09:10 finalise, each repair sync
 # capped at 40 history requests (engine sync_budget).
 SCAN_PARTIAL_MAX_ATTEMPTS = 3
+# WP-3: window in which scan_finalise outranks a scan catch-up retry.
+# The finalise time itself comes from top_pick_policy.json
+# (final_stamp_time_ist) and the schedule; this is only the
+# supervisor's preference window, not the D5 late cutoff.
+SCAN_FINALISE_WINDOW = (dt_time(9, 10), dt_time(9, 40))
 
 
 def job_rss_cap_mb():
@@ -1082,7 +1087,8 @@ class Supervisor:
         # when a retry was also due this tick. The finalise scan
         # itself repairs missing bars (bounded sync), so no signal
         # is lost by preferring it.
-        if dt_time(9, 10) <= now.time() < dt_time(9, 40) and \
+        if SCAN_FINALISE_WINDOW[0] <= now.time() \
+                < SCAN_FINALISE_WINDOW[1] and \
                 'scan_finalise' not in (completed or set()) and \
                 'scan_finalise' not in self.breakers:
             finalise = next(
