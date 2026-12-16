@@ -8,6 +8,7 @@ import {istTime} from './format';
 import {Callout, Loading} from './ui';
 import './portal.css';
 import {AUTO_REFRESH_MS, autoRefreshAllowed} from '../refreshPolicy';
+import Sev1Banner from '../Sev1Banner';
 import {nextRefreshToken, refreshToken} from '../refreshToken';
 
 const PaperDesk = lazy(() => import('./PaperDesk'));
@@ -61,6 +62,7 @@ export default function Portal() {
       </nav>
       <span className="ad-rail-guard"><ShieldCheck size={13}/>Paper only · read-only · no broker access</span>
     </div>
+    <Sev1Banner refreshKey={refreshKey}/>
     {book === TOP_PICKS_BOOK && <div className="ad-book-banner"><Callout tone="warn" title={TOP_PICKS_LABEL}>Filtered view of paper_v2: only trades from rank = 1 Top Picks (1 stock per strategy) are included. Unfilled Top Picks are not included. Full-book figures that do not apply to this subset are shown as not applicable, never estimated. <Link href={bookHref(loc.pathname + loc.search, ACTIVE_BOOK)}>Back to live book</Link></Callout></div>}
     {book === ARCHIVE_BOOK && <div className="ad-book-banner"><Callout tone="warn" title={ARCHIVE_LABEL}>Read-only history. No trades are added here. The live book is paper_v2. <Link href={bookHref(loc.pathname + loc.search, ACTIVE_BOOK)}>Back to live book</Link></Callout></div>}
     <main className="ad-main">

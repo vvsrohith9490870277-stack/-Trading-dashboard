@@ -115,7 +115,8 @@ describe('top_picks portal shell', () => {
     expect(document.body.textContent).not.toMatch(/NaN|undefined|Infinity/);
 
     await waitFor(() => expect(apiCalls(calls).length).toBeGreaterThan(0));
-    for (const [u, options] of apiCalls(calls)) {
+    // JM-22: insights banner read carries no book param (live namespace).
+    for (const [u, options] of apiCalls(calls).filter(([u]) => !u.includes('view=insights'))) {
       expect(new URLSearchParams(u.split('?')[1]).get('book')).toBe('top_picks');
       expect(u).not.toContain('refresh=1');
       expect(options?.cache).not.toBe('no-store');
@@ -165,7 +166,8 @@ describe('top_picks screens render cleanly with cappedLedger: null and empty sta
     await screen.findByText(heading);
     expect((await screen.findAllByText(TOP_PICKS_LABEL)).length).toBeGreaterThan(0);
     expect(document.body.textContent).not.toMatch(/NaN|undefined|Infinity/);
-    for (const [u, options] of apiCalls(calls)) {
+    // JM-22: insights banner read carries no book param (live namespace).
+    for (const [u, options] of apiCalls(calls).filter(([u]) => !u.includes('view=insights'))) {
       expect(new URLSearchParams(u.split('?')[1]).get('book')).toBe('top_picks');
       expect(u).not.toContain('refresh=1');
       expect(options?.cache).not.toBe('no-store');
