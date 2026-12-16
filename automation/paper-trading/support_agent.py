@@ -3123,6 +3123,26 @@ def _detect_archive_coverage(db, config, day, now, budget):
     if not missing:
         return []
     if len(missing) == len(dates):
+        # WP-A (SM-9): distinguish a truly empty archive from the
+        # known-incomplete backfill (archive exists, max date far
+        # behind the checked window). The latter is one stable
+        # SEV2 known-blocked finding naming the archive max date,
+        # not a fresh SEV1 every evening. MAX on the (trade_date,
+        # symbol) primary key; charges the 1 row returned.
+        rows = db.query(
+            'SELECT MAX(trade_date) AS max_date'
+            ' FROM bhavcopy_series_archive')
+        budget.charge(len(rows))
+        max_date = rows[0].get('max_date') if rows else None
+        if max_date and str(max_date) < dates[-1]:
+            return [_ops_finding(
+                'archive_coverage',
+                'archive_coverage:backfill_incomplete', 'SEV2',
+                {'reason': 'archive_backfill_incomplete',
+                 'known_blocked': True,
+                 'archive_max_date': str(max_date),
+                 'checked_dates': dates,
+                 'missing_dates': missing})]
         severity, reason = 'SEV1', 'archive_empty'
     elif dates[0] in missing:
         severity, reason = 'SEV1', 'archive_stalled'
