@@ -1,6 +1,6 @@
 {
- "version":"FYERS_STANDARD_NSE_DELIVERY_ESTIMATE_2026_11_09_v2",
- "effective_from":"2026-11-07","valid_through":"2026-12-31","retrieved_on_IST":"2026-11-07",
+ "version":"FYERS_STANDARD_NSE_DELIVERY_ESTIMATE_2026_12_16_v3",
+ "effective_from":"2026-11-07","valid_through":"2027-12-31","retrieved_on_IST":"2026-12-16",
  "mode":"PAPER_ESTIMATE_NOT_ACTUAL_BILL","broker_plan":"Standard assumed; Prime and promotional exemptions not assumed",
  "rates":{"brokerage":"min(20 INR,0.3% per executed order)","stt":"0.1% delivery both sides; account/day cumulative rounded nearest INR","exchange":"0.0030699% both sides","sebi":"0.0001% both sides","ipft":"0.0000001% both sides","stamp":"0.015% buy; cumulative day paise rounding","gst":"18% brokerage+exchange+SEBI+IPFT; DP GST separate","dp":"12.50 INR plus 18% GST, once per ISIN/day on overnight delivery sell","cash_clearing":"0 assumed; separate clearing charges shown for derivatives, not cash"},
  "effective_dates":{"delivery_brokerage":"2024-10-01","exchange_ipft_split":"2026-03-01","dp_support_article_updated":"2025-06-24","stt_statutory_page_updated":"2026-04-17"},

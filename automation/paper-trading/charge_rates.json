@@ -1,5 +1,5 @@
 {
-  "charge_policy_version": "FYERS_STANDARD_NSE_DELIVERY_ESTIMATE_2026_11_09_v2",
+  "charge_policy_version": "FYERS_STANDARD_NSE_DELIVERY_ESTIMATE_2026_12_16_v3",
   "note": "Numeric form of the dated rates described in charge_policy.json. Rates are exact fractions (num/den) so paise arithmetic stays integer. Changing any rate needs a new charge_policy.json version, a matching charge_policy_version here, and a refreshed freeze_lock.json.",
   "brokerage": {"num": 3, "den": 1000, "cap_paise": 2000, "source_text": "min(20 INR,0.3% per executed order)"},
   "exchange": {"num": 30699, "den": 1000000000, "source_text": "0.0030699% both sides"},

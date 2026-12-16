@@ -242,7 +242,7 @@ class PaperTests(unittest.TestCase):
  def test_expire_old_entry(self):
   s=self.signal(eligible='2026-11-06');self.assertFalse(e.fill(self.db,s,self.quote(),T)['filled']);r=self.db.query('SELECT status FROM paper_signals WHERE namespace=?',(e.NS,));self.assertEqual(r[0]['status'],'expired')
  def test_session_dates(self):
-  self.assertFalse(e.is_open(datetime(2026,11,10,10,tzinfo=e.IST)));self.assertTrue(e.is_open(datetime(2026,11,8,14,30,tzinfo=e.IST)));self.assertFalse(e.is_open(datetime(2026,11,8,15,20,tzinfo=e.IST)));self.assertFalse(e.is_open(datetime(2027,1,4,10,tzinfo=e.IST)))
+  self.assertFalse(e.is_open(datetime(2026,11,10,10,tzinfo=e.IST)));self.assertTrue(e.is_open(datetime(2026,11,8,14,30,tzinfo=e.IST)));self.assertFalse(e.is_open(datetime(2026,11,8,15,20,tzinfo=e.IST)));self.assertTrue(e.is_open(datetime(2027,1,4,10,tzinfo=e.IST)));self.assertFalse(e.is_open(datetime(2028,1,4,10,tzinfo=e.IST)))  # WP-2: 2027 verified, 2028 still fails closed
  def test_completed_candle_guard(self):
   self.assertEqual(str(e.completed_day(T)),'2026-11-08');self.assertEqual(str(e.completed_day(T.replace(hour=16))),'2026-11-09')
  def test_atomic_batch_failure(self):
