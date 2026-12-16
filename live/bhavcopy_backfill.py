@@ -26,8 +26,10 @@ Usage:
 
 Exit codes (the printed JSON result carries the same decision in
 'exit_code', plus 'exit_reason'):
-  0 = complete (coverage meets archive_min_coverage) or nothing was
-      requested (no dates missing under --retry-missing).
+  0 = complete (coverage over real sessions — no_session holidays
+      excluded — meets archive_min_coverage, with at least one date
+      ingested) or nothing was requested (no dates missing under
+      --retry-missing). A run that ingests 0 dates never exits 0.
   2 = incomplete: the run finished the requested days below coverage
       (a resume loop retries soon).
   3 = aborted on consecutive fetch failures (e.g. NSE 403 on every
@@ -822,7 +824,17 @@ def main(argv=None):
         out = [{'date': d, 'status': 'no_session_known'} for d in skipped_known] + out
 
     ingested = [x for x in out if x.get('status') in ('ingested', 'parsed')]
-    coverage = len(ingested) / len(days) if days else 0
+    # Coverage is over real sessions only: a no_session date (NSE 404 for
+    # every archive form / TradDt mismatch) is a holiday the config
+    # calendar does not know (config holidays cover only late 2026), not
+    # a missed fill. Counting it made a complete historical fill report
+    # ~94% and exit 2 forever. Guard the other direction too: a run
+    # that ingested nothing is never "complete", even if every date
+    # came back no_session (that shape is indistinguishable from NSE
+    # refusing every request with a holiday placeholder).
+    no_session_days = [x for x in out if x.get('status') == 'no_session']
+    effective_days = len(days) - len(no_session_days)
+    coverage = len(ingested) / effective_days if effective_days > 0 else 0
     # False completion (2026-12-09 20:48 IST): a run that ingested 0 of
     # 541 dates exited 0, so the resume loop printed "backfill completed"
     # and stopped. Distinct exit codes so the loop can tell the cases
@@ -841,6 +853,11 @@ def main(argv=None):
     aborted = any(x.get('status') == 'aborted_consecutive_failures' for x in out)
     if not days:
         exit_code, exit_reason = 0, 'nothing_requested'
+    elif not ingested:
+        # 0 ingested of anything requested is never complete (the
+        # 2026-12-09 false completion), whatever the no_session count.
+        exit_code, exit_reason = (4, 'stopped_by_stop_file') if stopped else \
+            (3, 'aborted_consecutive_failures') if aborted else (2, 'nothing_ingested')
     elif coverage >= AP['archive_min_coverage']:
         exit_code, exit_reason = 0, 'complete'
     elif stopped:
@@ -851,6 +868,8 @@ def main(argv=None):
         exit_code, exit_reason = 2, 'incomplete'
     result = {
         'days_requested': len(days),
+        'effective_days': effective_days,
+        'no_session_days': len(no_session_days),
         'ingested_days': len([x for x in out if x.get('status') == 'ingested']),
         'parsed_days': len(ingested),
         'coverage': coverage,

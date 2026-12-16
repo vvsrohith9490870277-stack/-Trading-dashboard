@@ -150,6 +150,31 @@ def expected_session_days(frm, to):
     return out
 
 
+def covered_archive_dates(db, need_from):
+    """Set of trade_dates >= need_from with official Bhavcopy archive rows.
+
+    Skip-scan over the (trade_date, symbol) primary key: one index seek
+    per distinct date (~630 rows read once the archive is full) instead
+    of SELECT DISTINCT, which scans every archive row in range
+    (~1.9M rows read per adaptive run once filled — the read-burn
+    shape). The source filter rides each seek: MIN(trade_date) with
+    trade_date > last AND source LIKE 'NSE_BHAVCOPY%' stops at the
+    first matching row of the next covered date.
+    """
+    sql = (
+        'WITH RECURSIVE d(t) AS ('
+        'SELECT MIN(trade_date) FROM bhavcopy_series_archive'
+        ' WHERE trade_date>=? AND source LIKE ?'
+        ' UNION ALL '
+        'SELECT (SELECT MIN(trade_date) FROM bhavcopy_series_archive'
+        ' WHERE trade_date>d.t AND source LIKE ?)'
+        ' FROM d WHERE d.t IS NOT NULL'
+        ') SELECT t AS trade_date FROM d WHERE t IS NOT NULL'
+    )
+    pat = aobs.OFFICIAL_BHAVCOPY_PREFIX + '%'
+    return {str(r['trade_date']) for r in db.query(sql, (need_from, pat, pat))}
+
+
 def evaluate_freshness(session_day, latest_bar, covered_dates, index_sessions, need_from, no_session_dates=None, latest_index_bar=None):
     """Freshness + PIT coverage decision (Task 5), pure and offline-testable.
 
@@ -313,7 +338,7 @@ def main():
     # now comes from the expected trading calendar, not the snapshot's own index.
     timer.start('coverage_gate')
     need_from = min(v['warm_start'][0] for v in spawns.values() if 'warm_start' in v)
-    covered = {r['trade_date'] for r in db.query('SELECT DISTINCT trade_date FROM bhavcopy_series_archive WHERE trade_date>=? AND source LIKE ?', (need_from, aobs.OFFICIAL_BHAVCOPY_PREFIX + '%'))}
+    covered = covered_archive_dates(db, need_from)
     gate = evaluate_freshness(day, latest_stock_bar, covered, sessions, need_from,
                               no_session_dates=nsr.load_no_session_dates(),
                               latest_index_bar=latest_bar)
