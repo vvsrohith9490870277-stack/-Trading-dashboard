@@ -3169,6 +3169,49 @@ def _detect_daily_bars_present(db, config, day, now, budget):
     return findings
 
 
+def _detect_adaptive_blocked_job(db, config, day, now, budget):
+    """SEV1 when a recorded adaptive_eod run is 'blocked' (JM-8).
+
+    adaptive_eod starts 17:45 and can run 20 minutes, so it often
+    finishes after the 18:00 ops-pass window closes; the snapshot
+    detector then never sees it, and the next morning the schedule
+    snapshot only carries today's status. The 18:10 post-sync pass
+    therefore checks the recorded job rows for today and the
+    previous session directly. One indexed probe (namespace, job,
+    trade_date primary key); a missing table is quiet, never a
+    made-up finding. Correlation id names the blocked day, so it
+    dedupes with the ops-pass finding for the same day.
+    """
+    today = (now.astimezone(IST).date()
+             if getattr(now, 'tzinfo', None) else now.date())
+    dates = _recent_session_days(config, today, 2)
+    if not dates:
+        return []
+    namespace = (config or {}).get('namespace') or 'paper_v2'
+    try:
+        rows = db.query(
+            'SELECT trade_date, error_code, finished_at'
+            ' FROM render_job_runs WHERE namespace=?'
+            " AND job='adaptive_eod' AND status='blocked'"
+            ' AND trade_date IN (%s) ORDER BY trade_date'
+            % ','.join('?' * len(dates)),
+            tuple([namespace] + dates))
+    except Exception:
+        rows = []
+    budget.charge(len(rows))
+    return [_ops_finding(
+        'adaptive_blocked', f"adaptive_blocked:{r['trade_date']}",
+        'SEV1', {'reason': 'adaptive_blocked',
+                 'simulation_status': r.get('error_code'),
+                 'blocked_day': r['trade_date'],
+                 'last_run_at': r.get('finished_at')})
+        for r in rows]
+
+
+def _post_sync_detector_adaptive_blocked(db, config, day, now, budget):
+    return _detect_adaptive_blocked_job(db, config, day, now, budget)
+
+
 def _post_sync_detector_archive_coverage(db, config, day, now, budget):
     return _detect_archive_coverage(db, config, day, now, budget)
 
@@ -3180,6 +3223,7 @@ def _post_sync_detector_daily_bars_present(db, config, day, now, budget):
 POST_SYNC_DETECTORS = (
     _post_sync_detector_archive_coverage,
     _post_sync_detector_daily_bars_present,
+    _post_sync_detector_adaptive_blocked,
 )
 
 

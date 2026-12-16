@@ -599,11 +599,50 @@ class Supervisor:
                 parsed = json.loads(lines[-1]) if lines else None
             except Exception:
                 parsed = None
+            if not isinstance(parsed, dict) and \
+                    job['name'] == 'adaptive_eod' and \
+                    res.get('exit_code') == 0:
+                # JM-8: the report is longer than the 2000-char
+                # tail, so the tail is truncated JSON. Scan it for
+                # the (hoisted, last-in-report) simulation_status;
+                # if even that is absent, fail closed as blocked
+                # instead of recording 'ok' for a day that may not
+                # have simulated.
+                import re as _re
+                found = _re.findall(
+                    r'"simulation_status"\s*:\s*"(BLOCKED[^"]*)"',
+                    str(res.get('stdout_tail') or ''))
+                res = dict(res)
+                res['simulation_status'] = (
+                    found[-1] if found
+                    else 'BLOCKED_REPORT_UNREADABLE')
             if isinstance(parsed, dict):
-                sim = parsed.get('simulation_status')
-                if isinstance(sim, str) and sim.startswith('BLOCKED'):
+                # JM-8: the status may be top-level (hoisted by the
+                # runner), nested under daily{} (older runner), or
+                # per-day in a catch-up report. Any BLOCKED wins.
+                sims = [parsed.get('simulation_status')]
+                daily = parsed.get('daily')
+                if isinstance(daily, dict):
+                    sims.append(daily.get('simulation_status'))
+                for entry in parsed.get('days') or []:
+                    if isinstance(entry, dict):
+                        sims.append(entry.get('simulation_status'))
+                sim = next((x for x in sims if isinstance(x, str)
+                            and x.startswith('BLOCKED')), None)
+                if sim:
                     res = dict(res)
                     res['simulation_status'] = sim
+                elif job['name'] == 'adaptive_eod' and \
+                        res.get('exit_code') == 0 and \
+                        parsed.get('status') == 'OK' and \
+                        not any(isinstance(x, str) and x
+                                for x in sims):
+                    # An OK adaptive report with no simulation
+                    # status anywhere says nothing about whether
+                    # the day simulated: fail closed as blocked.
+                    res = dict(res)
+                    res['simulation_status'] = \
+                        'BLOCKED_REPORT_UNREADABLE'
                 # P5-01 (sync-partial brief Task 2): a 'partial'
                 # report rides the same way, so run_job records
                 # 'partial' for sync_history instead of 'ok'.
