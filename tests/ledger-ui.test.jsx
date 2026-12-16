@@ -279,8 +279,8 @@ describe('top picks panel', () => {
     expect(screen.getAllByText(/closed 1.8 ATR above its 20-day high/)).toHaveLength(6);
     expect(screen.getAllByText(/beat Nifty by 15.0 points over 63 sessions/)).toHaveLength(6);
     expect(screen.getAllByText(/volume 1.6x its 20-day average/)).toHaveLength(6);
-    expect(screen.getAllByText(/1 of 2 signals today/)).toHaveLength(5);
-    expect(screen.getAllByText('Scores are relative to today’s signals from this strategy only. They do not say a stock is strong in absolute terms.')).toHaveLength(7);
+    expect(screen.getAllByText(/1 of 2 signals ·/)).toHaveLength(5);
+    expect(screen.getAllByText('Scores are relative to that bar date’s signals from this strategy only. They do not say a stock is strong in absolute terms.')).toHaveLength(7);
   });
   it('unopposed shows no score, NO_SIGNAL says no signal today, provisional and final are labelled', async () => {
     mockTopPicks();
@@ -289,9 +289,9 @@ describe('top picks panel', () => {
     const cards = document.querySelectorAll('.top-pick-card');
     expect(within(cards[1]).getByText(/unopposed/)).toBeInTheDocument();
     expect(within(cards[1]).queryByText(/^Score \d+$/)).toBeNull();
-    expect(within(cards[2]).getByText('No signal today')).toBeInTheDocument();
-    expect(within(cards[1]).getByText('provisional until 09:10')).toBeInTheDocument();
-    expect(within(cards[0]).getByText('final')).toBeInTheDocument();
+    expect(within(cards[2]).getByText(/No signal/)).toBeInTheDocument();
+    expect(within(cards[1]).getByText('PROVISIONAL until 09:10')).toBeInTheDocument();
+    expect(within(cards[0]).getByText(/FINAL/)).toBeInTheDocument();
   });
   it('not-affordable badge and shares-that-fit follow the stored limit, not a literal', async () => {
     mockTopPicks();

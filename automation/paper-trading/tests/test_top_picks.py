@@ -354,7 +354,7 @@ class FilterTests(unittest.TestCase):
 
 
 class LimitTests(unittest.TestCase):
-    def test_limit_is_flag_not_filter(self):
+    def test_limit_demotes_too_costly_from_rank1(self):
         # Priced above the limit but below the paper target: stays ranked.
         ranked = tp.rank_candidates(
             [cand('AAA', strength=1.0, relative63=0.1, volume_ratio=1.0)],
@@ -370,8 +370,14 @@ class LimitTests(unittest.TestCase):
                                     excluded=[], limit_inr=15000.0,
                                     ranking_version='top_pick_v1',
                                     state='PROVISIONAL', created_at='2026-11-09T10:00:00+05:30')
-        self.assertEqual(rows[0]['not_affordable'], 1)
-        self.assertEqual(rows[0]['shares_at_limit'], 0)
+        # D4: the only candidate costs more than the limit, so no
+        # fillable rank 1 exists: NO_SIGNAL with the skip reason.
+        self.assertEqual(rows[0]['label'], 'NO_SIGNAL')
+        comp = json.loads(rows[0]['components_json'])
+        self.assertEqual(comp['no_signal_reason'],
+                         'no_fillable_candidate')
+        self.assertEqual(comp['skipped_manual_buy'][0]['reason'],
+                         'too_costly')
         self.assertEqual(rows[0]['limit_inr_used'], 15000.0)
         # Same candidate, limit raised: affordable, one share fits.
         rows = tp.rows_for_strategy(1, BAR, [c], signals_n=1, missing_n=0,
@@ -549,3 +555,82 @@ class HygieneTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ManualBuyFillableTests(unittest.TestCase):
+    """WP-4 D4: rank 1 must be fillable by hand."""
+
+    def rows(self, cands, strategy=1):
+        ranked = tp.rank_candidates(
+            cands, {'strength': 50, 'relative63': 30, 'volume': 20})
+        return tp.rows_for_strategy(
+            strategy, BAR, ranked, signals_n=len(cands), missing_n=0,
+            excluded=[], limit_inr=15000.0,
+            ranking_version='top_pick_v1', state='FINAL',
+            created_at='2026-11-09T09:10:00+05:30',
+            finalized_at='2026-11-09T09:10:00+05:30')
+
+    def test_full_sleeve_promotes_next_fillable(self):
+        a = cand('AAA', strength=3.0)
+        a['manual_buy_block'] = 'sleeve_full'
+        rows = self.rows([a, cand('BBB', strength=1.0)])
+        self.assertEqual(rows[0]['symbol'], 'BBB')
+        self.assertEqual(rows[0]['label'], 'TOP_PICK')
+        self.assertEqual(rows[1]['symbol'], 'AAA')
+        self.assertEqual(rows[1]['label'], 'BACKUP')
+        comp = json.loads(rows[1]['components_json'])
+        self.assertFalse(comp['manual_buy']['fillable'])
+        self.assertIn("paper book won't take this",
+                      comp['manual_buy']['flag'])
+
+    def test_20000_share_promotes_next_fillable(self):
+        a = cand('AAA', strength=3.0)
+        a['ref_close'] = 20000.0
+        rows = self.rows([a, cand('BBB', strength=1.0)])
+        self.assertEqual(rows[0]['symbol'], 'BBB')
+        comp = json.loads(rows[0]['components_json'])
+        self.assertEqual(comp['skipped_manual_buy'][0]['symbol'], 'AAA')
+        self.assertEqual(comp['skipped_manual_buy'][0]['reason'],
+                         'too_costly')
+
+    def test_isin_capped_promotes_next_fillable(self):
+        a = cand('AAA', strength=3.0)
+        a['manual_buy_block'] = 'isin_cap'
+        rows = self.rows([a, cand('BBB', strength=1.0)])
+        self.assertEqual(rows[0]['symbol'], 'BBB')
+
+    def test_sector_and_paused_blocked(self):
+        for block in ('sector_blocked', 'paused'):
+            a = cand('AAA', strength=3.0)
+            a['manual_buy_block'] = block
+            rows = self.rows([a, cand('BBB', strength=1.0)])
+            self.assertEqual(rows[0]['symbol'], 'BBB', block)
+
+    def test_none_fillable_no_signal_with_reason(self):
+        a = cand('AAA', strength=3.0)
+        a['manual_buy_block'] = 'sleeve_full'
+        b = cand('BBB', strength=1.0)
+        b['ref_close'] = 20000.0
+        rows = self.rows([a, b])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['label'], 'NO_SIGNAL')
+        comp = json.loads(rows[0]['components_json'])
+        self.assertEqual(
+            [x['reason'] for x in comp['skipped_manual_buy']],
+            ['sleeve_full', 'too_costly'])
+
+    def test_fillable_rank1_stays_rank1(self):
+        rows = self.rows([cand('AAA', strength=3.0),
+                          cand('BBB', strength=1.0)])
+        self.assertEqual(rows[0]['symbol'], 'AAA')
+        comp = json.loads(rows[0]['components_json'])
+        self.assertTrue(comp['manual_buy']['fillable'])
+        self.assertEqual(comp['skipped_manual_buy'], [])
+
+    def test_indicative_stop_s7_and_s1(self):
+        stop = tp.indicative_stop(7, 1000.0, sma50=950.0)
+        self.assertEqual(stop['level'], 900.0)
+        self.assertIn('50-day average', stop['basis'])
+        stop = tp.indicative_stop(1, 1000.0, prior10_low=940.0)
+        self.assertEqual(stop['level'], 940.0)
+        self.assertIsNone(tp.indicative_stop(3, 1000.0)['level'])

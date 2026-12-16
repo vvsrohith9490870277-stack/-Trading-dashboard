@@ -306,6 +306,7 @@ def compute_inputs(strategy, frame, gate, bar_date):
            'strength_name': MEASURE_NAMES.get(int(strategy), 'unknown'),
            'relative63': None, 'volume_ratio': None,
            'prefilter_volume_ratio': None, 'ref_close': None,
+           'sma50': None, 'prior10_low': None,
            'missing_inputs': [], 'excluded_reason': None}
     try:
         if 'trade_date' in frame.columns:
@@ -341,6 +342,12 @@ def compute_inputs(strategy, frame, gate, bar_date):
     else:
         out['volume_ratio'] = vol
     out['prefilter_volume_ratio'] = _as_float(gate.get('volume_ratio'))
+    out['sma50'] = _cell(f, 'sma50')
+    try:
+        out['prior10_low'] = _as_float(
+            f['low'].shift().rolling(10).min().iloc[-1])
+    except (KeyError, IndexError, TypeError, ValueError):
+        out['prior10_low'] = None
     close = _cell(f, 'close')
     if close is None:
         out['missing_inputs'].append('close')
@@ -472,6 +479,8 @@ def _raw_candidate_inputs(r):
             'volume_ratio': r.get('volume_ratio'),
             'prefilter_volume_ratio': r.get('prefilter_volume_ratio'),
             'ref_close': r.get('ref_close'),
+            'sma50': r.get('sma50'), 'prior10_low': r.get('prior10_low'),
+            'manual_buy_block': r.get('manual_buy_block'),
             'missing_inputs': list(r.get('missing_inputs') or []),
             'strength_name': r.get('strength_name')}
 
@@ -505,6 +514,10 @@ def stored_full_candidates(components):
                     'prefilter_volume_ratio':
                         _as_float(c.get('prefilter_volume_ratio')),
                     'ref_close': _as_float(c.get('ref_close')),
+                    'sma50': _as_float(c.get('sma50')),
+                    'prior10_low': _as_float(c.get('prior10_low')),
+                    'manual_buy_block': c.get('manual_buy_block')
+                    if isinstance(c.get('manual_buy_block'), str) else None,
                     'missing_inputs': list(missing)
                     if isinstance(missing, list) else [],
                     'strength_name': c.get('strength_name')})
@@ -512,9 +525,10 @@ def stored_full_candidates(components):
 
 
 def display_values(ref_close, limit_inr):
-    """(shares_at_limit, not_affordable) for one stored row. The
-    limit is a display flag only: it never removes a stock from the
-    ranking. (None, None) when the close is missing."""
+    """(shares_at_limit, not_affordable) for one stored row. Since
+    D4 the limit also demotes a too-costly candidate from rank 1
+    (see order_for_manual_buy); ranking scores are unchanged.
+    (None, None) when the close is missing."""
     if not _is_finite_number(ref_close) or float(ref_close) <= 0:
         return (None, None)
     if not _is_finite_number(limit_inr) or float(limit_inr) <= 0:
@@ -525,33 +539,106 @@ def display_values(ref_close, limit_inr):
     return (int(math.floor(limit / close)), int(not_affordable))
 
 
+# Manual-buy block reasons (D4, WP-4). A candidate may carry an
+# explicit `manual_buy_block` flag from the caller (sleeve full, ISIN
+# cap, sector blocked, paused); price above the real-money limit is
+# derived here from ref_close. Rank 1 shown to VVS must be fillable:
+# blocked candidates are demoted to backups, never deleted, and if
+# none is fillable the strategy shows NO_SIGNAL with the reasons.
+MANUAL_BUY_BLOCKS = {
+    'sleeve_full': "paper book won't take this (sleeve full)",
+    'isin_cap': 'ISIN cap reached',
+    'sector_blocked': 'sector cap blocked',
+    'paused': 'entries paused',
+    'too_costly': "too costly, don't buy (one share above the limit)",
+}
+
+
+def manual_buy_block_reason(candidate, limit_inr):
+    """Block reason key for the manual-buy pick, or None if fillable."""
+    flag = (candidate or {}).get('manual_buy_block')
+    if isinstance(flag, str) and flag in MANUAL_BUY_BLOCKS:
+        return flag
+    shares, not_aff = display_values((candidate or {}).get('ref_close'),
+                                     limit_inr)
+    if not_aff == 1 or shares == 0:
+        return 'too_costly'
+    return None
+
+
+def order_for_manual_buy(ranked, limit_inr):
+    """(ordered, skipped): fillable candidates first in ranked order,
+    then blocked ones in ranked order. skipped = [{symbol, reason}]
+    for every blocked candidate, in ranked order."""
+    fillable, blocked, skipped = [], [], []
+    for r in ranked or []:
+        reason = manual_buy_block_reason(r, limit_inr)
+        if reason is None:
+            fillable.append(r)
+        else:
+            blocked.append(r)
+            skipped.append({'symbol': r.get('symbol'), 'reason': reason,
+                            'flag': MANUAL_BUY_BLOCKS[reason]})
+    return fillable + blocked, skipped
+
+
+def indicative_stop(strategy, ref_close, sma50=None, prior10_low=None):
+    """Read-only indicative stop from the frozen exit rule. S7: 10%
+    below the entry reference (high-water trail starts at entry), or
+    a close below SMA50. S1: close below the prior 10-day low.
+    Other strategies have indicator exits with no single price
+    level: level None, basis names the exit. Never a strategy change."""
+    strategy = int(strategy)
+    close = _as_float(ref_close)
+    if strategy == 7 and close is not None and close > 0:
+        basis = '10% below entry reference'
+        sma = _as_float(sma50)
+        if sma is not None:
+            basis += f', or close below 50-day average ({sma:.2f})'
+        return {'level': round(0.9 * close, 2), 'basis': basis}
+    if strategy == 1:
+        low = _as_float(prior10_low)
+        return {'level': low,
+                'basis': 'close below prior 10-day low'}
+    return {'level': None, 'basis': 'indicator exit, no fixed stop level'}
+
+
 def rows_for_strategy(strategy, bar_date, ranked, *, signals_n, missing_n,
                       excluded, limit_inr, ranking_version, state,
                       created_at, finalized_at=None, candidates_kept=3):
     """DB row dicts for one strategy and bar date (namespace, created
     timestamps and the writer's columns are added by the caller).
 
-    Empty ranking -> one NO_SIGNAL row (rank 1, no symbol). Otherwise
-    the top `candidates_kept` rows: rank 1 TOP_PICK, ranks 2-3 BACKUP.
-    The excluded list rides on the rank-1 row only.
+    Empty ranking, or no candidate VVS can buy by hand (D4), -> one
+    NO_SIGNAL row (rank 1, no symbol) with the skip reasons in
+    components_json. Otherwise fillable candidates first: rank 1
+    TOP_PICK is the next fillable candidate, blocked ones follow as
+    BACKUP rows carrying their block flag. The excluded list rides
+    on the rank-1 row only.
     """
     bar_date = str(bar_date)
     base = {'strategy': int(strategy), 'bar_date': bar_date,
             'signals_n': int(signals_n), 'missing_n': int(missing_n),
             'ranking_version': ranking_version, 'state': state,
             'created_at': created_at, 'finalized_at': finalized_at}
-    if not ranked:
+    ordered, skipped = order_for_manual_buy(ranked, limit_inr)
+    if not ranked or len(skipped) == len(ranked):
         row = dict(base)
+        reason = ('no_signal' if not ranked else
+                  'no_fillable_candidate')
         row.update({'rank': 1, 'label': 'NO_SIGNAL', 'symbol': None,
                     'signal_id': None, 'score': None, 'unopposed': 0,
-                    'components_json': '{}', 'candidates_n': 0,
+                    'components_json': json.dumps(
+                        {'no_signal_reason': reason,
+                         'skipped_manual_buy': skipped}),
+                    'candidates_n': len(ranked or []),
                     'excluded_json': json.dumps(list(excluded or [])),
                     'ref_close': None, 'shares_at_limit': None,
                     'not_affordable': None,
                     'limit_inr_used': float(limit_inr)})
         return [row]
     rows = []
-    kept = list(ranked)[:int(candidates_kept)]
+    kept = list(ordered)[:int(candidates_kept)]
     for i, r in enumerate(kept):
         rank = i + 1
         shares, not_aff = display_values(r.get('ref_close'), limit_inr)
@@ -563,6 +650,19 @@ def rows_for_strategy(strategy, bar_date, ranked, *, signals_n, missing_n,
                       'pct_relative63': r.get('pct_relative63'),
                       'pct_volume': r.get('pct_volume'),
                       'measure_name': r.get('strength_name'),
+                      'sma50': r.get('sma50'),
+                      'prior10_low': r.get('prior10_low'),
+                      'indicative_stop': indicative_stop(
+                          strategy, r.get('ref_close'),
+                          sma50=r.get('sma50'),
+                          prior10_low=r.get('prior10_low')),
+                      'manual_buy': {
+                          'fillable': manual_buy_block_reason(
+                              r, limit_inr) is None,
+                          'block_reason': manual_buy_block_reason(
+                              r, limit_inr),
+                          'flag': MANUAL_BUY_BLOCKS.get(
+                              manual_buy_block_reason(r, limit_inr))},
                       'missing_inputs': list(r.get('missing_inputs') or [])}
         if rank == 1:
             # M1: keep every candidate's raw inputs on the rank-1 row,
@@ -570,6 +670,7 @@ def rows_for_strategy(strategy, bar_date, ranked, *, signals_n, missing_n,
             # provisional scan re-ranks the full group.
             components['candidates'] = [_raw_candidate_inputs(x)
                                         for x in ranked]
+            components['skipped_manual_buy'] = skipped
         row = dict(base)
         row.update({'rank': rank,
                     'label': 'TOP_PICK' if rank == 1 else 'BACKUP',
