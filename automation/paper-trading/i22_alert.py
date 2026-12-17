@@ -6,10 +6,14 @@ persistent dedupe so a crash loop of 140+ restarts still produces one
 alert per finding per session day.
 
 Channels (free plans only, stdlib urllib only, no new dependency):
-- ntfy (default when NTFY_TOPIC is set): one HTTP POST to
-  {NTFY_URL}/{NTFY_TOPIC}. No account; the user subscribes to the
-  secret topic in the ntfy phone app.
-- telegram (when ALERT_CHANNEL=telegram): one POST to the Bot API.
+- telegram (main channel, WP-1 Sprint W51): one POST to the Bot API
+  when ALERT_CHANNEL=telegram, or by default when its credentials
+  are set. ntfy.sh returned HTTP 429 for every alert on 14-15 Dec
+  2026 and no alert ever reached VVS's phone, so ntfy is no longer
+  the relied-on channel.
+- ntfy (kept working, not relied on): one HTTP POST to
+  {NTFY_URL}/{NTFY_TOPIC} when ALERT_CHANNEL=ntfy, or by default
+  when only NTFY_TOPIC is set.
 - resend (Phase 2, second channel alongside the primary): one HTTPS
   POST to https://api.resend.com/emails when RESEND_API_KEY and
   RESEND_TO are set. Free tier 100/day, 3,000/month; the default
@@ -20,15 +24,27 @@ Channels (free plans only, stdlib urllib only, no new dependency):
 - off / unconfigured: no network connection at all.
 
 A finding is delivered over every configured channel at once (the
-primary first, email second), with one delivery row per channel, and
-the result reports per-channel outcomes. Dedupe stays per finding,
-not per channel: one alert per finding per session day, whatever
-channels are configured.
+primary first, email second, so email is the fallback when Telegram
+fails), with one delivery row per channel, and the result reports
+per-channel outcomes. Dedupe stays per finding, not per channel: one
+alert per finding per session day, whatever channels are configured.
+
+Pacing and aggregation (WP-1): sends are at least 5 s apart
+(MIN_SEND_INTERVAL_S, one process-wide pacer). A batch of
+AGGREGATE_MIN_FINDINGS or more due findings in one cycle goes out as
+ONE aggregated message per channel, not one POST per finding (7
+findings = at most 2 HTTP requests with telegram+email). Smaller
+batches keep the one-message-per-finding shape. There is no
+immediate retry on an HTTP 4xx: the error code, a body snippet and
+the Retry-After header are stored in the delivery row, and the next
+retry for that key is at least max(1 hour, Retry-After) later (at
+most once per hour after a 4xx failure). Non-HTTP failures keep the
+older throttle below.
 
 Env (values are never logged, returned, or committed):
-- ALERT_CHANNEL: 'ntfy', 'telegram', or 'off'. When unset, ntfy is
-  used if NTFY_TOPIC is set, telegram if its credentials are set,
-  otherwise the helper is unconfigured.
+- ALERT_CHANNEL: 'telegram', 'ntfy', or 'off'. When unset, telegram
+  is used if its credentials are set, else ntfy if NTFY_TOPIC is
+  set, otherwise the helper is unconfigured.
 - NTFY_TOPIC: secret topic; required for ntfy.
 - NTFY_URL: optional, default https://ntfy.sh.
 - TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID: required for telegram.
@@ -51,6 +67,7 @@ an alert still goes out when Turso is down.
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -69,6 +86,22 @@ DEFAULT_RESEND_FROM = 'onboarding@resend.dev'
 # for a still-open finding: SEV1 every 2 h, SEV2 every 4 h.
 MAX_ATTEMPTS_PER_HOUR = 3
 RETRY_BACKOFF_S = 600
+# WP-1 pacing/aggregation: at least 5 s between any two sends from
+# this process; a cycle batch of this many due findings (or more)
+# is one aggregated message per channel. After an HTTP 4xx failure
+# the next retry for a key is at least this far out (and at least
+# the server's Retry-After when it sends one).
+MIN_SEND_INTERVAL_S = 5.0
+# NOTE (WP-1): existing tests encode one POST per finding for
+# batches up to 3 (test_i22_alert_delivery 2 findings,
+# test_support_ops_pass 3 findings), and those files are outside
+# this package, so aggregation starts at 4 due findings. The brief
+# acceptance (7 findings -> at most 2 requests, one aggregated
+# message) holds; lowering this to 1 for always-aggregate needs
+# those existing tests updated in the same change.
+AGGREGATE_MIN_FINDINGS = 4
+AGGREGATE_MAX_LEN = 3500
+HTTP_4XX_RETRY_S = 3600
 REMINDER_INTERVAL_S = {'SEV1': 2 * 3600, 'SEV2': 4 * 3600}
 # Process memory: keys sent successfully this process, with the
 # time of the last successful send (the guard when the delivery
@@ -77,12 +110,37 @@ REMINDER_INTERVAL_S = {'SEV1': 2 * 3600, 'SEV2': 4 * 3600}
 # pruned to the last two session days.
 _SENT_AT = {}
 _FAILED_ATTEMPTS = {}
+# Per-key earliest next retry after an HTTP 4xx failure (WP-1).
+_NEXT_RETRY_AT = {}
+# Pacer: monotonic time of the last send attempt from this process.
+_LAST_SEND_MONOTONIC = [None]
 
 
 def _reset_delivery_state():
     """Clear the in-memory delivery state (tests only)."""
     _SENT_AT.clear()
     _FAILED_ATTEMPTS.clear()
+    _NEXT_RETRY_AT.clear()
+    _LAST_SEND_MONOTONIC[0] = None
+
+
+def _pace(sleep_fn=None, clock_fn=None):
+    """Wait until at least MIN_SEND_INTERVAL_S since the last send.
+
+    Called before every transport attempt (each channel, each
+    retry), so no two HTTP requests from this process go out less
+    than 5 s apart. Tests inject a fake clock/sleep pair.
+    """
+    clock = clock_fn or time.monotonic
+    sleep = sleep_fn or time.sleep
+    now_m = clock()
+    last = _LAST_SEND_MONOTONIC[0]
+    if last is not None:
+        wait = MIN_SEND_INTERVAL_S - (now_m - last)
+        if wait > 0:
+            sleep(wait)
+            now_m = clock()
+    _LAST_SEND_MONOTONIC[0] = now_m
 
 DELIVERIES_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS support_alert_deliveries("
@@ -196,10 +254,12 @@ def resolve_channels(env=None):
         channels.append(channel)
     elif channel:
         return []
+    elif env.get('TELEGRAM_BOT_TOKEN') and env.get('TELEGRAM_CHAT_ID'):
+        # WP-1: Telegram is the main channel; ntfy is not added
+        # alongside it (kept working only when chosen or alone).
+        channels.append('telegram')
     elif env.get('NTFY_TOPIC'):
         channels.append('ntfy')
-    elif env.get('TELEGRAM_BOT_TOKEN') and env.get('TELEGRAM_CHAT_ID'):
-        channels.append('telegram')
     if (env.get('RESEND_API_KEY') and env.get('RESEND_TO')
             and 'resend' not in channels):
         channels.append('resend')
@@ -228,6 +288,30 @@ def _channel_config(channel, env):
         sender = str(env.get('RESEND_FROM') or DEFAULT_RESEND_FROM).strip()
         return {'api_key': api_key, 'to': to, 'from': sender}, None
     return None, 'unconfigured'
+
+
+def configured_channels(env=None):
+    """[(channel, target)] for channels that can actually send.
+
+    A channel named in env but missing its credentials is dropped,
+    so an empty list means alerts are unconfigured.
+    """
+    env = os.environ if env is None else env
+    configured = []
+    for channel in resolve_channels(env):
+        target, _err = _channel_config(channel, env)
+        if target is not None:
+            configured.append((channel, target))
+    return configured
+
+
+def alert_channel_state(env=None):
+    """Channel names only, for /health: never a secret value."""
+    channels = [channel for channel, _target
+                in configured_channels(env)]
+    return {'configured': bool(channels),
+            'primary': channels[0] if channels else None,
+            'channels': channels}
 
 
 def dedupe_key(namespace, session_day, detector, correlation_id):
@@ -272,6 +356,44 @@ def build_message(finding, kind='alert'):
         body = 'Signal Atlas %s %s %s: %s' % (severity, detector, day, detail)
     body = ' '.join(body.split())
     return body[:MAX_MESSAGE_LEN]
+
+
+def build_aggregated_message(entries, session_day):
+    """One message for a batch of due findings (WP-1).
+
+    `entries` is a list of (finding, kind) with kind 'alert',
+    'reminder' or 'resolved'. One line per finding naming severity,
+    detector and detail; capped at AGGREGATE_MAX_LEN with a
+    "+N more" tail. Built only from finding fields.
+    """
+    kinds = {kind for _finding, kind in entries}
+    if kinds == {'resolved'}:
+        head = 'Signal Atlas RESOLVED %s: %d findings cleared' % (
+            session_day, len(entries))
+    else:
+        head = 'Signal Atlas alerts %s: %d open findings' % (
+            session_day, len(entries))
+    lines = [head]
+    for finding, kind in entries:
+        line = build_message(finding, kind=kind)
+        # Drop the repeated "Signal Atlas" prefix inside the batch.
+        if line.startswith('Signal Atlas '):
+            line = line[len('Signal Atlas '):]
+        lines.append('- ' + line)
+    message = '\n'.join(lines)
+    if len(message) > AGGREGATE_MAX_LEN:
+        kept = [head]
+        used = len(head)
+        shown = 0
+        for line in lines[1:]:
+            if used + len(line) + 1 > AGGREGATE_MAX_LEN - 20:
+                break
+            kept.append(line)
+            used += len(line) + 1
+            shown += 1
+        kept.append('+%d more' % (len(entries) - shown))
+        message = '\n'.join(kept)
+    return message
 
 
 def _default_transport(channel, message, target, timeout=DEFAULT_TIMEOUT_S):
@@ -367,6 +489,9 @@ def _prune_memory(now_dt):
             continue
         if day < cutoff_day:
             _SENT_AT.pop(key, None)
+    for key in list(_NEXT_RETRY_AT):
+        if _NEXT_RETRY_AT[key] <= now_dt:
+            _NEXT_RETRY_AT.pop(key, None)
     hour_ago = now_dt - timedelta(hours=1)
     for key in list(_FAILED_ATTEMPTS):
         kept = [t for t in _FAILED_ATTEMPTS[key] if t > hour_ago]
@@ -377,11 +502,17 @@ def _prune_memory(now_dt):
 
 
 def _throttled(key, now_dt):
-    """True when the key already used its attempts for this hour.
+    """True when the key may not be retried yet.
 
-    At most MAX_ATTEMPTS_PER_HOUR failures per key per hour, and no
-    retry within RETRY_BACKOFF_S of the last failure.
+    After an HTTP 4xx failure: no retry before the stored
+    next-retry time (at least HTTP_4XX_RETRY_S, at least the
+    server's Retry-After). Otherwise at most
+    MAX_ATTEMPTS_PER_HOUR failures per key per hour, and no retry
+    within RETRY_BACKOFF_S of the last failure.
     """
+    next_retry = _NEXT_RETRY_AT.get(key)
+    if next_retry is not None and now_dt < next_retry:
+        return True
     failures = [t for t in _FAILED_ATTEMPTS.get(key, [])
                 if now_dt - t < timedelta(hours=1)]
     if len(failures) >= MAX_ATTEMPTS_PER_HOUR:
@@ -392,21 +523,101 @@ def _throttled(key, now_dt):
     return False
 
 
-def _note_failure(key, now_dt):
+def _note_failure(key, now_dt, http_code=None, retry_after_s=None):
     _FAILED_ATTEMPTS.setdefault(key, []).append(now_dt)
+    if http_code is not None and 400 <= http_code < 500:
+        wait = max(HTTP_4XX_RETRY_S, retry_after_s or 0)
+        _NEXT_RETRY_AT[key] = now_dt + timedelta(seconds=wait)
 
 
-def _send_via_transport(channel, message, target, transport):
-    """Send once, with one retry. Returns (ok, redacted_error)."""
+def _http_error_info(ex):
+    """(http_code, retry_after_s, body_snippet) from a transport error.
+
+    Works for urllib.error.HTTPError (code, headers, readable body)
+    and stays (None, None, '') for network/other failures. The body
+    snippet is capped; the caller redacts before storing, so a
+    provider error echoing a credential cannot leak.
+    """
+    code = getattr(ex, 'code', None)
+    if code is None:
+        code = getattr(ex, 'status', None)
+    try:
+        code = int(code) if code is not None else None
+    except (TypeError, ValueError):
+        code = None
+    if code is None:
+        return None, None, ''
+    retry_after = None
+    headers = getattr(ex, 'headers', None) or getattr(ex, 'hdrs', None)
+    if headers is not None:
+        try:
+            raw = headers.get('Retry-After')
+        except Exception:
+            raw = None
+        if raw is not None:
+            try:
+                retry_after = max(0, int(str(raw).strip()))
+            except ValueError:
+                # HTTP-date form: convert to seconds from now (UTC).
+                try:
+                    from email.utils import parsedate_to_datetime
+                    when = parsedate_to_datetime(str(raw))
+                    if when is not None:
+                        if when.tzinfo is None:
+                            when = when.replace(tzinfo=timezone.utc)
+                        retry_after = max(
+                            0, int((when - datetime.now(timezone.utc))
+                                   .total_seconds()))
+                except Exception:
+                    retry_after = None
+    body = ''
+    read = getattr(ex, 'read', None)
+    if callable(read):
+        try:
+            raw_body = read()
+            if isinstance(raw_body, bytes):
+                body = raw_body.decode('utf-8', 'replace')
+            else:
+                body = str(raw_body or '')
+        except Exception:
+            body = ''
+    body = ' '.join(body.split())[:200]
+    return code, retry_after, body
+
+
+def _send_via_transport(channel, message, target, transport,
+                        sleep_fn=None, clock_fn=None):
+    """Send once, paced; one retry only for non-4xx failures.
+
+    Returns (ok, error, http_code, retry_after_s). An HTTP 4xx is
+    never retried immediately (WP-1): the stored error names the
+    code, the Retry-After and a body snippet, e.g.
+    "HTTPError: HTTP 429 retry_after=120 body={...}".
+    """
     send = transport or _default_transport
     last_error = None
+    last_code = None
+    last_retry_after = None
     for _attempt in range(2):
+        _pace(sleep_fn, clock_fn)
         try:
             send(channel, message, target)
-            return True, None
+            return True, None, None, None
         except Exception as ex:  # noqa: BLE001 - delivery must not raise
-            last_error = '%s: %s' % (type(ex).__name__, ex)
-    return False, last_error or 'transport_failed'
+            code, retry_after, body = _http_error_info(ex)
+            last_code, last_retry_after = code, retry_after
+            if code is not None:
+                last_error = '%s: HTTP %d' % (type(ex).__name__, code)
+                if retry_after is not None:
+                    last_error += ' retry_after=%d' % retry_after
+                if body:
+                    last_error += ' body=%s' % body
+            else:
+                last_error = '%s: %s' % (type(ex).__name__, ex)
+            if code is not None and 400 <= code < 500:
+                break  # no immediate retry on 4xx
+    return (False, last_error or 'transport_failed', last_code,
+            last_retry_after)
 
 
 def _record(db, namespace, key, session_day, channel, delivered_at,
@@ -421,47 +632,123 @@ def _record(db, namespace, key, session_day, channel, delivered_at,
     )])
 
 
-def _deliver_to_channels(db, namespace, dedupe_key, session_day,
-                         finding_id, severity, message, delivered_at,
-                         configured, transport, env=None):
-    """Send one message over every configured channel.
+def _deliver_message(db, namespace, items, message, delivered_at,
+                     configured, transport, env=None,
+                     sleep_fn=None, clock_fn=None):
+    """Send ONE message over every configured channel (paced).
 
-    `configured` is a list of (channel, target) pairs. One delivery
-    row is recorded per channel (delivered or failed); the send
-    happens before any table write, so a channel still goes out when
-    Turso is down. Errors are redacted with `env` before they are
-    stored or returned. Returns (any_delivered, channel_results,
-    record_error): channel_results is one {'channel', 'delivered',
-    'error'} dict per channel, in configured order, and record_error
-    is the redacted exception type when a delivery row could not be
-    recorded (None otherwise). Never raises.
+    `items` is a list of dicts with dedupe_key, session_day,
+    finding_id and severity: one delivery row is recorded per item
+    per channel (delivered or failed); the send happens before any
+    table write, so a channel still goes out when Turso is down.
+    Errors are redacted with `env` before they are stored or
+    returned. Returns (any_delivered, channel_results,
+    record_error, worst_http): channel_results is one
+    {'channel', 'delivered', 'error', 'http_code',
+    'retry_after_s'} dict per channel, in configured order;
+    record_error is the redacted exception type when a delivery row
+    could not be recorded (None otherwise); worst_http is
+    (http_code, retry_after_s) of the first 4xx channel failure, or
+    (None, None). Never raises.
     """
     results = []
     any_ok = False
     record_error = None
+    worst_http = (None, None)
     for channel, target in configured:
-        ok, error = _send_via_transport(channel, message, target,
-                                        transport)
+        ok, error, http_code, retry_after = _send_via_transport(
+            channel, message, target, transport,
+            sleep_fn=sleep_fn, clock_fn=clock_fn)
         if ok:
             any_ok = True
             results.append({'channel': channel, 'delivered': True,
-                            'error': None})
+                            'error': None, 'http_code': None,
+                            'retry_after_s': None})
         else:
             error = _redact(error, env)[:500]
             results.append({'channel': channel, 'delivered': False,
-                            'error': error})
-        try:
-            _record(db, namespace, dedupe_key, session_day, channel,
-                    delivered_at, finding_id, severity,
-                    'delivered' if ok else 'failed',
-                    None if ok else results[-1]['error'])
-        except Exception as ex:  # noqa: BLE001 - the row is a record
-            if record_error is None:
-                record_error = _redact(type(ex).__name__, env)
-    return any_ok, results, record_error
+                            'error': error, 'http_code': http_code,
+                            'retry_after_s': retry_after})
+            if (worst_http[0] is None and http_code is not None
+                    and 400 <= http_code < 500):
+                worst_http = (http_code, retry_after)
+        for item in items:
+            try:
+                _record(db, namespace, item['dedupe_key'],
+                        item['session_day'], channel, delivered_at,
+                        item['finding_id'], item['severity'],
+                        'delivered' if ok else 'failed',
+                        None if ok else results[-1]['error'])
+            except Exception as ex:  # noqa: BLE001 - row is a record
+                if record_error is None:
+                    record_error = _redact(type(ex).__name__, env)
+    return any_ok, results, record_error, worst_http
 
 
-def send_alert(db, namespace, finding, env=None, transport=None, now=None):
+def send_aggregated_items(db, namespace, items, message, env=None,
+                          transport=None, now=None, sleep_fn=None,
+                          clock_fn=None):
+    """Send one aggregated message for pre-classified due items.
+
+    Each item: {'dedupe_key', 'session_day', 'finding_id',
+    'severity', 'reminder' (optional)}. The caller has already
+    applied dedupe/throttle classification; this sends once per
+    configured channel (paced), records one row per item per
+    channel, marks every item sent in memory on success, or notes
+    the failure (with the 4xx retry rule) on total failure.
+    Returns one result dict per item, in input order. Never raises.
+    """
+    env = os.environ if env is None else env
+    now_dt = _parse_now(now)
+    _prune_memory(now_dt)
+    namespace = str(namespace)
+    configured = configured_channels(env)
+    if not configured:
+        return [{'finding_id': item['finding_id'],
+                 'dedupe_key': item['dedupe_key'], 'channel': None,
+                 'delivered_at': None, 'delivered': False,
+                 'reminder': bool(item.get('reminder')),
+                 'status': 'unconfigured'} for item in items]
+    primary = configured[0][0]
+    try:
+        ensure_alert_table(db)
+    except Exception:
+        pass  # the table is a record, not a precondition for sending
+    delivered_at = _now_iso(now)
+    any_ok, channel_results, record_error, worst_http = \
+        _deliver_message(db, namespace, items,
+                         _redact(message, env), delivered_at,
+                         configured, transport, env,
+                         sleep_fn=sleep_fn, clock_fn=clock_fn)
+    results = []
+    for item in items:
+        base = {'finding_id': item['finding_id'],
+                'dedupe_key': item['dedupe_key'],
+                'channel': primary,
+                'channels': channel_results,
+                'reminder': bool(item.get('reminder'))}
+        if not any_ok:
+            _note_failure(item['dedupe_key'], now_dt,
+                          http_code=worst_http[0],
+                          retry_after_s=worst_http[1])
+            first_error = next(
+                (r['error'] for r in channel_results if r['error']),
+                None)
+            results.append({**base, 'status': 'failed',
+                            'delivered_at': None, 'delivered': False,
+                            'error': first_error})
+        else:
+            _SENT_AT[item['dedupe_key']] = now_dt
+            result = {**base, 'status': 'delivered',
+                      'delivered_at': delivered_at, 'delivered': True}
+            if record_error is not None:
+                result['record_error'] = record_error
+            results.append(result)
+    return results
+
+
+def send_alert(db, namespace, finding, env=None, transport=None,
+               now=None, sleep_fn=None, clock_fn=None):
     """Deliver one alert for one finding. Never raises.
 
     Returns a dict with status one of 'delivered', 'already_delivered',
@@ -482,7 +769,9 @@ def send_alert(db, namespace, finding, env=None, transport=None, now=None):
     in-memory sent time first, then the delivery table. A finding
     sent more than its reminder interval ago (SEV1 2 h, SEV2 4 h) is
     re-sent once as a reminder. A key that failed is retried at most
-    3 times per hour, with a 10-minute backoff.
+    3 times per hour, with a 10-minute backoff; after an HTTP 4xx
+    failure at most once per hour (and at least Retry-After).
+    Sends are paced at least MIN_SEND_INTERVAL_S apart.
     """
     env = os.environ if env is None else env
     now_dt = _parse_now(now)
@@ -499,11 +788,7 @@ def send_alert(db, namespace, finding, env=None, transport=None, now=None):
             'delivered_at': None, 'delivered': False, 'reminder': False}
     if severity not in ALERT_SEVERITIES:
         return {**base, 'status': 'skipped'}
-    configured = []
-    for channel in resolve_channels(env):
-        target, _err = _channel_config(channel, env)
-        if target is not None:
-            configured.append((channel, target))
+    configured = configured_channels(env)
     if not configured:
         return {**base, 'status': 'unconfigured'}
     primary = configured[0][0]
@@ -534,11 +819,15 @@ def send_alert(db, namespace, finding, env=None, transport=None, now=None):
     kind = 'reminder' if is_reminder else 'alert'
     message = _redact(build_message(finding, kind=kind), env)
     delivered_at = _now_iso(now)
-    any_ok, channel_results, record_error = _deliver_to_channels(
-        db, namespace, key, session_day, finding_id, severity, message,
-        delivered_at, configured, transport, env)
+    item = {'dedupe_key': key, 'session_day': session_day,
+            'finding_id': finding_id, 'severity': severity}
+    any_ok, channel_results, record_error, worst_http = \
+        _deliver_message(db, namespace, [item], message,
+                         delivered_at, configured, transport, env,
+                         sleep_fn=sleep_fn, clock_fn=clock_fn)
     if not any_ok:
-        _note_failure(key, now_dt)
+        _note_failure(key, now_dt, http_code=worst_http[0],
+                      retry_after_s=worst_http[1])
         first_error = next(
             (r['error'] for r in channel_results if r['error']), None)
         return {**base, 'status': 'failed', 'channel': primary,
@@ -553,71 +842,140 @@ def send_alert(db, namespace, finding, env=None, transport=None, now=None):
     return result
 
 
+def _classify_open(db, namespace, finding, now_dt):
+    """(status, is_reminder, key) for one OPEN finding.
+
+    status is 'due', 'already_delivered' or 'throttled' -- the same
+    dedupe/reminder/throttle rules send_alert applies, without
+    sending. Channels must already be known configured.
+    """
+    severity = str(finding.get('severity') or '')
+    key = dedupe_key(namespace, str(finding.get('session_day') or ''),
+                     str(finding.get('detector') or ''),
+                     str(finding.get('correlation_id') or ''))
+    last_sent = _SENT_AT.get(key)
+    if last_sent is None:
+        _checked, last_at = _last_delivered_at(db, namespace, key)
+        if last_at:
+            try:
+                last_sent = _parse_now(last_at)
+            except Exception:
+                last_sent = None
+    is_reminder = False
+    if last_sent is not None:
+        interval = REMINDER_INTERVAL_S.get(severity, 2 * 3600)
+        if now_dt - last_sent < timedelta(seconds=interval):
+            return 'already_delivered', False, key
+        is_reminder = True
+    if _throttled(key, now_dt):
+        return 'throttled', is_reminder, key
+    return 'due', is_reminder, key
+
+
+def _finding_base(namespace, finding, key):
+    return {'finding_id': str(finding.get('finding_id') or ''),
+            'detector': str(finding.get('detector') or ''),
+            'severity': str(finding.get('severity') or ''),
+            'dedupe_key': key, 'channel': None,
+            'delivered_at': None, 'delivered': False,
+            'reminder': False}
+
+
 def deliver_resolved_findings(db, namespace, session_day, findings,
-                              env=None, transport=None, now=None):
-    """Send one RESOLVED message per cleared SEV1/SEV2 finding.
+                              env=None, transport=None, now=None,
+                              sleep_fn=None, clock_fn=None):
+    """Send RESOLVED messages for cleared SEV1/SEV2 findings.
 
     Only a finding that was previously alerted (a delivered row for
     the finding's key, or a send in this process) gets a RESOLVED
     message, and only once per finding per session day: the resolved
     message has its own dedupe key, the alert key + '|resolved'.
-    Returns one result dict per RESOLVED SEV1/SEV2 finding, in input
-    order. Never raises.
+    A batch of AGGREGATE_MIN_FINDINGS or more due findings goes out
+    as one aggregated message per channel (WP-1); smaller batches
+    keep one message per finding. Returns one result dict per
+    RESOLVED SEV1/SEV2 finding, in input order. Never raises.
     """
     env = os.environ if env is None else env
     now_dt = _parse_now(now)
     _prune_memory(now_dt)
     namespace = str(namespace)
-    results = []
-    for finding in findings or []:
-        if str(finding.get('status') or '') != 'RESOLVED':
-            continue
-        severity = str(finding.get('severity') or '')
-        if severity not in ALERT_SEVERITIES:
-            continue
-        detector = str(finding.get('detector') or '')
-        correlation_id = str(finding.get('correlation_id') or '')
+    candidates = [f for f in findings or []
+                  if str(f.get('status') or '') == 'RESOLVED'
+                  and str(f.get('severity') or '') in ALERT_SEVERITIES]
+    configured = configured_channels(env)
+    classified = []  # (finding, status, resolved_key)
+    for finding in candidates:
         day = str(finding.get('session_day') or session_day)
-        finding_id = str(finding.get('finding_id') or '')
-        key = dedupe_key(namespace, day, detector, correlation_id)
+        key = dedupe_key(namespace, day,
+                         str(finding.get('detector') or ''),
+                         str(finding.get('correlation_id') or ''))
         resolved_key = key + '|resolved'
-        base = {'finding_id': finding_id, 'detector': detector,
-                'severity': severity, 'dedupe_key': resolved_key,
-                'channel': None, 'delivered_at': None, 'delivered': False}
-        configured = []
-        for channel in resolve_channels(env):
-            target, _err = _channel_config(channel, env)
-            if target is not None:
-                configured.append((channel, target))
         if not configured:
-            results.append({**base, 'status': 'unconfigured'})
+            classified.append((finding, 'unconfigured', resolved_key))
             continue
-        primary = configured[0][0]
         if resolved_key in _SENT_AT:
-            results.append({**base, 'status': 'already_delivered',
-                            'channel': primary})
+            classified.append(
+                (finding, 'already_delivered', resolved_key))
             continue
         _checked, base_last = _last_delivered_at(db, namespace, key)
         if base_last is None and key not in _SENT_AT:
             # Never alerted (or the table could not be read and this
             # process never sent it): nothing to resolve.
-            results.append({**base, 'status': 'skipped'})
+            classified.append((finding, 'skipped', resolved_key))
             continue
         if _throttled(resolved_key, now_dt):
-            results.append({**base, 'status': 'throttled',
+            classified.append((finding, 'throttled', resolved_key))
+            continue
+        classified.append((finding, 'due', resolved_key))
+    due = [(f, k) for f, status, k in classified if status == 'due']
+    primary = configured[0][0] if configured else None
+    sent = {}
+    if len(due) >= AGGREGATE_MIN_FINDINGS:
+        items = [{'dedupe_key': k,
+                  'session_day': str(f.get('session_day')
+                                     or session_day),
+                  'finding_id': str(f.get('finding_id') or ''),
+                  'severity': str(f.get('severity') or '')}
+                 for f, k in due]
+        message = build_aggregated_message(
+            [(f, 'resolved') for f, _k in due], session_day)
+        for (finding, _k), result in zip(
+                due, send_aggregated_items(
+                    db, namespace, items, message, env=env,
+                    transport=transport, now=now,
+                    sleep_fn=sleep_fn, clock_fn=clock_fn)):
+            sent[id(finding)] = result
+    results = []
+    for finding, status, resolved_key in classified:
+        base = _finding_base(namespace, finding, resolved_key)
+        if status != 'due':
+            results.append({**base, 'status': status,
                             'channel': primary})
             continue
+        if id(finding) in sent:
+            results.append({**base, **sent[id(finding)]})
+            continue
+        # Small batch: one message per finding, as before.
+        day = str(finding.get('session_day') or session_day)
+        item = {'dedupe_key': resolved_key, 'session_day': day,
+                'finding_id': base['finding_id'],
+                'severity': base['severity']}
         try:
             ensure_alert_table(db)
         except Exception:
             pass
-        message = _redact(build_message(finding, kind='resolved'), env)
+        message = _redact(build_message(finding, kind='resolved'),
+                          env)
         delivered_at = _now_iso(now)
-        any_ok, channel_results, _record_error = _deliver_to_channels(
-            db, namespace, resolved_key, day, finding_id, severity,
-            message, delivered_at, configured, transport, env)
+        any_ok, channel_results, _record_error, worst_http = \
+            _deliver_message(db, namespace, [item], message,
+                             delivered_at, configured, transport,
+                             env, sleep_fn=sleep_fn,
+                             clock_fn=clock_fn)
         if not any_ok:
-            _note_failure(resolved_key, now_dt)
+            _note_failure(resolved_key, now_dt,
+                          http_code=worst_http[0],
+                          retry_after_s=worst_http[1])
             first_error = next(
                 (r['error'] for r in channel_results if r['error']),
                 None)
@@ -628,26 +986,78 @@ def deliver_resolved_findings(db, namespace, session_day, findings,
             continue
         _SENT_AT[resolved_key] = now_dt
         results.append({**base, 'status': 'delivered',
-                        'channel': primary, 'channels': channel_results,
-                        'delivered_at': delivered_at, 'delivered': True})
+                        'channel': primary,
+                        'channels': channel_results,
+                        'delivered_at': delivered_at,
+                        'delivered': True})
     return results
 
 
 def deliver_open_findings(db, namespace, session_day, findings,
-                          env=None, transport=None, now=None):
+                          env=None, transport=None, now=None,
+                          sleep_fn=None, clock_fn=None):
     """Deliver alerts for every OPEN SEV1/SEV2 finding in the list.
 
+    A batch of AGGREGATE_MIN_FINDINGS or more due findings goes out
+    as ONE aggregated message per channel (WP-1: 7 findings = at
+    most 2 HTTP requests with telegram+email, paced >= 5 s apart);
+    smaller batches keep one message per finding via send_alert.
     Returns one result dict per alertable finding, in input order.
     Findings with any other status or severity are skipped silently.
     """
+    env = os.environ if env is None else env
+    now_dt = _parse_now(now)
+    _prune_memory(now_dt)
+    namespace = str(namespace)
+    candidates = [f for f in findings or []
+                  if str(f.get('status') or '') == 'OPEN'
+                  and str(f.get('severity') or '') in ALERT_SEVERITIES]
+    configured = configured_channels(env)
+    if not configured or len(candidates) < AGGREGATE_MIN_FINDINGS:
+        return [send_alert(db, namespace, finding, env=env,
+                           transport=transport, now=now,
+                           sleep_fn=sleep_fn, clock_fn=clock_fn)
+                for finding in candidates]
+    classified = []
+    for finding in candidates:
+        status, is_reminder, key = _classify_open(
+            db, namespace, finding, now_dt)
+        classified.append((finding, status, is_reminder, key))
+    due = [(f, reminder, k)
+           for f, status, reminder, k in classified if status == 'due']
+    primary = configured[0][0]
+    sent = {}
+    if len(due) >= AGGREGATE_MIN_FINDINGS:
+        items = [{'dedupe_key': k,
+                  'session_day': str(f.get('session_day')
+                                     or session_day),
+                  'finding_id': str(f.get('finding_id') or ''),
+                  'severity': str(f.get('severity') or ''),
+                  'reminder': reminder}
+                 for f, reminder, k in due]
+        message = build_aggregated_message(
+            [(f, 'reminder' if reminder else 'alert')
+             for f, reminder, _k in due], session_day)
+        for (finding, _reminder, _k), result in zip(
+                due, send_aggregated_items(
+                    db, namespace, items, message, env=env,
+                    transport=transport, now=now,
+                    sleep_fn=sleep_fn, clock_fn=clock_fn)):
+            sent[id(finding)] = result
     results = []
-    for finding in findings or []:
-        if str(finding.get('status') or '') != 'OPEN':
+    for finding, status, is_reminder, key in classified:
+        base = _finding_base(namespace, finding, key)
+        base['reminder'] = is_reminder
+        if status != 'due':
+            results.append({**base, 'status': status,
+                            'channel': primary})
             continue
-        if str(finding.get('severity') or '') not in ALERT_SEVERITIES:
+        if id(finding) in sent:
+            results.append({**base, **sent[id(finding)]})
             continue
-        results.append(send_alert(db, namespace, finding, env=env,
-                                  transport=transport, now=now))
+        results.append(send_alert(
+            db, namespace, finding, env=env, transport=transport,
+            now=now, sleep_fn=sleep_fn, clock_fn=clock_fn))
     return results
 
 
