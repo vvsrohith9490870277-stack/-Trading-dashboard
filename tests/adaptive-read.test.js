@@ -34,3 +34,15 @@ it('reports an uninitialized adaptive schema instead of silently pretending it i
  expect(a.read_error).toBe('adaptive_tables_not_initialized');
  expect(a.tracks).toEqual([]);
 });
+it('test_adaptive_read_returns_seeded_shadow_candidate_rows',async()=>{
+ const db=await fixture();
+ await db.executeMultiple("CREATE TABLE adaptive_candidate_daily(namespace TEXT NOT NULL,strategy INTEGER NOT NULL,trade_date TEXT NOT NULL,equity_paise INTEGER NOT NULL,mode TEXT NOT NULL,simulated INTEGER NOT NULL,recorded_at TEXT NOT NULL,PRIMARY KEY(namespace,strategy,trade_date));CREATE TABLE adaptive_candidate_trades(namespace TEXT NOT NULL,strategy INTEGER NOT NULL,symbol TEXT NOT NULL,entry_date TEXT NOT NULL,exit_date TEXT,qty INTEGER NOT NULL,entry_price REAL NOT NULL,exit_price REAL,net_pnl_paise INTEGER,mode TEXT NOT NULL,simulated INTEGER NOT NULL,recorded_at TEXT NOT NULL,PRIMARY KEY(namespace,strategy,symbol,entry_date));");
+ await db.execute({sql:"INSERT INTO adaptive_candidate_daily VALUES('adaptive_v1',102,'2026-12-15',50000000,'shadow',1,'t'),('adaptive_v1',102,'2026-12-16',50123400,'shadow',1,'t'),('adaptive_v1',105,'2026-12-16',49900000,'shadow',1,'t'),('paper_v2',102,'2026-12-16',1,'shadow',1,'t')",args:[]});
+ await db.execute({sql:"INSERT INTO adaptive_candidate_trades VALUES('adaptive_v1',102,'AAA-EQ','2026-12-10','2026-12-12',10,100,110,90000,'shadow',1,'t'),('adaptive_v1',102,'BBB-EQ','2026-12-11','2026-12-13',5,200,190,-20000,'shadow',1,'t')",args:[]});
+ const a=await readAdaptiveSummary(run(db),'paper_v2');
+ expect(a.shadow_candidates.available).toBe(true);
+ expect(a.shadow_candidates.latest_trade_date).toBe('2026-12-16');
+ expect(a.shadow_candidates.days_observed).toBe(2);
+ expect(a.shadow_candidates.candidates).toHaveLength(2);
+ expect(a.shadow_candidates.candidates.find(c=>Number(c.strategy)===102)).toMatchObject({trade_date:'2026-12-16',equity_paise:50123400,closed_trades:2,wins:1,net_pnl_paise:70000});
+});
