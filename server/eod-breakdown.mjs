@@ -8,9 +8,13 @@ import {ACTIVE_BOOK,TOP_PICKS_BOOK} from './books.mjs';
 import {missingTopPicks} from './ledger-read.mjs';
 
 const NS=ACTIVE_BOOK;
-const WINDOW_FILL_CAP=500;
-const HISTORY_FILL_CAP=3000;
-const TOP_PICK_ID_CAP=5000;
+// JM-25: fills/ids are read in bounded keyset pages; the old single-shot
+// 3,000-fill cap killed Top Picks breakdown permanently. A high explicit
+// ceiling remains so one click stays bounded, and hitting it is reported
+// as truncated, never silent.
+const PAGE_ROWS=1000;
+const HISTORY_FILL_CEILING=20000;
+const TOP_PICK_ID_CEILING=20000;
 
 const shiftDay=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
 // IST calendar date of a stored timestamp (mixed +05:30 and Z formats).
@@ -110,6 +114,23 @@ export async function readEodBreakdown(options,select,now=new Date()){
  let rowsRead=0;
  const q=async(sql,args=[])=>{const rows=await select(sql,args);rowsRead+=rows.length;return rows;};
  const base={readAt,namespace:NS,book,isArchive:false,...(top?{filteredBook:TOP_PICKS_BOOK}:{}),view:'eod-breakdown'};
+ const ceiling=Number.isSafeInteger(options.maxHistoryFills)&&options.maxHistoryFills>0?options.maxHistoryFills:HISTORY_FILL_CEILING;
+ const tooLong=()=>({...base,available:false,mode:'day',day:options.eod_day,code:'HISTORY_TOO_LONG',truncated:true,ceiling,
+  message:`Fill history exceeds the ${ceiling}-fill ceiling for one breakdown read; nothing was truncated silently.`,rows_read:rowsRead});
+ // Keyset-paged fills (id cursor, page size PAGE_ROWS). Returns null when
+ // the ceiling is hit (more rows exist beyond it).
+ const pagedFills=async(where,args)=>{
+  const out=[];let cursor=null;
+  for(;;){
+   const rows=cursor===null
+    ? await q(`SELECT id,signal_id,strategy,symbol,side,qty,price,filled_at,realized_pnl FROM paper_fills WHERE namespace=? AND ${where} ORDER BY id LIMIT ${PAGE_ROWS}`,args)
+    : await q(`SELECT id,signal_id,strategy,symbol,side,qty,price,filled_at,realized_pnl FROM paper_fills WHERE namespace=? AND ${where} AND id>? ORDER BY id LIMIT ${PAGE_ROWS}`,[...args,cursor]);
+   out.push(...rows);
+   if(out.length>ceiling)return null;
+   if(rows.length<PAGE_ROWS)return out;
+   cursor=rows.at(-1).id;
+  }
+ };
 
  // Top Picks day list: opening the section is the click that pays for this.
  if(top&&!options.eod_day){
@@ -148,14 +169,12 @@ export async function readEodBreakdown(options,select,now=new Date()){
  const windowStart=usableBaseline?baselineDay:shiftDay(day,-1);
  const inWindow=f=>f.date&&(zeroBaseline?f.date<=day:windowStart?f.date>windowStart&&f.date<=day:f.date===day);
  if(historyNeeded){
-  const raw=await q('SELECT id,signal_id,strategy,symbol,side,qty,price,filled_at,realized_pnl FROM paper_fills WHERE namespace=? AND filled_at<? ORDER BY id LIMIT 3000',[NS,shiftDay(day,2)]);
-  if(raw.length>=HISTORY_FILL_CAP)
-   return {...base,available:false,mode:'day',day,code:'HISTORY_TOO_LONG',message:'Fill history is too long for one breakdown read.',rows_read:rowsRead};
+  const raw=await pagedFills('filled_at<?',[NS,shiftDay(day,2)]);
+  if(raw===null)return tooLong();
   allFills=raw.map(normalizeFill).filter(f=>f.date&&f.date<=day);
  }else{
-  const raw=await q('SELECT id,signal_id,strategy,symbol,side,qty,price,filled_at,realized_pnl FROM paper_fills WHERE namespace=? AND filled_at>=? AND filled_at<? ORDER BY id LIMIT 500',[NS,shiftDay(windowStart,-1),shiftDay(day,2)]);
-  if(raw.length>=WINDOW_FILL_CAP)
-   return {...base,available:false,mode:'day',day,code:'WINDOW_TOO_LARGE',message:'Too many fills in this window for one breakdown read.',rows_read:rowsRead};
+  const raw=await pagedFills('filled_at>=? AND filled_at<?',[NS,shiftDay(windowStart,-1),shiftDay(day,2)]);
+  if(raw===null)return tooLong();
   allFills=raw.map(normalizeFill);
  }
  windowFills=allFills.filter(inWindow);
@@ -165,8 +184,13 @@ export async function readEodBreakdown(options,select,now=new Date()){
  let topIds=null;
  if(top){
   try{
-   const rows=await q("SELECT signal_id FROM paper_top_picks WHERE namespace=? AND state='FINAL' AND rank=1 AND signal_id IS NOT NULL AND bar_date<=? LIMIT 5000",[NS,day]);
-   topIds=new Set(rows.map(r=>String(r.signal_id)));
+   topIds=new Set();
+   for(let offset=0;;offset+=PAGE_ROWS){
+    const rows=await q(`SELECT signal_id FROM paper_top_picks WHERE namespace=? AND state='FINAL' AND rank=1 AND signal_id IS NOT NULL AND bar_date<=? ORDER BY bar_date,signal_id LIMIT ${PAGE_ROWS} OFFSET ${offset}`,[NS,day]);
+    for(const r of rows)topIds.add(String(r.signal_id));
+    if(topIds.size>TOP_PICK_ID_CEILING)return tooLong();
+    if(rows.length<PAGE_ROWS)break;
+   }
   }catch(e){
    if(missingTopPicks(e))return {...base,available:true,mode:'day',day,
     basis:basisOf(eodRows[0],report,baselineDay,top),totals:{daily_net_paise:0,net_total_paise:0,stored_daily_net_paise:null,stored_net_total_paise:null,daily_reconciled:null,total_reconciled:null},
@@ -188,14 +212,12 @@ export async function readEodBreakdown(options,select,now=new Date()){
 
  // Charges: window fills (Live) or every Top Picks fill to date (cumulative).
  const costFillIds=(top?allFills.filter(f=>f.top):windowFills).map(f=>f.id);
- // Hard ceiling: never start a click whose bounded reads could pass 4,000
- // rows (history fills + Top Picks cumulative costs + archive closes).
- if(rowsRead+costFillIds.length+(anyOldObs?300:0)>4000)
-  return {...base,available:false,mode:'day',day,code:'HISTORY_TOO_LONG',message:'Fill history is too long for one breakdown read.',rows_read:rowsRead};
+ // Cost rows are read in bounded 100-id chunks below; total rows_read is
+ // reported on every response so the click cost stays visible.
  const costs=new Map();
  for(let i=0;i<costFillIds.length;i+=100){
   const chunk=costFillIds.slice(i,i+100);
-  const rows=await q(`SELECT fill_id,total_paise FROM paper_fill_costs WHERE namespace=? AND fill_id IN (${chunk.map(()=>'?').join(',')})`,[NS,...chunk]);
+  const rows=await q(`SELECT fill_id,total_paise FROM paper_fill_costs WHERE namespace=? AND fill_id IN (${chunk.map(()=>'?').join(',')}) LIMIT 100`,[NS,...chunk]);
   for(const r of rows)costs.set(safeInt(r.fill_id),safeInt(r.total_paise));
  }
 

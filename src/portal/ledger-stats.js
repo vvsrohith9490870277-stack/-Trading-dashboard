@@ -176,3 +176,65 @@ export function stopRisk(positions) {
     entryRisk: priced.length && priced.every(p => finite(p.exit_plan.stop.risk_total)) ? priced.reduce((a, p) => a + Number(p.exit_plan.stop.risk_total), 0) : null,
     nearest};
 }
+
+// JM-23 honesty helpers. Gross = realized_pnl before charges; net =
+// net_pnl_paise/100 after charges. The two are never mixed: net figures
+// are null unless every closed trade carries a net value.
+export function grossNetSummary(trades) {
+  const list = [...trades].sort((a, b) => String(a.closed_at).localeCompare(String(b.closed_at)));
+  const gross = list.filter(t => pnlOf(t) !== null);
+  const netComplete = list.length > 0 && list.every(t => finite(t.net_pnl_paise));
+  const netOf = t => Number(t.net_pnl_paise) / 100;
+  return {
+    closedTrades: list.length,
+    grossPnl: gross.length ? sum(gross.map(pnlOf)) : null,
+    netPnl: netComplete ? sum(list.map(netOf)) : null,
+    charges: list.length && list.every(t => finite(t.charges_paise)) ? sum(list.map(t => t.charges_paise)) / 100 : null,
+    grossWinRate: gross.length ? gross.filter(t => pnlOf(t) > 0).length / gross.length * 100 : null,
+    netWinRate: netComplete ? list.filter(t => netOf(t) > 0).length / list.length * 100 : null,
+    netMissing: list.filter(t => !finite(t.net_pnl_paise)).length,
+  };
+}
+
+// Max drawdown of the closed-trade equity curve (cumulative P&L in close
+// order, starting at 0). Net after charges when every trade has a net
+// value, otherwise gross and labelled basis:'gross'. Null with no trades.
+export function maxDrawdown(trades) {
+  const list = [...trades].sort((a, b) => String(a.closed_at).localeCompare(String(b.closed_at)));
+  if (!list.length) return null;
+  const netComplete = list.every(t => finite(t.net_pnl_paise));
+  const valued = netComplete ? list : list.filter(t => pnlOf(t) !== null);
+  if (!valued.length) return null;
+  const valueOf = t => netComplete ? Number(t.net_pnl_paise) / 100 : pnlOf(t);
+  let equity = 0, peak = 0, maxDd = 0, peakAt = null, troughAt = null, peakDate = null;
+  for (const t of valued) {
+    equity += valueOf(t);
+    if (equity > peak) { peak = equity; peakDate = istDate(t.closed_at); }
+    const dd = equity - peak;
+    if (dd < maxDd) { maxDd = dd; peakAt = peakDate; troughAt = istDate(t.closed_at); }
+  }
+  return {maxDrawdown: maxDd, currentDrawdown: equity - peak, peakEquity: peak, finalEquity: equity,
+    peakDay: peakAt, troughDay: troughAt, basis: netComplete ? 'net' : 'gross', closedTrades: valued.length};
+}
+
+// Indicative open risk across ALL open positions: mark-to-stop/rule-level
+// where a level exists (S7 trail open_risk_to_stop, else (mark-level)*qty
+// from the exit plan's rule level). Positions without a level are counted
+// and their deployed value reported separately — never silently 0.
+export function openRisk(positions) {
+  let risk = 0, priced = 0, unpriced = 0, unpricedValue = 0, deployed = 0, deployedKnown = true;
+  for (const p of positions) {
+    const value = finite(p.market_value) ? Number(p.market_value)
+      : finite(p.mark_price) && finite(p.qty) ? Number(p.mark_price) * Number(p.qty) : null;
+    if (value === null) deployedKnown = false; else deployed += value;
+    const stop = p.exit_plan?.stop;
+    let r = null;
+    if (finite(stop?.open_risk_to_stop)) r = Number(stop.open_risk_to_stop);
+    else if (finite(stop?.level) && finite(p.mark_price) && finite(p.qty)) r = (Number(p.mark_price) - Number(stop.level)) * Number(p.qty);
+    if (r === null) { unpriced++; if (value !== null) unpricedValue += value; }
+    else { priced++; risk += r; }
+  }
+  return {positions: positions.length, priced, unpriced,
+    riskToStop: positions.length ? risk : 0,
+    unpricedValue, deployed: deployedKnown ? deployed : null};
+}

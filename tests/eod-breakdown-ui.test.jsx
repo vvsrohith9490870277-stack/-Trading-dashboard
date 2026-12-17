@@ -81,7 +81,9 @@ function mockNetwork({book = 'paper_v2', breakdown = breakdownFor, failFirstBrea
   }));
   return calls;
 }
-const apiCalls = calls => calls.filter(([u]) => u.startsWith('/api/dashboard')).map(([u]) => u);
+// JM-23: Performance also reads trades/positions for closed-trade and open-risk tiles;
+// this suite asserts the eod-breakdown read pattern, so those two views are excluded here.
+const apiCalls = calls => calls.filter(([u]) => u.startsWith('/api/dashboard') && !/view=(trades|positions)/.test(u)).map(([u]) => u);
 const breakdownCalls = calls => apiCalls(calls).filter(u => u.includes('view=eod-breakdown'));
 async function openPerformance(book = 'paper_v2') {
   window.history.replaceState(null, '', '/performance' + (book === 'paper_v2' ? '' : `?book=${book}`));
