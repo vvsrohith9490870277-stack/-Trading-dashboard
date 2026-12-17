@@ -53,7 +53,7 @@ export function weeklySummary(eods,day,calendar,now=new Date(day+'T23:59:00+05:3
 // Adaptive (Tracks A/B/C) read model. Column names below are the real schema.sql / adaptive_logging.py columns,
 // aliased to the fields the UI renders. Numbers come from adaptive_policy.json, never from literals here.
 export async function readAdaptiveSummary(select,ns=DEFAULT_NS){
- const def={observation_only:calendar.adaptive_observation_only!==false,ci_lookahead_passed:false,calibration_go:false,power_floor_target:adaptivePolicy.power_floor,max_concurrent_challengers_track_b:adaptivePolicy.max_track_b_challengers,max_champions_per_strategy_track_c:adaptivePolicy.max_track_c_champions,policy_version:adaptivePolicy.version,tracks:[],spawns:[],gate_evaluations:[],calibration_runs:[],probation:[],logs:[],read_error:null};
+ const def={observation_only:calendar.adaptive_observation_only!==false,ci_lookahead_passed:false,calibration_go:false,power_floor_target:adaptivePolicy.power_floor,max_concurrent_challengers_track_b:adaptivePolicy.max_track_b_challengers,max_champions_per_strategy_track_c:adaptivePolicy.max_track_c_champions,policy_version:adaptivePolicy.version,tracks:[],spawns:[],gate_evaluations:[],calibration_runs:[],probation:[],logs:[],shadow_candidates:{available:false,latest_trade_date:null,days_observed:0,candidates:[]},read_error:null};
  try{
   const metaRows=await select("SELECT key AS k,value AS v FROM paper_meta WHERE namespace=? AND key='adaptive_observation_only'",[ns]);
   const meta=Object.fromEntries(metaRows.map(r=>[r.k,r.v]));
@@ -67,7 +67,25 @@ export async function readAdaptiveSummary(select,ns=DEFAULT_NS){
   const cal=await select("SELECT calibration_id AS run_id,strategy,partition_name,injected_edge*10000.0 AS injected_edge_bps,mde*10000.0 AS mde_bps,measured_power,power_floor AS power_floor_target,CASE WHEN go_no_go='GO' THEN 1 ELSE 0 END AS go_no_go_passed,go_no_go,pipeline_mode,holdout_touched,vault_spent,details_json AS summary_json,recorded_at AS created_at FROM adaptive_calibration_runs WHERE namespace=? ORDER BY recorded_at DESC LIMIT 20",[ns]);
   const prob=await select('SELECT strategy,spawn_id AS track_c_id,days_monitored AS probation_days,required_days,cumulative_active_return*10000.0 AS cumulative_d_t_bps,tracking_error_limit,status,meta_kill_triggered AS demoted,updated_at FROM adaptive_probation WHERE namespace=? ORDER BY strategy LIMIT 20',[ns]);
   const logs=await select('SELECT seq AS seq_id,prev_hash,entry_hash,correlation_id,spawn_id,track AS tier,strategy,category,decision_type AS event_type,named_cause,execution_details_json AS payload_json,recorded_at AS created_at FROM adaptive_decision_logs WHERE namespace=? ORDER BY seq DESC LIMIT 100',[ns]);
-  return {...def,observation_only:obsOnly,ci_lookahead_passed:ciPass,calibration_go:cal.some(c=>Number(c.go_no_go_passed)===1),tracks:tracks.map(r=>({...r,params:parse(r.params_json)})),spawns,gate_evaluations:gates.map(r=>({...r,gates:parse(r.gates_json)})),calibration_runs:cal.map(r=>({...r,summary:parse(r.summary_json)})),probation:prob,logs:logs.map(r=>({...r,payload:parse(r.payload_json)}))};
+  // JM-9: live shadow candidate rows (adaptive_v1 namespace, written by
+  // live/candidate_shadow.py). Every query is explicitly bounded so this
+  // adds no read burn: latest date (1 row), that date's daily rows (<=9),
+  // distinct observed days (subquery capped at 366), and per-candidate
+  // closed-trade aggregates over a 400-day entry window (<=9 rows out).
+  // Missing shadow tables are an honest 'not available yet' state, never
+  // synthetic fallback data, and never fail the whole adaptive summary.
+  let shadowCandidates=def.shadow_candidates;
+  try{
+   const latest=(await select("SELECT MAX(trade_date) AS latest FROM adaptive_candidate_daily WHERE namespace='adaptive_v1'",[]))[0]?.latest??null;
+   if(latest){
+    const daily=await select("SELECT strategy,trade_date,equity_paise FROM adaptive_candidate_daily WHERE namespace='adaptive_v1' AND trade_date=? ORDER BY strategy LIMIT 9",[latest]);
+    const days=(await select("SELECT COUNT(*) AS days FROM (SELECT trade_date FROM adaptive_candidate_daily WHERE namespace='adaptive_v1' GROUP BY trade_date LIMIT 366)",[]))[0]?.days??0;
+    const trades=await select("SELECT strategy,COUNT(*) AS closed_trades,SUM(CASE WHEN net_pnl_paise>0 THEN 1 ELSE 0 END) AS wins,COALESCE(SUM(net_pnl_paise),0) AS net_pnl_paise FROM adaptive_candidate_trades WHERE namespace='adaptive_v1' AND exit_date IS NOT NULL AND entry_date>=date(?,'-400 days') GROUP BY strategy ORDER BY strategy LIMIT 9",[latest]);
+    const byStrategy=new Map(trades.map(r=>[Number(r.strategy),r]));
+    shadowCandidates={available:true,latest_trade_date:latest,days_observed:Number(days),candidates:daily.map(r=>{const t=byStrategy.get(Number(r.strategy));return {strategy:Number(r.strategy),trade_date:r.trade_date,equity_paise:safe(r.equity_paise),closed_trades:Number(t?.closed_trades??0),wins:Number(t?.wins??0),net_pnl_paise:safe(t?.net_pnl_paise??0)};})};
+   }else shadowCandidates={available:true,latest_trade_date:null,days_observed:0,candidates:[]};
+  }catch{shadowCandidates=def.shadow_candidates;}
+  return {...def,shadow_candidates:shadowCandidates,observation_only:obsOnly,ci_lookahead_passed:ciPass,calibration_go:cal.some(c=>Number(c.go_no_go_passed)===1),tracks:tracks.map(r=>({...r,params:parse(r.params_json)})),spawns,gate_evaluations:gates.map(r=>({...r,gates:parse(r.gates_json)})),calibration_runs:cal.map(r=>({...r,summary:parse(r.summary_json)})),probation:prob,logs:logs.map(r=>({...r,payload:parse(r.payload_json)}))};
  }catch(e){
   // Missing adaptive tables are a normal 'not initialized' state; any other SQL failure is surfaced, not hidden.
   return {...def,read_error:/no such table/i.test(String(e?.message||''))?'adaptive_tables_not_initialized':'adaptive_read_failed'};

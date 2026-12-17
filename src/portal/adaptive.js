@@ -1,58 +1,55 @@
 // Pure helpers for the Adaptive Engine screen (src/portal/AdaptiveEngine.jsx).
-// Nothing here invents a number: every metric is read from the data files the
-// screen loads (/data/historical.json for the main 7, /data/adaptive-compare.json
-// for the candidates, /data/adaptive-candidates.json for the registry facts).
-// A missing value is null and the screen shows "not available", never 0.
+// Nothing here invents a number. Candidate metrics come only from the live
+// shadow tables (adaptive_candidate_daily / adaptive_candidate_trades,
+// namespace adaptive_v1) read by server/automation-read.mjs. When those
+// tables are empty or unavailable the screen shows "not available yet" —
+// never the synthetic 21 Nov 2026 fixture numbers that used to be loaded
+// from public/data/adaptive-compare.json (JM-9). A missing value is null.
 export const NOT_AVAILABLE = 'not available';
+export const NOT_AVAILABLE_YET = 'not available yet';
+export const PROMOTION_NOT_EVALUATED = 'not yet evaluated on live data';
 export const MAIN_IDS = [1, 2, 3, 4, 5, 6, 7];
 export const CANDIDATE_IDS = [101, 102, 103, 104, 105, 106, 107, 108, 109];
 // The compare's own floor: below this a sample is labelled insufficient_sample.
 export const MIN_TRADES_FOR_SAMPLE = 30;
 
-// One row of the compare.json `strategies` (or historical_replay.strategies) map.
-export function compareRow(compare, id) {
-  if (!compare) return null;
-  const merged = compare.strategies?.[String(id)] ?? null;
-  const replay = compare.historical_replay?.strategies?.[String(id)] ?? null;
-  return merged ?? replay ?? null;
+// Live shadow state for the candidate table: 'live' when the shadow tables
+// hold rows, 'empty' when they exist but hold none, 'unavailable' when the
+// read failed or has not loaded. Empty/unavailable both render
+// "not available yet"; neither ever falls back to synthetic data.
+export function shadowState(shadow) {
+  if (!shadow || shadow.available !== true) return 'unavailable';
+  return (shadow.candidates ?? []).length ? 'live' : 'empty';
 }
 
-// Was this candidate run in the synthetic fixture that produced compare.json?
-// The provenance lists the strategies the shadow run actually ran; a candidate
-// not in that list was never run, which is different from running with 0 trades.
-export function candidateRunState(compare, id) {
-  const ran = compare?._provenance?.strategies_run ?? null;
-  if (ran === null) return 'unknown';
-  return ran.map(String).includes(String(id)) ? 'ran' : 'not_run';
-}
-
-// Candidate table rows for the MAIN table (live metrics only). There is no live
-// compare output for 101-108 and 109 in the repo, so every live metric is null here.
-// The synthetic fixture numbers live in a separate panel, never in this table.
-export function candidateRows(catalogue, compare) {
+// Candidate table rows (live shadow metrics only). A candidate with no live
+// row keeps null metrics and an explicit missing reason.
+export function candidateRows(catalogue, shadow) {
   const list = catalogue?.candidates ?? [];
+  const live = new Map((shadow?.candidates ?? []).map(c => [Number(c.strategy), c]));
+  const state = shadowState(shadow);
   return CANDIDATE_IDS.map(id => {
     const meta = list.find(c => Number(c.id) === id) ?? null;
-    const row = compareRow(compare, id);
-    const runState = candidateRunState(compare, id);
+    const row = live.get(id) ?? null;
+    const closed = row ? Number(row.closed_trades ?? 0) : null;
     return {
       id, kind: 'candidate',
       name: meta?.name ?? `Candidate ${id}`,
       source: meta?.source ?? null, tier: meta?.tier ?? null,
       warmStartDays: meta?.warm_start_days ?? null,
       status: meta?.status ?? 'shadow_only',
-      // Live metrics: no real source exists.
-      winRate: null, meanReturn: null, trades: null, avgHoldDays: null,
-      sampleLabel: row?.sample_label ?? null,
-      // Why the live metrics are missing.
-      missingReason: !compare
-        ? 'no compare output loaded'
-        : runState === 'not_run'
-          ? 'not run in the synthetic fixture; no live compare output exists'
-          : row
-            ? 'only synthetic fixture numbers exist (see separate panel)'
-            : 'ran in the synthetic fixture with 0 closed trades; no live compare output exists',
-      synthetic: row ?? null, runState,
+      live: row,
+      tradeDate: row?.trade_date ?? null,
+      equityPaise: row?.equity_paise ?? null,
+      trades: closed,
+      winRate: row && closed > 0 ? Number(row.wins ?? 0) / closed * 100 : null,
+      netPnlPaise: row?.net_pnl_paise ?? null,
+      meanReturn: null, avgHoldDays: null,
+      sampleLabel: row ? (closed >= MIN_TRADES_FOR_SAMPLE ? 'sufficient' : 'insufficient_sample') : null,
+      missingReason: row ? null
+        : state === 'live' ? 'no live shadow row for this candidate yet'
+        : state === 'empty' ? 'live shadow tables are empty — not available yet'
+        : 'live shadow read unavailable — not available yet',
     };
   });
 }
@@ -81,34 +78,27 @@ export function mainRows(history) {
   });
 }
 
-// Filter health: is each engine's data present and complete enough to judge?
-// Adaptive side reads the compare file; main side reads the research export.
-export function adaptiveHealth(compare) {
-  if (!compare) return {available: false, checks: [{label: 'Compare output', value: 'not available', ok: false}]};
-  const fwd = compare.forward_shadow ?? {};
-  const hist = compare.historical_replay ?? {};
-  const missing = CANDIDATE_IDS.filter(id => !compareRow(compare, id));
-  const insufficient = CANDIDATE_IDS
-    .map(id => [id, compareRow(compare, id)])
-    .filter(([, r]) => r && r.sample_label === 'insufficient_sample')
-    .map(([id]) => id);
+// Filter health: is live shadow data present and complete enough to judge?
+export function adaptiveHealth(shadow) {
+  const state = shadowState(shadow);
+  if (state === 'unavailable') return {available: false, state, checks: [{label: 'Live shadow tables', value: NOT_AVAILABLE_YET, ok: false}]};
+  const present = new Set((shadow.candidates ?? []).map(c => Number(c.strategy)));
+  const missing = CANDIDATE_IDS.filter(id => !present.has(id));
+  const insufficient = (shadow.candidates ?? [])
+    .filter(c => Number(c.closed_trades ?? 0) < MIN_TRADES_FOR_SAMPLE)
+    .map(c => Number(c.strategy));
   return {
-    available: true,
-    mode: compare.mode ?? null,
-    sessionDay: compare.session_day ?? null,
-    generatedAt: compare.generated_at_ist ?? null,
-    statement: compare.statement ?? null,
-    replayDays: hist.days ?? null, replayTrades: hist.trades ?? null,
-    forwardDays: fwd.days ?? null, forwardTrades: fwd.trades ?? null,
-    minTrades: compare.min_trades_for_sample ?? MIN_TRADES_FOR_SAMPLE,
+    available: true, state,
+    latestTradeDate: shadow.latest_trade_date ?? null,
+    daysObserved: Number(shadow.days_observed ?? 0),
+    minTrades: MIN_TRADES_FOR_SAMPLE,
     missingCandidates: missing, insufficientCandidates: insufficient,
     checks: [
-      {label: 'Compare file', value: 'loaded', ok: true},
-      {label: 'Mode', value: compare.mode ?? 'not available', ok: compare.mode === 'shadow_simulated_observation_only'},
-      {label: 'Last compare run (session day)', value: compare.session_day ?? 'not available', ok: Boolean(compare.session_day)},
-      {label: 'Forward shadow days observed', value: String(fwd.days ?? 'not available'), ok: Number(fwd.days) > 0},
-      {label: 'Candidates with any compare row', value: `${CANDIDATE_IDS.length - missing.length} of ${CANDIDATE_IDS.length}`, ok: missing.length === 0},
-      {label: 'Candidates with a sufficient sample', value: `${CANDIDATE_IDS.length - missing.length - insufficient.length} of ${CANDIDATE_IDS.length}`, ok: insufficient.length === 0},
+      {label: 'Live shadow tables', value: state === 'live' ? 'rows present' : 'empty', ok: state === 'live'},
+      {label: 'Latest live shadow date', value: shadow.latest_trade_date ?? NOT_AVAILABLE_YET, ok: Boolean(shadow.latest_trade_date)},
+      {label: 'Forward shadow days observed', value: String(shadow.days_observed ?? 0), ok: Number(shadow.days_observed) > 0},
+      {label: 'Candidates with a live shadow row', value: `${CANDIDATE_IDS.length - missing.length} of ${CANDIDATE_IDS.length}`, ok: missing.length === 0},
+      {label: 'Candidates with a sufficient sample', value: `${present.size - insufficient.length} of ${CANDIDATE_IDS.length}`, ok: present.size > 0 && insufficient.length === 0},
     ],
   };
 }
@@ -192,24 +182,29 @@ export const PROPOSED_PROMOTION = {
   manualReview: 'Rules frozen for the whole shadow window; window covers at least one down month; recent trend not worsening; out-of-sample confirmation. Grok review + VVS approval required in all cases.',
 };
 
-// Read-only promotion label for one candidate. Verdicts:
-//   'not evaluable' — no forward-shadow row at all (nothing observed live yet);
-//   'no'  — a forward row exists but at least one computed check fails;
-//   'yes' — every computed check passes (still only a proposal: see manualReview).
-export function promotionLabel(compare, id) {
-  const fwd = compare?.forward_shadow?.strategies?.[String(id)] ?? null;
-  if (!fwd) return {verdict: 'not evaluable', reasons: ['no forward shadow trades yet — nothing observed live']};
+// Read-only promotion label for one candidate (JM-30). Until a candidate
+// has enough live forward-shadow trades and observed days to judge, the
+// verdict is PROMOTION_NOT_EVALUATED — the promotion machinery has never
+// run on live data and the screen must say so, not imply it is active.
+export function promotionLabel(shadow, id) {
+  const row = (shadow?.candidates ?? []).find(c => Number(c.strategy) === Number(id)) ?? null;
+  const trades = Number(row?.closed_trades ?? 0);
+  const days = Number(shadow?.days_observed ?? 0);
+  if (!row || trades < PROPOSED_PROMOTION.minForwardTrades || days < PROPOSED_PROMOTION.minForwardSessions) {
+    return {verdict: PROMOTION_NOT_EVALUATED, reasons: [
+      row
+        ? `${trades} live closed trades over ${days} observed days (need ≥ ${PROPOSED_PROMOTION.minForwardTrades} trades and ≥ ${PROPOSED_PROMOTION.minForwardSessions} sessions before promotion can be evaluated)`
+        : 'no live shadow row yet — promotion has not been evaluated on live data',
+    ]};
+  }
+  const winRate = trades > 0 ? Number(row.wins ?? 0) / trades * 100 : 0;
   const checks = [
-    {key: 'sample', pass: Number(fwd.trades) >= PROPOSED_PROMOTION.minForwardTrades,
-      text: `${fwd.trades} forward trades (need ≥ ${PROPOSED_PROMOTION.minForwardTrades})`},
-    {key: 'duration', pass: Number(compare.forward_shadow.days) >= PROPOSED_PROMOTION.minForwardSessions,
-      text: `${compare.forward_shadow.days ?? 0} forward sessions (need ≥ ${PROPOSED_PROMOTION.minForwardSessions}, ~12 months)`},
-    {key: 'edge', pass: Number(fwd.avg_net_return_pct) > 0 && Number(fwd.win_rate) * 100 >= PROPOSED_PROMOTION.minWinRatePct,
-      text: `mean net ${Number(fwd.avg_net_return_pct).toFixed(2)}% / trade, win ${(Number(fwd.win_rate) * 100).toFixed(1)}% (need mean > 0% and win ≥ ${PROPOSED_PROMOTION.minWinRatePct}%)`},
-    {key: 'drawdown', pass: Number(fwd.max_drawdown_pct) <= PROPOSED_PROMOTION.maxDrawdownPct,
-      text: `max drawdown ${Number(fwd.max_drawdown_pct).toFixed(2)}% (need ≤ ${PROPOSED_PROMOTION.maxDrawdownPct}%)`},
-    {key: 'overlap', pass: fwd.overlap_with_seven?.pct === null || Number(fwd.overlap_with_seven.pct) * 100 < PROPOSED_PROMOTION.maxOverlapPct,
-      text: `overlap with the seven ${fwd.overlap_with_seven?.pct === null ? 'not available' : (Number(fwd.overlap_with_seven.pct) * 100).toFixed(1) + '%'} (need < ${PROPOSED_PROMOTION.maxOverlapPct}%)`},
+    {key: 'sample', pass: trades >= PROPOSED_PROMOTION.minForwardTrades,
+      text: `${trades} live closed trades (need ≥ ${PROPOSED_PROMOTION.minForwardTrades})`},
+    {key: 'duration', pass: days >= PROPOSED_PROMOTION.minForwardSessions,
+      text: `${days} observed live days (need ≥ ${PROPOSED_PROMOTION.minForwardSessions}, ~12 months)`},
+    {key: 'edge', pass: Number(row.net_pnl_paise ?? 0) > 0 && winRate >= PROPOSED_PROMOTION.minWinRatePct,
+      text: `net shadow P&L ${Number(row.net_pnl_paise ?? 0) > 0 ? 'positive' : 'not positive'}, win ${winRate.toFixed(1)}% (need net > 0 and win ≥ ${PROPOSED_PROMOTION.minWinRatePct}%)`},
   ];
   const failed = checks.filter(c => !c.pass);
   return {verdict: failed.length ? 'no' : 'yes', reasons: checks.map(c => `${c.pass ? '✓' : '✗'} ${c.text}`), checks};

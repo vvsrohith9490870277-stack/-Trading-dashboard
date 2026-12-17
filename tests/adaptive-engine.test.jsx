@@ -12,7 +12,7 @@ import {
   mainHealth, mainRows, promotionLabel, recentTrend, trailing12,
 } from '../src/portal/adaptive';
 
-const realCompare = JSON.parse(readFileSync(process.cwd() + '/public/data/adaptive-compare.json', 'utf8'));
+const emptyShadow = {available: true, latest_trade_date: null, days_observed: 0, candidates: []};
 const realCatalogue = JSON.parse(readFileSync(process.cwd() + '/public/data/adaptive-candidates.json', 'utf8'));
 
 const overview = {
@@ -24,7 +24,7 @@ const overview = {
   performance: [], positions: [], dailyHistory: [], recentFills: [], recentSignals: [], lastRuns: [], quoteAudit: [], demoTrades: [],
 };
 
-function mockNetwork({compareFails = false} = {}) {
+function mockNetwork({compareFails = false, shadow = null} = {}) {
   clearStaticCache();
   vi.stubGlobal('scrollTo', vi.fn());
   vi.stubGlobal('fetch', vi.fn(async url => {
@@ -32,6 +32,7 @@ function mockNetwork({compareFails = false} = {}) {
     if (u.startsWith('/api/dashboard')) {
       const view = new URLSearchParams(u.split('?')[1]).get('view');
       if (view === 'overview') return {ok: true, json: async () => overview};
+      if (view === 'analytics') return {ok: true, json: async () => ({adaptive: {shadow_candidates: shadow}})};
       return {ok: true, json: async () => ({total: 0, page: 1, limit: 25, rows: []})};
     }
     if (compareFails && u === '/data/adaptive-compare.json') return {ok: false, json: async () => ({})};
@@ -44,35 +45,23 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); window.localStorage.clear();
 const monthly = (rows) => rows.map(([period, closed, winRate, mean]) => ({period, closed, winRate, mean, median: mean}));
 
 describe('adaptive logic', () => {
-  it('candidate rows have no live metrics: only the synthetic rows exist', () => {
-    const rows = candidateRows(realCatalogue, realCompare);
+  it('candidate rows have no live metrics when shadow tables are empty, never synthetic', () => {
+    const rows = candidateRows(realCatalogue, emptyShadow);
     expect(rows.map(r => r.id)).toEqual([101, 102, 103, 104, 105, 106, 107, 108, 109]);
     for (const r of rows) {
       expect(r.winRate).toBeNull();
-      expect(r.meanReturn).toBeNull();
       expect(r.trades).toBeNull();
-      expect(r.avgHoldDays).toBeNull();
+      expect(r.netPnlPaise).toBeNull();
+      expect(r.live).toBeNull();
+      expect(r.missingReason).toMatch(/not available yet/);
+      expect(r.synthetic).toBeUndefined();
     }
-    expect(rows.find(r => r.id === 102).synthetic).toMatchObject({trades: 27, win_rate: 0.037, avg_net_return_pct: -4.8622, avg_hold_days: 9.78, sample_label: 'insufficient_sample'});
-    expect(rows.find(r => r.id === 105).synthetic).toMatchObject({trades: 1, win_rate: 1.0, avg_net_return_pct: 9.4596});
-    expect(rows.find(r => r.id === 106).synthetic).toBeNull();
-    expect(rows.find(r => r.id === 106).runState).toBe('ran');
-    expect(rows.find(r => r.id === 106).missingReason).toMatch(/0 closed trades/);
-    // C109 is in the catalogue but was not run in the synthetic fixture,
-    // so it has no synthetic row and no live metrics either.
-    expect(rows.find(r => r.id === 109).synthetic).toBeNull();
-    expect(rows.find(r => r.id === 109).runState).toBe('not_run');
-    expect(rows.find(r => r.id === 109).missingReason).toMatch(/not run/);
-    expect(rows.find(r => r.id === 101).runState).toBe('not_run');
-    expect(rows.find(r => r.id === 107).synthetic).toBeNull();
-    expect(rows.find(r => r.id === 107).runState).toBe('not_run');
-    expect(rows.find(r => r.id === 107).missingReason).toMatch(/not run/);
     expect(rows.find(r => r.id === 107).name).toMatch(/protective stop/);
-    expect(rows.find(r => r.id === 108).synthetic).toBeNull();
-    expect(rows.find(r => r.id === 108).runState).toBe('not_run');
-    expect(rows.find(r => r.id === 108).missingReason).toMatch(/not run/);
     expect(rows.find(r => r.id === 108).name).toMatch(/time stop/);
-    expect(rows.find(r => r.id === 103).missingReason).toMatch(/not run/);
+    const seeded = candidateRows(realCatalogue, {available: true, latest_trade_date: '2026-12-16', days_observed: 3,
+      candidates: [{strategy: 102, trade_date: '2026-12-16', equity_paise: 50123400, closed_trades: 4, wins: 3, net_pnl_paise: 123400}]});
+    expect(seeded.find(r => r.id === 102)).toMatchObject({trades: 4, winRate: 75, netPnlPaise: 123400, missingReason: null});
+    expect(seeded.find(r => r.id === 105).missingReason).toMatch(/no live shadow row/);
   });
 
   it('main rows read metrics from historical.json and have no average hold', () => {
@@ -116,20 +105,18 @@ describe('adaptive logic', () => {
     expect(t.to).toBe('2026-02');
   });
 
-  it('promotion is not evaluable with no forward shadow, yes/no only on a forward row', () => {
-    expect(promotionLabel(realCompare, 102).verdict).toBe('not evaluable');
-    expect(promotionLabel(realCompare, 106).verdict).toBe('not evaluable');
-    expect(promotionLabel(realCompare, 107).verdict).toBe('not evaluable');
-    expect(promotionLabel(realCompare, 108).verdict).toBe('not evaluable');
-    expect(promotionLabel(null, 102).verdict).toBe('not evaluable');
-    const good = {forward_shadow: {days: 300, strategies: {'102': {trades: 150, avg_net_return_pct: 1.5, win_rate: 0.45, max_drawdown_pct: 10, overlap_with_seven: {count: 10, pct: 0.07}}}}};
+  it('promotion is not yet evaluated on live data until live sample is sufficient', () => {
+    expect(promotionLabel(emptyShadow, 102).verdict).toBe('not yet evaluated on live data');
+    expect(promotionLabel(null, 102).verdict).toBe('not yet evaluated on live data');
+    const small = {available: true, latest_trade_date: '2026-12-16', days_observed: 300,
+      candidates: [{strategy: 102, trade_date: '2026-12-16', equity_paise: 1, closed_trades: 40, wins: 20, net_pnl_paise: 100}]};
+    expect(promotionLabel(small, 102).verdict).toBe('not yet evaluated on live data');
+    const good = {available: true, latest_trade_date: '2026-12-16', days_observed: 300,
+      candidates: [{strategy: 102, trade_date: '2026-12-16', equity_paise: 1, closed_trades: 150, wins: 68, net_pnl_paise: 100000}]};
     expect(promotionLabel(good, 102).verdict).toBe('yes');
-    const badDd = {forward_shadow: {days: 300, strategies: {'102': {trades: 150, avg_net_return_pct: 1.5, win_rate: 0.45, max_drawdown_pct: 20, overlap_with_seven: {count: 10, pct: 0.07}}}}};
-    const bad = promotionLabel(badDd, 102);
-    expect(bad.verdict).toBe('no');
-    expect(bad.reasons.join(' ')).toMatch(/drawdown/);
-    const small = {forward_shadow: {days: 300, strategies: {'102': {trades: 40, avg_net_return_pct: 1.5, win_rate: 0.45, max_drawdown_pct: 10, overlap_with_seven: {count: 1, pct: 0.02}}}}};
-    expect(promotionLabel(small, 102).verdict).toBe('no');
+    const bad = {available: true, latest_trade_date: '2026-12-16', days_observed: 300,
+      candidates: [{strategy: 102, trade_date: '2026-12-16', equity_paise: 1, closed_trades: 150, wins: 20, net_pnl_paise: -100000}]};
+    expect(promotionLabel(bad, 102).verdict).toBe('no');
   });
 
   it('demotion watch needs a negative trailing 12m AND a worsening trend', () => {
@@ -142,21 +129,18 @@ describe('adaptive logic', () => {
     expect(demotionWatch({trailing12: null, trend: null}).evaluable).toBe(false);
   });
 
-  it('filter health reports the missing candidates and zero forward shadow honestly', () => {
-    const a = adaptiveHealth(realCompare);
-    expect(a.forwardDays).toBe(0);
-    expect(a.forwardTrades).toBe(0);
-    expect(a.replayDays).toBe(130);
-    // C107, C108 and C109 were not run in the synthetic fixture, so they are missing too.
-    expect(a.missingCandidates).toEqual([101, 103, 104, 106, 107, 108, 109]);
-    expect(a.insufficientCandidates).toEqual([102, 105]);
+  it('filter health reports empty live shadow honestly', () => {
+    const a = adaptiveHealth(emptyShadow);
+    expect(a.state).toBe('empty');
+    expect(a.daysObserved).toBe(0);
+    expect(a.missingCandidates).toEqual([101, 102, 103, 104, 105, 106, 107, 108, 109]);
     expect(a.checks.find(c => c.label === 'Forward shadow days observed').ok).toBe(false);
+    expect(adaptiveHealth(null).available).toBe(false);
     const history = JSON.parse(readFileSync(process.cwd() + '/public/data/historical.json', 'utf8'));
     const m = mainHealth(history);
     expect(m.asOf).toBe('2026-11-06');
     expect(m.coverage).toMatchObject({universe: 751, current: 692, missing: 52, stale: 7});
     expect(m.checks.find(c => c.label === 'Universe coverage').ok).toBe(false);
-    expect(adaptiveHealth(null).available).toBe(false);
     expect(mainHealth(null).available).toBe(false);
   });
 
@@ -173,7 +157,7 @@ describe('adaptive logic', () => {
 });
 
 describe('adaptive engine screen', () => {
-  it('renders the route, candidates as not available, and the synthetic panel separately', async () => {
+  it('renders the route, candidates as not available yet, and no synthetic panel', async () => {
     mockNetwork();
     window.history.replaceState(null, '', '/adaptive-engine');
     render(<Portal/>);
@@ -182,12 +166,12 @@ describe('adaptive engine screen', () => {
     for (const name of ['Minervini Trend Template', 'Connors RSI(2)', 'Bollinger squeeze', 'Wilder ADX', '12-1 cross-sectional', 'Sector-adjusted 12-1']) {
       expect(screen.getAllByText(name, {exact: false}).length).toBeGreaterThanOrEqual(1);
     }
-    expect(screen.getAllByText('not available').length).toBeGreaterThan(10);
-    expect(screen.getAllByText('Synthetic fixture only (4 symbols, 130 days) — not real NSE results').length).toBe(3);
-    expect(screen.getByText('-4.86%', {exact: false})).toBeInTheDocument();
-    expect(screen.getByText('3.7%', {exact: false})).toBeInTheDocument();
-    // 9 candidates now: 101-108 and 109, each with no live metrics.
-    expect(screen.getAllByText('not evaluable').length).toBe(9);
+    expect(screen.getAllByText('not available yet').length).toBeGreaterThan(10);
+    expect(screen.queryByText(/Synthetic fixture/)).toBeNull();
+    expect(screen.queryByText('-4.86%', {exact: false})).toBeNull();
+    // 9 candidates: 101-108 and 109, each with no live metrics and
+    // promotion not yet evaluated on live data.
+    expect(screen.getAllByText('not yet evaluated on live data').length).toBeGreaterThanOrEqual(9);
     expect(screen.queryByRole('button', {name: /promote|demote/i})).toBeNull();
   });
 
@@ -220,12 +204,48 @@ describe('adaptive engine screen', () => {
     await screen.findByText(/Mean gross return per closed trade, by exit month/);
   });
 
-  it('shows not available everywhere when the compare file fails to load', async () => {
-    mockNetwork({compareFails: true});
+  it('shows not available yet everywhere when live shadow is unavailable', async () => {
+    mockNetwork({shadow: null});
     render(<AdaptiveEngine/>);
-    await screen.findByText('Compare output unavailable.');
-    expect(screen.getByText(/Candidate metrics below are therefore all/)).toBeInTheDocument();
-    expect(screen.getAllByText('not available').length).toBeGreaterThan(10);
+    await screen.findByText('Adaptive candidates', {selector: 'h2'});
+    expect(screen.getAllByText('not available yet').length).toBeGreaterThan(10);
+    expect(screen.queryByText(/Synthetic fixture/)).toBeNull();
     expect(screen.getByText('Main 7 strategies — the comparison')).toBeInTheDocument();
+  });
+});
+
+describe('live shadow honesty (JM-9/JM-30)', () => {
+  const seededShadow = {
+    available: true, latest_trade_date: '2026-12-16', days_observed: 3,
+    candidates: [
+      {strategy: 102, trade_date: '2026-12-16', equity_paise: 50123400, closed_trades: 4, wins: 3, net_pnl_paise: 123400},
+      {strategy: 105, trade_date: '2026-12-16', equity_paise: 49900000, closed_trades: 1, wins: 0, net_pnl_paise: -100000},
+    ],
+  };
+
+  it('test_adaptive_page_renders_seeded_live_rows', async () => {
+    mockNetwork({shadow: seededShadow});
+    render(<AdaptiveEngine/>);
+    expect((await screen.findAllByText(/Live shadow rows as of 2026-12-16/)).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('₹1,234', {exact: false})).toBeInTheDocument();
+    expect(screen.queryByText(/Synthetic fixture/)).toBeNull();
+    expect(screen.queryByText('-4.86%', {exact: false})).toBeNull();
+  });
+
+  it('test_adaptive_page_shows_not_available_yet_when_empty_never_synthetic', async () => {
+    mockNetwork({shadow: {available: true, latest_trade_date: null, days_observed: 0, candidates: []}});
+    render(<AdaptiveEngine/>);
+    await screen.findByText('Adaptive candidates', {selector: 'h2'});
+    expect(screen.getAllByText('not available yet').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText(/Synthetic fixture/)).toBeNull();
+    expect(screen.queryByText('-4.86%', {exact: false})).toBeNull();
+    expect(screen.queryByText('3.7%', {exact: false})).toBeNull();
+  });
+
+  it('test_adaptive_promotion_labelled_not_yet_evaluated_on_live_data', async () => {
+    mockNetwork({shadow: {available: true, latest_trade_date: null, days_observed: 0, candidates: []}});
+    render(<AdaptiveEngine/>);
+    await screen.findByText('Adaptive candidates', {selector: 'h2'});
+    expect(screen.getAllByText('not yet evaluated on live data').length).toBeGreaterThanOrEqual(1);
   });
 });
