@@ -103,18 +103,18 @@ describe('eod breakdown ui', () => {
   it('initial_load_makes_no_eod_breakdown_call', async () => {
     let calls = mockNetwork({book: 'paper_v2'});
     await openPerformance('paper_v2');
-    expect(apiCalls(calls)).toEqual(['/api/dashboard?view=overview', '/api/dashboard?view=analytics']);
+    expect(apiCalls(calls)).toEqual(['/api/dashboard?view=insights&limit=200', '/api/dashboard?view=overview', '/api/dashboard?view=analytics']); // JM-22 banner read first
     cleanup();
 
     calls = mockNetwork({book: 'top_picks'});
     await openPerformance('top_picks');
-    expect(apiCalls(calls)).toEqual(['/api/dashboard?view=overview&book=top_picks', '/api/dashboard?view=analytics&book=top_picks']);
+    expect(apiCalls(calls)).toEqual(['/api/dashboard?view=insights&limit=200', '/api/dashboard?view=overview&book=top_picks', '/api/dashboard?view=analytics&book=top_picks']);
     expect(screen.getByRole('button', {name: 'Show end-of-day book (Top Picks)'})).toBeInTheDocument();
     cleanup();
 
     calls = mockNetwork({book: 'paper_v1'});
     await openPerformance('paper_v1');
-    expect(apiCalls(calls)).toEqual(['/api/dashboard?view=overview&book=paper_v1', '/api/dashboard?view=analytics&book=paper_v1']);
+    expect(apiCalls(calls)).toEqual(['/api/dashboard?view=insights&limit=200', '/api/dashboard?view=overview&book=paper_v1', '/api/dashboard?view=analytics&book=paper_v1']);
     expect(breakdownCalls(calls)).toEqual([]);
   });
 

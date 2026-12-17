@@ -82,7 +82,8 @@ describe('book switch and archive banner', () => {
     expect(screen.getByText(/live figures from the paper_v1 ledger/)).not.toBeNull();
     expect(document.title).toBe('Paper desk · Atlas Desk (archive)');
     expect(calls.filter(u => u.startsWith('/api/dashboard'))).not.toHaveLength(0);
-    expect(calls.filter(u => u.startsWith('/api/dashboard')).every(u => new URLSearchParams(u.split('?')[1]).get('book') === 'paper_v1')).toBe(true);
+    // JM-22: the SEV1 banner's insights read is always live paper_v2 (no book param).
+    expect(calls.filter(u => u.startsWith('/api/dashboard') && !u.includes('view=insights')).every(u => new URLSearchParams(u.split('?')[1]).get('book') === 'paper_v1')).toBe(true);
     const live = screen.getByRole('link', {name: /Live · paper_v2/});
     expect(live.getAttribute('aria-current')).toBeNull();
     const archive = screen.getByRole('link', {name: /Archive · paper_v1/});
