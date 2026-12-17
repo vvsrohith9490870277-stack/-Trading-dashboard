@@ -125,9 +125,9 @@ def check_namespace():
     return True, ns
 
 
-def _latest_sync_history_run(store, namespace):
-    """The latest paper_runs row for kind='sync-history' in this
-    namespace ({status, details} or None).
+def _latest_run(store, namespace, kind):
+    """The latest paper_runs row for `kind` in this namespace
+    ({status, details} or None).
 
     The engine writes it (engine.sync_history, db.run) even when its
     stdout report is too long for the 2000-char tail the supervisor
@@ -139,9 +139,9 @@ def _latest_sync_history_run(store, namespace):
     try:
         rows = store.execute(
             "SELECT status, details_json FROM paper_runs"
-            " WHERE namespace=? AND kind='sync-history'"
+            " WHERE namespace=? AND kind=?"
             " ORDER BY id DESC LIMIT 1",
-            (namespace,))
+            (namespace, kind))
     except Exception:
         return None
     if not rows:
@@ -152,6 +152,25 @@ def _latest_sync_history_run(store, namespace):
     except Exception:
         details = {}
     return {'status': rows[0].get('status'), 'details': details}
+
+
+def _latest_sync_history_run(store, namespace):
+    return _latest_run(store, namespace, 'sync-history')
+
+
+# WP-3/JM-2: jobs whose 'partial' report must never be recorded done,
+# mapped to the paper_runs kind the engine writes for them.
+PARTIAL_REPORT_KINDS = {'sync_history': 'sync-history', 'scan': 'scan',
+                        'scan_finalise': 'scan-finalise'}
+# Bounded morning retries: at most 3 scan attempts (08:45 + ~09:00 +
+# ~09:15 at 15-min spacing) plus one 09:10 finalise, each repair sync
+# capped at 40 history requests (engine sync_budget).
+SCAN_PARTIAL_MAX_ATTEMPTS = 3
+# WP-3: window in which scan_finalise outranks a scan catch-up retry.
+# The finalise time itself comes from top_pick_policy.json
+# (final_stamp_time_ist) and the schedule; this is only the
+# supervisor's preference window, not the D5 late cutoff.
+SCAN_FINALISE_WINDOW = (dt_time(9, 10), dt_time(9, 40))
 
 
 def job_rss_cap_mb():
@@ -583,6 +602,10 @@ class Supervisor:
         supervisor, so the container cannot OOM from this job)."""
         def runner(name):
             cmd = [sys.executable, 'engine.py', job['command']]
+            args = job.get('args') or []
+            if isinstance(args, list) and all(
+                    isinstance(a, str) for a in args):
+                cmd = cmd + args
             timeout = job.get('timeout_s') or 1800
             rss_cap = job.get('rss_cap_mb')
             res = run_job_streaming(cmd, self._child_env(),
@@ -611,7 +634,7 @@ class Supervisor:
                     res = dict(res)
                     res['report_status'] = 'partial'
                     res['report'] = parsed
-            if job['name'] == 'sync_history' and \
+            if job['name'] in PARTIAL_REPORT_KINDS and \
                     res.get('report_status') != 'partial' and \
                     not (isinstance(parsed, dict)
                          and parsed.get('status') == 'ok'):
@@ -619,9 +642,10 @@ class Supervisor:
                 # longer than the 2000-char tail) or unparseable:
                 # read the paper_runs row the engine already wrote
                 # instead of trusting exit 0 alone.
-                row = _latest_sync_history_run(
+                row = _latest_run(
                     getattr(self, 'store', None),
-                    getattr(self, 'namespace', None))
+                    getattr(self, 'namespace', None),
+                    PARTIAL_REPORT_KINDS[job['name']])
                 res = dict(res)
                 if row is not None and row.get('status') == 'partial':
                     res['report_status'] = 'partial'
@@ -685,19 +709,31 @@ class Supervisor:
                     sim = result.get('simulation_status')
                     if isinstance(sim, str) and sim.startswith('BLOCKED'):
                         status, error = 'blocked', sim
-                    elif job['name'] == 'sync_history' and \
+                    elif job['name'] in PARTIAL_REPORT_KINDS and \
                             result.get('report_status') == 'partial':
-                        # P5-01: the child's report said 'partial'
-                        # on exit 0 — record 'partial' in
-                        # render_job_runs too, with the stop reason
-                        # as the error code, so /health.schedule
-                        # shows it and the day is not counted done.
+                        # P5-01 + WP-3/JM-2: the child's report said
+                        # 'partial' on exit 0 — record 'partial' in
+                        # render_job_runs too, with the reason as the
+                        # error code, so /health.schedule shows it and
+                        # the day is not counted done. For scan /
+                        # scan_finalise the error names the missing
+                        # symbols (first 10) and their count.
                         rep = result.get('report') or {}
-                        sync = rep.get('sync') or {}
-                        error = (sync.get('stopped')
-                                 or rep.get('benchmark_sync_error')
-                                 or result.get('report_error')
-                                 or 'partial_sync')
+                        if job['name'] == 'sync_history':
+                            sync = rep.get('sync') or {}
+                            error = (sync.get('stopped')
+                                     or rep.get('benchmark_sync_error')
+                                     or result.get('report_error')
+                                     or 'partial_sync')
+                        else:
+                            missing = sorted(set(
+                                rep.get('unavailable_current_symbols')
+                                or rep.get('missing_symbols') or []))
+                            error = ('missing_symbols:%d:%s' % (
+                                len(missing), ','.join(missing[:10]))
+                                if missing else
+                                result.get('report_error')
+                                or 'partial_scan')
                         status = 'partial'
         except Exception as ex:
             # Recorded in paper_job_runs; the next tick retries
@@ -713,6 +749,10 @@ class Supervisor:
         # Turso read budget: the job tables just changed; the next
         # tick re-reads them instead of using the cached job state.
         self._job_state_cache = None
+        # SM-16: /health job state must match render_job_runs within
+        # 60 s; force the store refresh on the next tick (<=60 s)
+        # instead of waiting out the 300 s health interval.
+        self._health_force_refresh = True
 
     def _refresh_health_store(self, force=False):
         """Refresh the cached /health store fields (Task 3), at most
@@ -1016,6 +1056,50 @@ class Supervisor:
             due = [j for j in due if j['name'] not in self.breakers]
             if not due:
                 return []
+        # WP-3/JM-2 bounded morning retries: a partial scan is
+        # retried at most SCAN_PARTIAL_MAX_ATTEMPTS times in total
+        # (15-min spacing below), and scan_finalise runs once a day.
+        # Without the caps a permanently missing symbol would keep
+        # both due all morning. Failed/error scans keep the existing
+        # catch-up behaviour; only 'partial' is capped here.
+        def _outcome(job_name):
+            try:
+                return rj.last_job_outcome(
+                    self.store, self.namespace, job_name,
+                    now.date().isoformat())
+            except Exception:
+                return None
+        if any(j['name'] == 'scan' for j in due):
+            outcome = _outcome('scan')
+            if outcome is not None and \
+                    outcome.get('status') == 'partial' and \
+                    (outcome.get('attempt') or 0) >= \
+                    SCAN_PARTIAL_MAX_ATTEMPTS:
+                due = [j for j in due if j['name'] != 'scan']
+        if any(j['name'] == 'scan_finalise' for j in due):
+            outcome = _outcome('scan_finalise')
+            if outcome is not None and \
+                    (outcome.get('attempt') or 0) >= 1:
+                due = [j for j in due
+                       if j['name'] != 'scan_finalise']
+        # WP-3/JM-2: at/after 09:10 the finalise job outranks a scan
+        # catch-up retry, so picks are stamped FINAL on time even
+        # when a retry was also due this tick. The finalise scan
+        # itself repairs missing bars (bounded sync), so no signal
+        # is lost by preferring it.
+        if SCAN_FINALISE_WINDOW[0] <= now.time() \
+                < SCAN_FINALISE_WINDOW[1] and \
+                'scan_finalise' not in (completed or set()) and \
+                'scan_finalise' not in self.breakers:
+            finalise = next(
+                (j for j in (sched or {}).get('jobs', [])
+                 if j.get('name') == 'scan_finalise'
+                 and j.get('enabled', True)), None)
+            if finalise is not None:
+                outcome = _outcome('scan_finalise')
+                if outcome is None or \
+                        (outcome.get('attempt') or 0) < 1:
+                    return [finalise]
         # Adaptive EOD depends on today's history sync (Grok review of
         # PR #25): the adaptive job needs sync_history's data, so it
         # must not run before sync_history has finished ok today. The
@@ -1354,8 +1438,11 @@ class Supervisor:
         now = now or datetime.now(IST)
         self.last_tick_at = time.time()
         # The background refresher (due-checked, at most once per
-        # RENDER_HEALTH_REFRESH_S): /health serves its cache.
-        self._refresh_health_store()
+        # RENDER_HEALTH_REFRESH_S): /health serves its cache. A job
+        # finish forces one refresh (SM-16, <=60 s to /health).
+        self._refresh_health_store(
+            force=bool(getattr(self, '_health_force_refresh', False)))
+        self._health_force_refresh = False
         try:
             flag = rl.get_active_runner(self.store, self.namespace)
             self.store_error = None
@@ -1496,6 +1583,17 @@ class Supervisor:
             days_left = None
         caps = rt.trial_caps()
         refreshed_at = cache.get('refreshed_at')
+        # SM-16: stamp the schedule payload with when it was read and
+        # its age, so a stale /health is visible as stale.
+        schedule = fields.get('schedule')
+        if isinstance(schedule, dict):
+            schedule = dict(schedule)
+            schedule['updated_at'] = (
+                datetime.fromtimestamp(refreshed_at, IST).isoformat()
+                if refreshed_at is not None else None)
+            schedule['age_s'] = (
+                int(time.time() - refreshed_at)
+                if refreshed_at is not None else None)
         mgr = getattr(self, '_fyers_auth', None)
         return rh.build_snapshot(
             mode=self.mode, namespace=self.namespace, active_runner=flag,
@@ -1532,7 +1630,7 @@ class Supervisor:
             support_agent=getattr(
                 self, 'support_agent_state', None),
             fyers_auth=(mgr.status() if mgr is not None else None),
-            schedule=fields.get('schedule'),
+            schedule=schedule,
             fyers_budget={
                 'day_used': fields.get('fyers_budget_day_used'),
                 'per_day_limit': int(

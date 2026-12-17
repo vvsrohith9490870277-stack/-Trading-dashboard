@@ -29,6 +29,11 @@ class ScheduleTests(unittest.TestCase):
         by_name = {j['name']: j for j in sched['jobs']}
         self.assertEqual(by_name['preflight']['time'], '08:15')
         self.assertEqual(by_name['scan']['time'], '08:45')
+        # WP-3: morning scan repairs missing bars; 09:10 finalise.
+        self.assertEqual(by_name['scan'].get('args'), ['--sync'])
+        self.assertEqual(by_name['scan_finalise']['time'], '09:10')
+        self.assertEqual(by_name['scan_finalise']['command'],
+                         'scan-finalise')
         self.assertEqual(by_name['eod']['time'], '16:10')
         self.assertEqual(by_name['support']['time'], '16:45')
         self.assertEqual(by_name['adaptive_eod']['time'], '17:45')
@@ -272,11 +277,10 @@ class JobRunTests(unittest.TestCase):
         self.assertTrue(rfs.record_job_start(
             self.store, 'paper_v2', 'sync_history', '2026-11-20'))
 
-    def test_run_job_records_ok_for_scan_partial_report(self):
-        # The exemption (sync-partial brief Task 2): only
-        # sync_history gets the job-table 'partial'. A scan whose
-        # report says 'partial' keeps today's job-table behaviour
-        # ('ok' on exit 0), so the I23 scan retry is not reopened.
+    def test_run_job_records_partial_for_scan_partial_report(self):
+        # WP-3/JM-2 supersedes the old exemption: a partial scan is
+        # recorded 'partial', never 'ok'/done, so bounded retries and
+        # the 09:10 finalise can still run.
         out = rj.run_job(self.store, 'paper_v2', 'scan', '2026-11-20',
                          owner_id='render:h:1:1',
                          runner=lambda name: {'exit_code': 0,
@@ -286,7 +290,7 @@ class JobRunTests(unittest.TestCase):
         rows = self.store.execute(
             "SELECT status FROM paper_job_runs"
             " WHERE namespace='paper_v2' AND job='scan'")
-        self.assertEqual(rows[0]['status'], 'ok')
+        self.assertEqual(rows[0]['status'], 'partial')
 
     def test_run_job_records_error(self):
         def boom(name):

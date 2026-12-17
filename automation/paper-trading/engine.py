@@ -975,6 +975,10 @@ def _top_pick_write(db,bar_date,candidates,excluded,missing_n,now_dt):
  except Exception as ex:
   try:log('top_pick_write_failed',error=type(ex).__name__,reason='policy_unreadable')
   except Exception:pass
+  # WP-3/JM-10: a top-pick failure must reach the alert path as an ERROR
+  # audit row, not only a log line nobody watches.
+  try:al.emit(sys.modules[__name__],db,'top_pick_write_failed',outcome='failed',severity='ERROR',status='policy_unreadable',error_code=al.classified_error(ex),error_detail=al.error_detail(ex),bar_date=bar_date)
+  except Exception:pass
   return {'written':0,'final':0,'late':0}
  try:
   weights=policy['weights'];limit=float(policy['real_money_limit_inr']);kept=int(policy['candidates_kept']);version=str(policy['version'])
@@ -1036,6 +1040,8 @@ def _top_pick_write(db,bar_date,candidates,excluded,missing_n,now_dt):
  except Exception as ex:
   try:log('top_pick_write_failed',error=type(ex).__name__)
   except Exception:pass
+  try:al.emit(sys.modules[__name__],db,'top_pick_write_failed',outcome='failed',severity='ERROR',error_code=al.classified_error(ex),error_detail=al.error_detail(ex),bar_date=bar_date)
+  except Exception:pass
   return {'written':0,'final':0,'late':0}
 def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  t=now()
@@ -1044,10 +1050,15 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  existing=db.query('SELECT strategy,symbol,bar_date FROM paper_watermarks WHERE namespace=?',(NS,))
  if bootstrap and existing and not snapshot_only:return {'status':'already_bootstrapped','signals_queued':0,'no_backlog_fills':True}
  if do_sync:al.emit(sys.modules[__name__],db,'sync_started',target_completed_bar=str(target),symbols_count=len(syms),job='scan-fallback')
- sync_report=sync(db,api,target,syms,max_requests=int(CFG.get('history_sync_scan_max_requests') or 0) or None) if do_sync else None
+ # WP-3/JM-3: morning repair is capped at the configured budget (40);
+ # a missing/zero config value must never mean uncapped.
+ sync_budget=int(CFG.get('history_sync_scan_max_requests') or 40)
+ sync_report=sync(db,api,target,syms,max_requests=sync_budget) if do_sync else None
  try:benchmark=pf.benchmark(sys.modules[__name__],db,target,api,do_sync);benchmark_error=None
  except RuntimeError:benchmark=pd.DataFrame();benchmark_error="benchmark_sync_unavailable"
- repair_report=hr.repair(sys.modules[__name__],db,api,target) if do_sync and len(benchmark)>0 else None
+ # History repair shares the same morning budget: whatever sync spent
+ # is deducted, so sync+repair never exceeds the cap.
+ repair_report=hr.repair(sys.modules[__name__],db,api,target,budget=max(0,sync_budget-int((sync_report or {}).get('requests') or 0))) if do_sync and len(benchmark)>0 else None
  if do_sync:al.emit(sys.modules[__name__],db,'sync_completed',target_completed_bar=str(target),symbols_count=len(syms))
  reference_report=None
  if do_sync and not snapshot_only:
@@ -1138,6 +1149,8 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  except Exception as ex:
   try:log('top_pick_ensure_failed',error=type(ex).__name__)
   except Exception:pass
+  try:al.emit(sys.modules[__name__],db,'top_pick_write_failed',outcome='failed',severity='ERROR',status='ensure_failed',error_code=al.classified_error(ex),error_detail=al.error_detail(ex),bar_date=str(target))
+  except Exception:pass
  top_pick_candidates=[];top_pick_excluded=[]
  sector_by_symbol=sc.sector_map();sector_state=sc.book_state(positions,sector_by_symbol);scan_sector_count={};scan_sector_notional={};sector_cap_skipped=0;sector_cap_skip_stm=[]
  # Corporate actions recorded for this bar or earlier, grouped by symbol.
@@ -1182,7 +1195,13 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
     if snapshot_only:continue
     previous=wm.get(key)
     if bootstrap or previous is None:
-     _stm_append(db,stm,('INSERT INTO paper_watermarks(namespace,strategy,symbol,bar_date) VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,bar)));continue
+     # WP-3/JM-2: on a normal scan an UNAVAILABLE gate is missing
+     # data, not a decision; latching the watermark would block the
+     # symbol forever. Bootstrap / trial init is different: it must
+     # write a watermark for every symbol exactly as on main, or the
+     # trial comparison sees no rows and init is not idempotent.
+     if bootstrap or gate['status']!='UNAVAILABLE':_stm_append(db,stm,('INSERT INTO paper_watermarks(namespace,strategy,symbol,bar_date) VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,bar)))
+     continue
     if previous>=bar:continue
     newbars=f[(f.trade_date>previous)&(f.trade_date>=datetime.fromisoformat(p['entry_at']).date().isoformat())] if p else f.iloc[0:0]
     miss=missed_trail_touch(p,g,previous) if (p and strategy==7 and len(newbars)) else None
@@ -1264,7 +1283,10 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
      # position state scaled by corporate_actions.apply on the ex-date.
      since=ga[(ga.trade_date>=datetime.fromisoformat(p['entry_at']).date().isoformat())&(ga.trade_date<=bar)]
      H=max(p['high_water'],float(since.close.max())) if len(since) else p['high_water'];_stm_append(db,stm,('UPDATE paper_positions SET high_water=MAX(high_water,?),updated_at=? WHERE namespace=? AND strategy=7 AND symbol=? AND qty>0',(H,t.isoformat(),NS,sym)))
-    _stm_append(db,stm,('UPDATE paper_watermarks SET bar_date=? WHERE namespace=? AND strategy=? AND symbol=?',(bar,NS,strategy,sym)))
+    # WP-3/JM-2: UNAVAILABLE (missing data) never advances the watermark,
+    # so a late bar still queues its signal on the next scan. FAIL is a
+    # real rejection and advances as before.
+    if gate['status']!='UNAVAILABLE':_stm_append(db,stm,('UPDATE paper_watermarks SET bar_date=? WHERE namespace=? AND strategy=? AND symbol=?',(bar,NS,strategy,sym)))
   del raw_c,details_c,_audit_c,valid_c
  _flush_stm(db,stm)
  # Sector cap skips are shadow-only: write them AFTER the live batch above
@@ -1303,7 +1325,12 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
                                universe_symbols=len(with_data) if with_data else len(syms),
                                target_completed_bar=str(target)))
  for sym in sorted(set(skipped)):
-  if not snapshot_only and not majority_missing_target:
+  # WP-3/JM-2: on a normal scan skipped (missing target bar / no
+  # usable history) symbols never move their watermarks, majority or
+  # minority: moving them made the next scan see no new bar and
+  # silently drop the signal. Bootstrap / trial init still latches
+  # every skipped symbol at the target, as on main.
+  if bootstrap and not snapshot_only:
    for strategy in range(1,8):_stm_append(db,stm,('INSERT INTO paper_watermarks VALUES(?,?,?,?) ON CONFLICT(namespace,strategy,symbol) DO UPDATE SET bar_date=excluded.bar_date',(NS,strategy,sym,str(target))))
   for strategy in range(1,8):_stm_append(db,stm,('INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,strategy,symbol) DO UPDATE SET qualified=0,checklist_json=excluded.checklist_json,scanned_at=excluded.scanned_at',(NS,str(target),strategy,sym,0,js({'data_current':False,'reason':'NOT_EVALUATED_PREFILTER','prefilter':gates[sym],'entry_evaluated':False,'all_filters_satisfied':None}),'{}',t.isoformat())))
  _flush_stm(db,stm)
@@ -1332,6 +1359,29 @@ def missed_trail_touch(p,g,previous):
  touched=g[(td>str(previous))&(td>=entry)&(g.low<=lvl)]
  if not len(touched):return None
  return {'strategy':7,'symbol':p['symbol'],'bar_date':str(touched.iloc[-1].trade_date),'threshold':lvl,'high_water':p['high_water'],'price':float(touched.low.min()),'reason':'completed_bar_low_at_or_below_trail_with_position_open'}
+def scan_finalise(db,api):
+ """WP-3/JM-2 09:10 finalise: bounded repair sync + scan (which stamps
+ FINAL at/after the 09:10 policy time), then record exactly which
+ symbols are still missing and whether all 7 strategies are FINAL.
+ Returns a small dict so the supervisor's stdout tail always parses.
+ Status 'partial' (not ok) when symbols are missing or any strategy is
+ not FINAL, so the job is never recorded done on incomplete data."""
+ report=scan(db,api,do_sync=True)
+ target=str(report.get('target_completed_bar') or '')
+ missing=sorted(set(report.get('unavailable_current_symbols') or []))
+ final_strategies=[]
+ if target:
+  try:final_strategies=sorted({int(r['strategy']) for r in db.query("SELECT strategy FROM paper_top_picks WHERE namespace=? AND bar_date=? AND state='FINAL'",(NS,target))})
+  except Exception:final_strategies=[]
+ all_final=final_strategies==list(range(1,8))
+ status='ok' if not missing and all_final else 'partial'
+ out={'status':status,'target_completed_bar':target,'missing_n':len(missing),'missing_symbols':missing[:50],'final_strategies':final_strategies,'all_final':all_final,'signals_queued':report.get('signals_queued',0),'sync_requests':int((report.get('sync') or {}).get('requests') or 0)}
+ if status!='ok':
+  try:al.emit(sys.modules[__name__],db,'scan_finalise_incomplete',outcome='failed',severity='ERROR' if not all_final else 'WARN',reason='missing_stock_or_benchmark',bar_date=target,symbols=missing[:50],symbols_count=len(missing),status=status)
+  except Exception:pass
+ try:db.run('scan-finalise',status,**out)
+ except Exception:pass
+ return out
 def scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  e=sys.modules[__name__];start=time.monotonic()
  try:
@@ -1625,7 +1675,7 @@ def _db():
  return DB(os.environ.get('PAPER_TEST_DATABASE')) if rm.is_render() else DB()
 
 # Commands that mutate state and must be refused when another runner is active.
-MUTATING_COMMANDS = ('worker', 'scan', 'bootstrap', 'eod', 'revalue-eod',
+MUTATING_COMMANDS = ('worker', 'scan', 'scan-finalise', 'bootstrap', 'eod', 'revalue-eod',
                      'sync-history', 'monitor-once', 'repair-history',
                      'weekly', 'sessiond', 'guardian', 'ensure-monitor',
                      'ensure-session', 'ensure-sessiond', 'adaptive-eod',
@@ -1733,7 +1783,7 @@ def adaptive_eod_cli(session_day=None):
 
 def main():
  parser=argparse.ArgumentParser(description='Paper-only Fyers-data/Turso-ledger engine; never broker orders.')
- parser.add_argument('command',choices=['init','probe','bootstrap','scan','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention','db-sync']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--live',action='store_true',help='db-sync only: actually write to the sync target DB (default is dry-run)');parser.add_argument('--window-days',type=int,default=3,help='db-sync only: how many days back to copy (1-7, default 3)');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
+ parser.add_argument('command',choices=['init','probe','bootstrap','scan','scan-finalise','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention','db-sync']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--live',action='store_true',help='db-sync only: actually write to the sync target DB (default is dry-run)');parser.add_argument('--window-days',type=int,default=3,help='db-sync only: how many days back to copy (1-7, default 3)');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
  if not 1<=args.max_history_requests<=1100 or not 1<=args.max_history_seconds<=1080:parser.error('historical repair budget outside safe bounds')
  # retention --dry-run only reads, so the runner guard treats it as read-only.
  # db-sync is the same: a dry run only reads the source, so the guard
@@ -1848,6 +1898,7 @@ def main():
       db.run('probe',status,**out)
     elif args.command=='repair-history':out=hr.repair(sys.modules[__name__],db,MarketData(),completed_day(now()),budget=args.max_history_requests,deadline_seconds=args.max_history_seconds,progress=str(rm.state_path(ROOT,'out/history-repair-progress.json')))
     elif args.command in ['bootstrap','scan','screen-only']:out=scan(db,MarketData(),args.sync,args.command=='bootstrap',args.command=='screen-only')
+    elif args.command=='scan-finalise':out=scan_finalise(db,MarketData())
     elif args.command=='sync-history':out=sync_history(db,MarketData())
     elif args.command=='monitor-once':
      out=monitor(db,MarketData())

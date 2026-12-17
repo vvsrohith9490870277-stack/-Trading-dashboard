@@ -103,8 +103,8 @@ JOB_LOCK = threading.Lock()
 # record_outages runs on its own, and the Fyers token refresh/login
 # is not a scheduled job at all — none of them is in this set.
 ALLOWED_ROUTINES = frozenset({
-    'preflight', 'scan', 'eod', 'support', 'sync_history',
-    'adaptive_eod', 'revalue', 'audit_export',
+    'preflight', 'scan', 'scan_finalise', 'eod', 'support',
+    'sync_history', 'adaptive_eod', 'revalue', 'audit_export',
 })
 
 # Hard windows from Grok's spec (IST). Scan and preflight share the
@@ -235,6 +235,11 @@ def _routine_window(job, catch_up_minutes, now):
         opens = datetime.combine(now.date(), SCAN_WINDOW[0], tzinfo=IST)
         closes = datetime.combine(now.date(), SCAN_WINDOW[1], tzinfo=IST)
         return opens, closes
+    if job.get('name') == 'scan_finalise':
+        # WP-3: manual finalise recovery only before market open;
+        # the market-hours block still applies from 09:15.
+        return slot, datetime.combine(
+            now.date(), MARKET_BLOCK[0], tzinfo=IST)
     opens = slot + timedelta(minutes=catch_up_minutes)
     floor = datetime.combine(now.date(), EVENING_FLOOR, tzinfo=IST)
     if opens < floor:
@@ -267,15 +272,22 @@ def _missing_dependency(store, namespace, routine, day, config, now):
 
     Scan needs sync_history ok for the previous trading day;
     adaptive_eod and revalue need today's EOD ok. Checked in both
-    job tables (a job that finished through either path counts)."""
-    if routine == 'scan':
+    job tables (a job that finished through either path counts).
+    WP-3/JM-3: a sync_history that completed ok TODAY also satisfies
+    the scan dependency — in the morning that can only be a manual
+    recovery sync (it syncs the previous completed bar), and the
+    manual scan after it must not be refused."""
+    if routine in ('scan', 'scan_finalise'):
         prev = previous_trading_day(day, config)
         if prev is None:
             return 'no_previous_trading_day'
-        if not rfs.job_completed_today(
+        if rfs.job_completed_today(
                 store, namespace, 'sync_history', prev.isoformat()):
-            return 'sync_history_not_ok_for_%s' % prev.isoformat()
-        return None
+            return None
+        if rfs.job_completed_today(
+                store, namespace, 'sync_history', day.isoformat()):
+            return None
+        return 'sync_history_not_ok_for_%s' % prev.isoformat()
     if routine in ('adaptive_eod', 'revalue'):
         if not rfs.job_completed_today(
                 store, namespace, 'eod', day.isoformat()):
@@ -343,6 +355,21 @@ def decide(sup, routine, now=None, lock_held=False):
     if slot is not None:
         detail['slot'] = slot.isoformat()
     window = _routine_window(job, catch_up, now)
+    # WP-3/JM-3: morning recovery sync. When yesterday's sync_history
+    # did not finish ok, it may be triggered by hand in the scan
+    # window (08:15-09:10) so the scan dependency can be met; the
+    # evening slot/missed rules below are bypassed for that case
+    # only. Every other gate (market/token/lease/audit/1-per-day)
+    # still applies.
+    morning_recovery_sync = False
+    if routine == 'sync_history' and \
+            SCAN_WINDOW[0] <= now.time() <= SCAN_WINDOW[1]:
+        prev = previous_trading_day(day, config)
+        if prev is not None and not rfs.job_completed_today(
+                store, namespace, 'sync_history', prev.isoformat()):
+            morning_recovery_sync = True
+            window = (datetime.combine(day, SCAN_WINDOW[0], tzinfo=IST),
+                      datetime.combine(day, SCAN_WINDOW[1], tzinfo=IST))
     detail['window_open'] = window[0].isoformat() if window else None
     detail['window_close'] = window[1].isoformat() if window else None
     # The decision result is JSON (HTTP payload, audit detail_json),
@@ -393,11 +420,15 @@ def decide(sup, routine, now=None, lock_held=False):
     # leaving a real 09:00-09:10 recovery window. `slot` here is the
     # datetime from above; detail['slot'] is the same value as an
     # ISO string for the JSON result.
-    if slot is None or now < slot:
+    if not morning_recovery_sync and (slot is None or now < slot):
         return {'ok': False, 'reason': 'not_missed',
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
-    if routine == 'scan':
+    if morning_recovery_sync:
+        detail['morning_recovery_sync'] = True
+    elif routine == 'scan_finalise':
+        pass  # missed from its 09:10 slot; window closes 09:15
+    elif routine == 'scan':
         missed_after = slot + rfs.SCAN_RETRY_MIN_SPACING
         detail['missed_after'] = missed_after.isoformat()
         if now < missed_after:
