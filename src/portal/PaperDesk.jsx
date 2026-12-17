@@ -39,7 +39,10 @@ export default function PaperDesk({overview, refreshKey}) {
   const book = bookFromSearch(window.location.search);
   const subsetNa = book === TOP_PICKS_BOOK && !c;
   const net = paiseToInr(c?.headline_net_pnl_paise);
-  const risk = openRisk(positionsRead.data?.rows ?? live.positions ?? []);
+  // No live.positions fallback (capped at 20, no exit_plan): a failed or
+  // pending positions read shows Unavailable / Loading…, never ₹0 risk.
+  const positionsState = positionsRead.error ? 'Unavailable' : !positionsRead.data ? 'Loading…' : null;
+  const risk = openRisk(positionsRead.data?.rows ?? []);
   return <div className="ad-screen">
     <div className="ad-hero">
       <div><span className="ad-eyebrow">Paper desk · {live.day} IST</span><h1>What the engine is holding right now</h1>
@@ -52,7 +55,7 @@ export default function PaperDesk({overview, refreshKey}) {
       <Tile label="Open positions" value={fmt(t.openPositions, 0)} hint={`${t.staleMarks ?? 0} stale · ${t.missingMarks ?? 0} missing marks`} tone={t.staleMarks ? 'warn' : 'flat'}/>
       <Tile label="Unrealized (gross)" value={signedInr(t.unrealized)} tone={tone(t.unrealized)} hint="Before charges, from last marks"/>
       <Tile label="Realized (gross)" value={signedInr(t.realized)} tone={tone(t.realized)} hint={`${t.closedTrades} closed trades, before charges`}/>
-      <Tile label="Open risk to stop / rule level" value={inr(risk.riskToStop)} tone={risk.unpriced ? 'warn' : 'flat'} hint={risk.positions === 0 ? 'No open positions' : `${risk.priced} of ${risk.positions} positions priced${risk.unpriced ? ` · ${risk.unpriced} without a level (${inr(risk.unpricedValue, 0)} deployed, not counted as 0)` : ''}`}/>
+      <Tile label="Open risk to stop / rule level" value={positionsState ?? inr(risk.riskToStop)} tone={positionsState || risk.unpriced ? 'warn' : 'flat'} hint={positionsState ? 'Open-positions read ' + (positionsRead.error ? 'failed' : 'pending') : risk.positions === 0 ? 'No open positions' : `${risk.priced} of ${risk.positions} positions priced${risk.unpriced ? ` · ${risk.unpriced} without a downside stop level (${inr(risk.unpricedValue, 0)} deployed, not counted as 0)` : ''}${positionsRead.data && !positionsRead.data.complete ? ' · partial read' : ''}`}/>
       <Tile label="Today’s fills" value={fmt(t.todayFills, 0)} hint={`${t.filledOrders} fills all-time`}/>
       <Tile label="Pending signals" value={fmt(t.pendingSignals, 0)} hint={`${live.signalsToday ?? 0} detected today`}/>
     </div>

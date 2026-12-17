@@ -220,7 +220,12 @@ export default function Performance({overview, refreshKey}) {
   const closedTrades = tradesRead.data?.rows ?? [];
   const gn = grossNetSummary(closedTrades);
   const dd = maxDrawdown(closedTrades);
-  const risk = openRisk(positionsRead.data?.rows ?? live.positions ?? []);
+  // Failed/pending reads show Loading… / Unavailable, never a pretend
+  // "No closed trades yet" or a ₹0 risk from the capped live.positions
+  // fallback (20 rows, no exit_plan). No fallback: positions read only.
+  const tradesState = tradesRead.error ? 'Unavailable' : !tradesRead.data ? 'Loading…' : null;
+  const positionsState = positionsRead.error ? 'Unavailable' : !positionsRead.data ? 'Loading…' : null;
+  const risk = openRisk(positionsRead.data?.rows ?? []);
   const riskPartial = risk.unpriced > 0 || (positionsRead.data && !positionsRead.data.complete);
   return <div className="ad-screen">
     <div className="ad-hero"><div><span className="ad-eyebrow">Performance · live paper</span><h1>The record so far</h1>
@@ -232,12 +237,12 @@ export default function Performance({overview, refreshKey}) {
       <Tile label="Today (stored snapshot)" value={signedInr(t.daily)} tone={tone(t.daily)} hint={t.daily === null ? 'No snapshot for today yet' : 'Daily mark-to-market'}/>
       <Tile label="Capital return (capped)" value={subsetNa ? 'N/A' : pct(c?.capital_return_pct, 3, true)} tone={tone(c?.capital_return_pct)} hint={subsetNa ? 'Not applicable to Top Picks (filtered subset)' : `Net ${signedInr(paiseToInr(c?.headline_net_pnl_paise))}`}/>
       <Tile label="Closed trades" value={fmt(cs.count, 0)} hint={`${cs.matchedClosures ?? 0} matched to entries`}/>
-      <Tile label="Closed P&L (gross)" value={signedInr(gn.grossPnl)} tone={tone(gn.grossPnl)} hint="Before charges"/>
-      <Tile label="Closed P&L (net, after charges)" value={signedInr(gn.netPnl)} tone={tone(gn.netPnl)} hint={gn.netPnl === null ? (gn.closedTrades ? `${gn.netMissing} trades missing charge rows` : 'No closed trades yet') : `Charges ${inr(gn.charges)}`}/>
+      <Tile label="Closed P&L (gross)" value={tradesState ?? signedInr(gn.grossPnl)} tone={tradesState ? 'warn' : tone(gn.grossPnl)} hint={tradesState ? 'Closed-trades read ' + (tradesRead.error ? 'failed' : 'pending') : 'Before charges'}/>
+      <Tile label="Closed P&L (net, after charges)" value={tradesState ?? signedInr(gn.netPnl)} tone={tradesState ? 'warn' : tone(gn.netPnl)} hint={tradesState ? 'Closed-trades read ' + (tradesRead.error ? 'failed' : 'pending') : gn.netPnl === null ? (gn.closedTrades ? `${gn.netMissing} trades missing charge rows` : 'No closed trades yet') : `Charges ${inr(gn.charges)}`}/>
       <Tile label="Win rate (gross)" value={pct(gn.grossWinRate ?? cs.winRate)} hint={cs.count ? 'Closed trades, before charges' : 'No closed trades yet'}/>
-      <Tile label="Win rate (net, after charges)" value={pct(gn.netWinRate)} hint={gn.netWinRate === null ? 'Needs charge rows for every closed trade' : 'A gross win can be a net loss'}/>
-      <Tile label={`Max drawdown (closed trades, ${dd?.basis ?? 'net'})`} value={dd ? signedInr(dd.maxDrawdown) : 'N/A'} tone={tone(dd?.maxDrawdown)} hint={dd ? `${dd.closedTrades} closed trades${dd.troughDay ? ` · trough ${dd.troughDay}` : ''}` : 'No closed trades yet'}/>
-      <Tile label="Open risk to stop / rule level" value={inr(risk.riskToStop)} tone={riskPartial ? 'warn' : 'flat'} hint={risk.positions === 0 ? 'No open positions' : `${risk.priced} of ${risk.positions} positions priced${risk.unpriced ? ` · ${risk.unpriced} position${risk.unpriced === 1 ? '' : 's'} without a level (${inr(risk.unpricedValue, 0)} deployed, not counted as 0)` : ''}`}/>
+      <Tile label="Win rate (net, after charges)" value={tradesState ?? pct(gn.netWinRate)} tone={tradesState ? 'warn' : undefined} hint={tradesState ? 'Closed-trades read ' + (tradesRead.error ? 'failed' : 'pending') : gn.netWinRate === null ? 'Needs charge rows for every closed trade' : 'A gross win can be a net loss'}/>
+      <Tile label={`Max drawdown (closed trades, ${dd?.basis ?? 'net'})`} value={tradesState ?? (dd ? signedInr(dd.maxDrawdown) : 'N/A')} tone={tradesState ? 'warn' : tone(dd?.maxDrawdown)} hint={tradesState ? 'Closed-trades read ' + (tradesRead.error ? 'failed' : 'pending') : dd ? `${dd.closedTrades} closed trades${dd.troughDay ? ` · trough ${dd.troughDay}` : ''}` : 'No closed trades yet'}/>
+      <Tile label="Open risk to stop / rule level" value={positionsState ?? inr(risk.riskToStop)} tone={positionsState || riskPartial ? 'warn' : 'flat'} hint={positionsState ? 'Open-positions read ' + (positionsRead.error ? 'failed' : 'pending') : risk.positions === 0 ? 'No open positions' : `${risk.priced} of ${risk.positions} positions priced${risk.unpriced ? ` · ${risk.unpriced} without a downside stop level (${inr(risk.unpricedValue, 0)} deployed, not counted as 0)` : ''}${positionsRead.data && !positionsRead.data.complete ? ' · partial read' : ''}`}/>
       <Tile label="Avg hold" value={cs.averageHoldDays === null ? '—' : `${fmt(cs.averageHoldDays, 1)} d`}/>
     </div>
     <div className="ad-split">

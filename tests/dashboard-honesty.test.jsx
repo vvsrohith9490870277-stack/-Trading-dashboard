@@ -4,6 +4,7 @@ import React from 'react';
 import {afterEach, expect, it, vi} from 'vitest';
 import {cleanup, render, screen, within} from '@testing-library/react';
 import Performance from '../src/portal/Performance';
+import PaperDesk from '../src/portal/PaperDesk';
 import {clearStaticCache} from '../src/portal/data';
 import {grossNetSummary, maxDrawdown, openRisk} from '../src/portal/ledger-stats';
 
@@ -17,11 +18,13 @@ const analytics = {available: true, totals: {gross_total_paise: 10000, net_total
   charge_breakdown_paise: {}, strategies: [], cohorts: [], weekly: {net_paise: null, complete: false, reason: 'x'},
   health: null, heartbeatStale: false, ledger_reconciled: true, eods: [], outages: []};
 
-function mockFetch({trades = [], positions = [], analyticsBody = analytics, analyticsOk = true} = {}) {
+function mockFetch({trades = [], positions = [], analyticsBody = analytics, analyticsOk = true, failViews = [], pendingViews = []} = {}) {
   clearStaticCache(); vi.stubGlobal('scrollTo', vi.fn());
   vi.stubGlobal('fetch', vi.fn(async url => {
     const u = String(url);
     const view = new URLSearchParams(u.split('?')[1] ?? '').get('view');
+    if (pendingViews.includes(view)) return new Promise(() => {});
+    if (failViews.includes(view)) return {ok: false, json: async () => ({available: false, message: `${view} read failed`})};
     if (view === 'analytics') return {ok: analyticsOk, json: async () => analyticsBody};
     if (view === 'trades') return {ok: true, json: async () => ({total: trades.length, page: 1, limit: 100, rows: trades})};
     if (view === 'positions') return {ok: true, json: async () => ({total: positions.length, page: 1, limit: 100, rows: positions})};
@@ -73,7 +76,7 @@ it('test_open_risk_tile_sums_open_positions', async () => {
   expect(await screen.findByText('Open risk to stop / rule level')).toBeInTheDocument();
   const t = tile('Open risk to stop / rule level');
   expect(t).toHaveTextContent('₹500');
-  expect(t).toHaveTextContent(/1 position without a level/);
+  expect(t).toHaveTextContent(/1 without a downside stop level/);
   expect(t).toHaveTextContent(/not counted as 0/);
 });
 
@@ -88,4 +91,73 @@ it('test_top_picks_mode_renders_na_without_error_callout', async () => {
   expect(screen.queryByText('No daily snapshots yet')).toBeNull();
   const section = screen.getByText('Net-of-cost book').closest('section');
   expect(within(section).queryByText(/unavailable/i)).toBeNull();
+});
+
+const upsidePositions = [
+  {strategy: 7, symbol: 'AAA-EQ', qty: 10, entry_price: 100, mark_price: 110, market_value: 1100,
+    exit_plan: {stop: {kind: 'trail', level: 100, open_risk_to_stop: 100}}},
+  {strategy: 3, symbol: 'BBB-EQ', qty: 10, entry_price: 90, mark_price: 94, market_value: 940,
+    exit_plan: {stop: {kind: 'rule', level: 100, label: 'Exit if the next completed close is above this level (it would then be above SMA5).'}}},
+  {strategy: 5, symbol: 'CCC-EQ', qty: 10, entry_price: 92, mark_price: 96, market_value: 960,
+    exit_plan: {stop: {kind: 'rule', level: 100, label: 'Exit if the next completed close is at or above this level (Bollinger middle band).'}}},
+];
+
+it('test_open_risk_ignores_upside_exit_levels_and_never_goes_negative', () => {
+  // S7 downside trail risk ₹100; S3/S5 upside levels would subtract ₹60/₹40
+  // if counted. They have no downside stop: unpriced, deployed value shown.
+  expect(openRisk(upsidePositions)).toMatchObject({riskToStop: 100, priced: 1, unpriced: 2, unpricedValue: 1900, positions: 3});
+  // Downside level already breached (mark below stop) clamps to 0, never
+  // subtracts from another position's risk.
+  const breached = [
+    {strategy: 7, symbol: 'AAA-EQ', qty: 10, mark_price: 110, market_value: 1100,
+      exit_plan: {stop: {kind: 'trail', level: 100, open_risk_to_stop: 100}}},
+    {strategy: 1, symbol: 'DDD-EQ', qty: 10, mark_price: 90, market_value: 900,
+      exit_plan: {stop: {kind: 'rule', level: 95, label: 'Exit if the next completed close is below this level'}}},
+    {strategy: 7, symbol: 'EEE-EQ', qty: 10, mark_price: 90, market_value: 900,
+      exit_plan: {stop: {kind: 'trail', level: 100, open_risk_to_stop: -100}}},
+  ];
+  expect(openRisk(breached)).toMatchObject({riskToStop: 100, priced: 3, unpriced: 0});
+});
+
+it('test_paperdesk_open_risk_tile_ignores_upside_exit_levels', async () => {
+  window.history.replaceState(null, '', '/desk');
+  mockFetch({positions: upsidePositions});
+  render(<PaperDesk overview={{data: overview({positions: upsidePositions}), loading: false}} refreshKey={0}/>);
+  expect(await screen.findByText('Open risk to stop / rule level')).toBeInTheDocument();
+  const t = tile('Open risk to stop / rule level');
+  await vi.waitFor(() => expect(t).toHaveTextContent('₹100'));
+  expect(t).toHaveTextContent(/1 of 3 positions priced/);
+  expect(t).toHaveTextContent(/2 without a downside stop level/);
+  expect(t).not.toHaveTextContent('₹0.00');
+});
+
+it('test_performance_tiles_show_unavailable_when_trades_or_positions_read_fails', async () => {
+  window.history.replaceState(null, '', '/performance');
+  const livePositions = Array.from({length: 5}, (_, i) => ({strategy: 1, symbol: `S${i}-EQ`, qty: 1, mark_price: 10, market_value: 10}));
+  mockFetch({failViews: ['trades', 'positions']});
+  render(<Performance overview={{data: overview({
+    totals: {daily: null, total: 100, realized: 100, unrealized: 0, openPositions: 5, staleMarks: 0, missingMarks: 0},
+    closedStats: {count: 40, winRate: 50, averageHoldDays: 2, matchedClosures: 40},
+    positions: livePositions,
+  }), loading: false}} refreshKey={0}/>);
+  await vi.waitFor(() => expect(tile('Open risk to stop / rule level')).toHaveTextContent('Unavailable'));
+  expect(tile('Closed P&L (net, after charges)')).toHaveTextContent('Unavailable');
+  expect(tile('Max drawdown (closed trades, net)')).toHaveTextContent('Unavailable');
+  expect(screen.queryByText(/No closed trades yet/)).toBeNull();
+  expect(tile('Open risk to stop / rule level')).not.toHaveTextContent('₹0.00');
+  expect(tile('Open risk to stop / rule level')).not.toHaveTextContent(/0 of 5/);
+});
+
+it('test_performance_tiles_show_loading_while_reads_pending', async () => {
+  window.history.replaceState(null, '', '/performance');
+  mockFetch({pendingViews: ['trades', 'positions']});
+  render(<Performance overview={{data: overview({
+    closedStats: {count: 40, winRate: 50, averageHoldDays: 2, matchedClosures: 40},
+  }), loading: false}} refreshKey={0}/>);
+  expect(await screen.findByText('Open risk to stop / rule level')).toBeInTheDocument();
+  expect(tile('Open risk to stop / rule level')).toHaveTextContent('Loading…');
+  expect(tile('Closed P&L (net, after charges)')).toHaveTextContent('Loading…');
+  expect(tile('Max drawdown (closed trades, net)')).toHaveTextContent('Loading…');
+  expect(screen.queryByText(/No closed trades yet/)).toBeNull();
+  expect(tile('Open risk to stop / rule level')).not.toHaveTextContent('₹0.00');
 });

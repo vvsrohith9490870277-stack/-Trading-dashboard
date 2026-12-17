@@ -217,10 +217,29 @@ export function maxDrawdown(trades) {
     peakDay: peakAt, troughDay: troughAt, basis: netComplete ? 'net' : 'gross', closedTrades: valued.length};
 }
 
-// Indicative open risk across ALL open positions: mark-to-stop/rule-level
-// where a level exists (S7 trail open_risk_to_stop, else (mark-level)*qty
-// from the exit plan's rule level). Positions without a level are counted
-// and their deployed value reported separately — never silently 0.
+// Indicative open risk across ALL open positions, from DOWNSIDE protective
+// levels only: the S7 trail stop and downside rule levels (S1 close below
+// prior low, S2 Supertrend flip down, S7 SMA50 leg) — see
+// server/exit-plan.mjs ruleLevel / src/exitRules.js. Upside exit targets
+// (S3 close above SMA5, S5 close at/above Bollinger middle) are NOT stops:
+// those positions have no downside level, so they go in the unpriced bucket
+// with their deployed value, never as negative risk cancelling real stops.
+// A downside level already breached (mark at/below it) contributes 0, never
+// a negative. Positions without a downside level are counted and their
+// deployed value reported separately — never silently 0.
+const DOWNSIDE_RULE_STRATEGIES = new Set([1, 2, 7]);
+const UPSIDE_RULE_STRATEGIES = new Set([3, 5]);
+function hasDownsideLevel(p, stop) {
+  if (!stop || !finite(stop.level)) return false;
+  if (stop.kind === 'trail') return true;
+  const strategy = Number(p.strategy);
+  if (DOWNSIDE_RULE_STRATEGIES.has(strategy)) return true;
+  if (UPSIDE_RULE_STRATEGIES.has(strategy)) return false;
+  // Unknown strategy: only a label that plainly says the exit triggers on a
+  // fall counts; anything else stays unpriced rather than guessed.
+  const label = String(stop.label ?? '');
+  return /\bbelow\b/i.test(label) && !/\babove\b/i.test(label);
+}
 export function openRisk(positions) {
   let risk = 0, priced = 0, unpriced = 0, unpricedValue = 0, deployed = 0, deployedKnown = true;
   for (const p of positions) {
@@ -229,10 +248,12 @@ export function openRisk(positions) {
     if (value === null) deployedKnown = false; else deployed += value;
     const stop = p.exit_plan?.stop;
     let r = null;
-    if (finite(stop?.open_risk_to_stop)) r = Number(stop.open_risk_to_stop);
-    else if (finite(stop?.level) && finite(p.mark_price) && finite(p.qty)) r = (Number(p.mark_price) - Number(stop.level)) * Number(p.qty);
+    if (hasDownsideLevel(p, stop)) {
+      if (finite(stop.open_risk_to_stop)) r = Number(stop.open_risk_to_stop);
+      else if (finite(p.mark_price) && finite(p.qty)) r = (Number(p.mark_price) - Number(stop.level)) * Number(p.qty);
+    }
     if (r === null) { unpriced++; if (value !== null) unpricedValue += value; }
-    else { priced++; risk += r; }
+    else { priced++; risk += Math.max(0, r); }
   }
   return {positions: positions.length, priced, unpriced,
     riskToStop: positions.length ? risk : 0,
