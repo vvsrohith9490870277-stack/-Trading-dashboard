@@ -634,3 +634,103 @@ class ManualBuyFillableTests(unittest.TestCase):
         stop = tp.indicative_stop(1, 1000.0, prior10_low=940.0)
         self.assertEqual(stop['level'], 940.0)
         self.assertIsNone(tp.indicative_stop(3, 1000.0)['level'])
+
+
+class EnginePickWriteBlockTests(unittest.TestCase):
+    """WP-4 rework: the engine write path derives the manual-buy
+    block from the paper book (read-only). No manual_buy_block flag
+    is put on any candidate in these tests."""
+
+    @classmethod
+    def setUpClass(cls):
+        import test_engine as fixtures
+        cls.fixtures = fixtures
+        fixtures.PaperTests.setUpClass.__func__(cls)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fixtures.PaperTests.tearDownClass.__func__(cls)
+
+    def setUp(self):
+        self.fixtures.PaperTests.setUp(self)
+
+    def insert_position(self, strategy, symbol, qty=500,
+                        entry_price=100.0):
+        import engine as e
+        self.db.batch([(
+            'INSERT INTO paper_positions(namespace,strategy,symbol,'
+            'qty,entry_price,entry_at,high_water,mark_price,mark_at,'
+            'updated_at,pending_exit) VALUES(?,?,?,?,?,?,?,?,?,?,0)',
+            (e.NS, strategy, symbol, qty, entry_price,
+             '2026-11-06T09:15:00+05:30', entry_price, entry_price,
+             '2026-11-06T09:15:00+05:30',
+             '2026-11-06T09:15:00+05:30'))])
+
+    def write_picks(self, cands):
+        import engine as e
+        for c in cands:
+            self.assertNotIn('manual_buy_block', c)
+        out = e._top_pick_write(self.db, BAR, cands, [], 0,
+                                self.fixtures.T)
+        self.assertGreater(out['written'], 0)
+        return self.db.query(
+            "SELECT * FROM paper_top_picks WHERE namespace=? AND "
+            "bar_date=? AND strategy=1 ORDER BY rank", (e.NS, BAR))
+
+    def test_engine_pick_write_demotes_full_sleeve_without_test_flag(
+            self):
+        # Strategy 1 already holds max_positions_per_sleeve (9)
+        # positions: no candidate of that sleeve is fillable, so
+        # rank 1 is NO_SIGNAL and both blocked symbols stay visible
+        # with the sleeve_full reason.
+        for sym in ('RELIANCE-EQ', 'TCS-EQ', 'INFY-EQ', 'WIPRO-EQ',
+                    'HCLTECH-EQ', 'TECHM-EQ', '360ONE-EQ', '3MINDIA-EQ',
+                    'ABB-EQ'):
+            self.insert_position(1, sym)
+        rows = self.write_picks([cand('SBIN-EQ', strength=3.0),
+                                 cand('ITC-EQ', strength=1.0)])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['label'], 'NO_SIGNAL')
+        comp = json.loads(rows[0]['components_json'])
+        self.assertEqual(comp['no_signal_reason'],
+                         'no_fillable_candidate')
+        self.assertEqual(
+            [(x['symbol'], x['reason'])
+             for x in comp['skipped_manual_buy']],
+            [('SBIN-EQ', 'sleeve_full'), ('ITC-EQ', 'sleeve_full')])
+
+    def test_engine_pick_write_demotes_isin_cap_without_test_flag(
+            self):
+        # RELIANCE's ISIN is already held by 3 strategies
+        # (max_strategies_per_isin): strategy 1's RELIANCE pick
+        # drops to backup, TCS is promoted to rank 1.
+        for strategy in (2, 3, 4):
+            self.insert_position(strategy, 'RELIANCE-EQ')
+        rows = self.write_picks([cand('RELIANCE-EQ', strength=3.0),
+                                 cand('TCS-EQ', strength=1.0)])
+        self.assertEqual(rows[0]['symbol'], 'TCS-EQ')
+        self.assertEqual(rows[0]['label'], 'TOP_PICK')
+        self.assertEqual(rows[1]['symbol'], 'RELIANCE-EQ')
+        self.assertEqual(rows[1]['label'], 'BACKUP')
+        comp = json.loads(rows[1]['components_json'])
+        self.assertEqual(comp['manual_buy']['block_reason'],
+                         'isin_cap')
+        self.assertFalse(comp['manual_buy']['fillable'])
+
+    def test_engine_pick_write_demotes_sector_block_without_test_flag(
+            self):
+        # Strategy 1 already holds 3 Information Technology
+        # positions (sector cap per sleeve): another IT pick is
+        # sector-blocked and demoted, RELIANCE is promoted.
+        for sym in ('TCS-EQ', 'INFY-EQ', 'WIPRO-EQ'):
+            self.insert_position(1, sym)
+        rows = self.write_picks([cand('HCLTECH-EQ', strength=3.0),
+                                 cand('RELIANCE-EQ', strength=1.0)])
+        self.assertEqual(rows[0]['symbol'], 'RELIANCE-EQ')
+        self.assertEqual(rows[0]['label'], 'TOP_PICK')
+        self.assertEqual(rows[1]['symbol'], 'HCLTECH-EQ')
+        self.assertEqual(rows[1]['label'], 'BACKUP')
+        comp = json.loads(rows[1]['components_json'])
+        self.assertEqual(comp['manual_buy']['block_reason'],
+                         'sector_blocked')
+        self.assertFalse(comp['manual_buy']['fillable'])

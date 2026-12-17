@@ -1,8 +1,10 @@
 """Morning picks digest (WP-4, GX-6): build one message listing the
 day's FINAL manual-buy picks. Signals only: VVS buys by hand, no
-orders, no schedule wiring yet (that waits for the WP-3 merge), and
-no real send in tests (sender is injected; the production adapter
-imports i22_alert.send_alert without editing WP-1 files).
+orders. Scheduled 09:15 IST as signal_digest (engine.py
+signal-digest), dry-run by default: a real send needs the explicit
+--send-digest flag, which the schedule never passes. No real send
+in tests (sender is injected; the production adapter imports
+i22_alert.send_alert without editing WP-1 files).
 """
 import math
 from datetime import datetime, time
@@ -154,3 +156,62 @@ def i22_sender(db, namespace):
         return bool(result.get('delivered'))
 
     return send
+
+
+def load_picks(query, namespace):
+    """Rank-1 pick rows for the latest bar date, as digest dicts.
+    Read-only. `query(sql, args)` is db.query in the engine and
+    store.execute in the supervisor; both return row dicts."""
+    import json as _json
+    rows = query(
+        'SELECT * FROM paper_top_picks WHERE namespace=? AND rank=1 '
+        'AND bar_date=(SELECT MAX(bar_date) FROM paper_top_picks '
+        'WHERE namespace=? AND rank=1) ORDER BY strategy',
+        (namespace, namespace)) or []
+    try:
+        sleeve = {int(r['strategy']): int(r['n']) for r in query(
+            'SELECT strategy, COUNT(*) AS n FROM paper_positions '
+            'WHERE namespace=? AND qty>0 GROUP BY strategy',
+            (namespace,)) or []}
+    except Exception:
+        sleeve = {}
+    picks = []
+    for row in rows:
+        pick = dict(row)
+        try:
+            comp = _json.loads(row.get('components_json') or '{}')
+        except Exception:
+            comp = {}
+        pick['indicative_stop'] = comp.get('indicative_stop')
+        pick['no_signal_reason'] = comp.get('no_signal_reason')
+        n = sleeve.get(int(row.get('strategy') or 0))
+        pick['sleeve_status'] = (
+            'sleeve {} open'.format(n) if n is not None
+            else 'sleeve status not available')
+        picks.append(pick)
+    return picks
+
+
+def run_digest_job(query, namespace, now=None, send=False,
+                   sender=None):
+    """The scheduled morning digest job (09:15 IST, after the 09:10
+    FINAL stamp). Dry-run by default: builds and returns/prints the
+    message and sends nothing. A real send happens only when
+    send=True is passed explicitly; the schedule never passes it.
+    `sender` is injected in tests; production send uses i22_sender
+    with a db-like query object only when send=True."""
+    picks = load_picks(query, namespace)
+    kind, message = build_digest(picks, now=now)
+    if kind is None:
+        return {'status': 'nothing_to_send', 'kind': None,
+                'sent': False, 'message': None}
+    if not send:
+        print(message)
+        return {'status': 'dry_run', 'kind': kind, 'sent': False,
+                'message': message}
+    send_fn = sender
+    if send_fn is None:
+        raise ValueError('digest_send_needs_sender')
+    ok = bool(send_fn(message))
+    return {'status': 'sent' if ok else 'failed', 'kind': kind,
+            'sent': ok, 'message': message}

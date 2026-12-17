@@ -539,10 +539,11 @@ def display_values(ref_close, limit_inr):
     return (int(math.floor(limit / close)), int(not_affordable))
 
 
-# Manual-buy block reasons (D4, WP-4). A candidate may carry an
-# explicit `manual_buy_block` flag from the caller (sleeve full, ISIN
-# cap, sector blocked, paused); price above the real-money limit is
-# derived here from ref_close. Rank 1 shown to VVS must be fillable:
+# Manual-buy block reasons (D4, WP-4). The engine write path sets
+# `manual_buy_block` on each candidate from the paper book, read-only
+# (sleeve full, ISIN cap, sector blocked, paused); price above the
+# real-money limit is derived here from ref_close. Rank 1 shown to
+# VVS must be fillable:
 # blocked candidates are demoted to backups, never deleted, and if
 # none is fillable the strategy shows NO_SIGNAL with the reasons.
 MANUAL_BUY_BLOCKS = {

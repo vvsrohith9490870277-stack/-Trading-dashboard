@@ -82,3 +82,62 @@ class DigestTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DigestJobTests(unittest.TestCase):
+    """WP-4 digest schedule wiring: dry-run by default, no real
+    send unless an explicit flag is passed (the schedule never
+    passes it)."""
+
+    def fake_query(self, rows):
+        def query(sql, args=()):
+            if 'paper_positions' in sql:
+                return [{'strategy': 7, 'n': 3}]
+            return rows
+        return query
+
+    def row(self, state='FINAL'):
+        import json as _json
+        return {'strategy': 7, 'symbol': 'AAA-EQ', 'state': state,
+                'label': 'TOP_PICK', 'bar_date': '2026-12-15',
+                'ref_close': 1000.0, 'shares_at_limit': 15,
+                'finalized_at': '2026-12-16T09:10:00+05:30',
+                'components_json': _json.dumps(
+                    {'indicative_stop': {
+                        'level': 900.0,
+                        'basis': '10% below entry reference'}})}
+
+    def test_digest_job_dry_run_does_not_send(self):
+        sent = []
+        out = sd.run_digest_job(
+            self.fake_query([self.row()]), 'paper_v2',
+            now=datetime(2026, 12, 16, 9, 15, tzinfo=IST),
+            sender=lambda m: sent.append(m) or True)
+        self.assertEqual(out['status'], 'dry_run')
+        self.assertEqual(out['kind'], 'final')
+        self.assertFalse(out['sent'])
+        self.assertEqual(sent, [])
+        self.assertIn('AAA', out['message'])
+        # The schedule carries the job, dry-run (no send flag).
+        import json as _json
+        schedule = _json.loads(
+            (Path(sd.__file__).parent / 'render_schedule.json')
+            .read_text())
+        jobs = [j for j in schedule['jobs']
+                if j['name'] == 'signal_digest']
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]['command'], 'signal-digest')
+        self.assertEqual(jobs[0]['time'], '09:15')
+        self.assertNotIn('--send-digest', jobs[0].get('args') or [])
+
+    def test_digest_not_final_message_at_0915(self):
+        sent = []
+        out = sd.run_digest_job(
+            self.fake_query([self.row(state='PROVISIONAL')]),
+            'paper_v2',
+            now=datetime(2026, 12, 16, 9, 15, tzinfo=IST),
+            sender=lambda m: sent.append(m) or True)
+        self.assertEqual(out['kind'], 'not_final')
+        self.assertIn('not final yet', out['message'])
+        self.assertFalse(out['sent'])
+        self.assertEqual(sent, [])
