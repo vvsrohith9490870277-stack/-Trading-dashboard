@@ -84,7 +84,7 @@ function Outcome({row}) {
   if (row.outcome === 'EXPIRED') return <p className="top-pick-outcome">Expired — the fill session is over</p>;
   return null;
 }
-function TopPickCard({strategy, rows}) {
+export function TopPickCard({strategy, rows, stale=false}) {
   const top = rows.find(r => r.rank === 1);
   const backups = rows.filter(r => r.rank > 1);
   const state = top?.state;
@@ -93,31 +93,34 @@ function TopPickCard({strategy, rows}) {
   const vol = top && top.volume_ratio !== null && top.volume_ratio !== undefined ? `volume ${number(top.volume_ratio, 1)}x its 20-day average` : null;
   const sharesText = top ? (top.shares_at_limit === null ? '—' : `${top.shares_at_limit} share${top.shares_at_limit === 1 ? '' : 's'} fit in ${inr(top.limit_inr_used)}`) : '';
   return <article className="top-pick-card">
-    <div className="top-pick-head"><h3>{names[strategy - 1]}</h3>{state && <Badge tone={state === 'FINAL' ? 'green' : 'muted'}>{state === 'FINAL' ? 'final' : 'provisional until 09:10'}</Badge>}</div>
+    <div className="top-pick-head"><h3>{names[strategy - 1]}</h3>{state && <Badge tone={state === 'FINAL' ? 'green' : 'muted'}>{state === 'FINAL' ? `FINAL${top.finalized_at ? ' · ' + dateIST(top.finalized_at) : ''}` : 'PROVISIONAL until 09:10'}</Badge>}{top?.late && <Badge tone="rose">late, paper only</Badge>}{stale && <Badge tone="rose">stale</Badge>}</div>
     {!top && <p className="top-pick-empty">No pick recorded yet for this bar date.</p>}
-    {top && top.label === 'NO_SIGNAL' && <p className="top-pick-empty">No signal today</p>}
+    {top && top.label === 'NO_SIGNAL' && <><p className="top-pick-empty">No signal{top.no_signal_reason === 'no_fillable_candidate' ? ' — no candidate you can buy by hand' : ''}</p>{(top.skipped_manual_buy ?? []).map(x => <p className="top-pick-note" key={x.symbol}>{String(x.symbol).replace(/-EQ$/, '')}: {x.flag ?? x.reason}</p>)}</>}
     {top && top.label !== 'NO_SIGNAL' && <>
       <div className="top-pick-symbol"><h4>{String(top.symbol).replace(/-EQ$/, '')}</h4><span>{top.name}</span>{top.not_affordable === 1 && <Badge tone="rose">not affordable</Badge>}</div>
       {top.unopposed === 1
-        ? <p className="top-pick-unopposed">unopposed — the only signal today, so no score is shown.</p>
+        ? <p className="top-pick-unopposed">unopposed — the only signal, so no score is shown.</p>
         : <><div className="top-pick-score"><strong>Score {Math.round(top.score)}</strong><span>out of 100</span></div>
           <ScoreBar label="Strength" pct={top.pct_strength} />
           <ScoreBar label="Relative strength" pct={top.pct_relative63} />
           <ScoreBar label="Volume" pct={top.pct_volume} /></>}
       <p className="top-pick-why">{[measureSentence(top), rel, vol].filter(Boolean).join(' · ')}</p>
-      <p className="top-pick-counts">1 of {top.signals_n} signals today · {top.candidates_n} ranked</p>
-      <div className="top-pick-price"><div><small>Price of 1 share (last close)</small><strong>{money(top.ref_close)}</strong></div><div><small>Shares that fit</small><strong>{sharesText}</strong></div></div>
+      <p className="top-pick-counts">1 of {top.signals_n} signals · {top.candidates_n} ranked</p>
+      <div className="top-pick-price"><div><small>Entry reference (last close) — recheck live price</small><strong>{money(top.ref_close)}</strong></div><div><small>Shares that fit</small><strong>{sharesText}</strong></div></div>
+      <p className="top-pick-note">Indicative stop: {top.indicative_stop?.level !== null && top.indicative_stop?.level !== undefined ? money(top.indicative_stop.level) : 'no fixed level'}{top.indicative_stop?.basis ? ` (${top.indicative_stop.basis})` : ''}</p>
+      <p className="top-pick-note">{top.sleeve_status ?? 'sleeve status not available'}{top.manual_buy && !top.manual_buy.fillable && top.manual_buy.flag ? ` · ${top.manual_buy.flag}` : ''}</p>
+      {(top.skipped_manual_buy ?? []).length > 0 && <p className="top-pick-note">Skipped for manual buy: {top.skipped_manual_buy.map(x => `${String(x.symbol).replace(/-EQ$/, '')} (${x.flag ?? x.reason})`).join('; ')}</p>}
       <Outcome row={top} />
       {top.sector_cap_sector && <p className="top-pick-note">Sector-cap note: this signal was also flagged under the sector cap ({top.sector_cap_sector}).</p>}
       {backups.length > 0 && <div className="top-pick-backups">{backups.map(b => <div className="top-pick-backup" key={b.rank}>
-        <div><strong>{String(b.symbol).replace(/-EQ$/, '')}</strong><small>{b.name}</small></div>
+        <div><strong>{String(b.symbol).replace(/-EQ$/, '')}</strong><small>Backup — not the pick{b.manual_buy && !b.manual_buy.fillable && b.manual_buy.flag ? ` · ${b.manual_buy.flag}` : ''}</small></div>
         <span>Score {Math.round(b.score)}</span>
         <span>{money(b.ref_close)}</span>
         <span>{b.shares_at_limit === null ? '—' : `${b.shares_at_limit} fit in ${inr(b.limit_inr_used)}`}</span>
         {b.not_affordable === 1 && <Badge tone="rose">not affordable</Badge>}
       </div>)}</div>}
     </>}
-    <p className="top-pick-honest">Scores are relative to today’s signals from this strategy only. They do not say a stock is strong in absolute terms.</p>
+    <p className="top-pick-honest">Scores are relative to that bar date’s signals from this strategy only. They do not say a stock is strong in absolute terms.</p>
   </article>;
 }
 const HORIZON_LABELS = {h1: '1 session', h3: '3 sessions', h5: '5 sessions'};
@@ -188,8 +191,9 @@ export function TopPicksPanel({refreshKey}) {
   const byStrategy = {};
   for (const r of data.rows ?? []) (byStrategy[r.strategy] ??= []).push(r);
   return <div className="top-picks">
-    <div className="calm-heading"><div><span className="eyebrow">TOP PICKS</span><h2>One top pick per strategy</h2><p>Each strategy’s best of today’s new paper signals, plus two backups. Paper trading still takes every signal — these picks are for watching only.</p></div>{data.bar_date && <Badge>{data.bar_date}</Badge>}</div>
-    <div className="top-picks-grid">{[1, 2, 3, 4, 5, 6, 7].map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} />)}</div>
+    <div className="calm-heading"><div><span className="eyebrow">TOP PICKS</span><h2>One top pick per strategy</h2><p>{data.stale ? `These picks are from ${data.bar_date}, not the latest session${data.expected_bar_date ? ` (${data.expected_bar_date})` : ''}. Do not treat them as new picks.` : 'Each strategy’s best new paper signal, plus two backups. Rank 1 is a pick you can buy by hand within ₹15,000.'}</p></div>{data.bar_date && <Badge>{data.bar_date}</Badge>}</div>
+    {data.stale && <div className="notice amber" role="alert">Stale picks: newest bar date {data.bar_date} is not the expected session{data.expected_bar_date ? ` ${data.expected_bar_date}` : ''}. The scan may have failed or not run yet.</div>}
+    <div className="top-picks-grid">{[1, 2, 3, 4, 5, 6, 7].map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} stale={Boolean(data.stale)} />)}</div>
     <TopPicksPerformance data={perf} error={perfError} />
   </div>;
 }

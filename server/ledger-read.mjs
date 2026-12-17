@@ -48,6 +48,28 @@ export const topPickSignalClause=alias=>`(( ${alias}.side='BUY' AND ${alias}.id 
 export const topPickFillClause=alias=>`(( ${alias}.side='BUY' AND ${alias}.signal_id IN (${TOP_PICK_SIGNAL_IDS})) OR (${alias}.side='SELL' AND (SELECT b.signal_id FROM paper_fills b WHERE b.namespace=${alias}.namespace AND b.strategy=${alias}.strategy AND b.symbol=${alias}.symbol AND b.side='BUY' AND b.id<${alias}.id ORDER BY b.id DESC LIMIT 1) IN (${TOP_PICK_SIGNAL_IDS})))`;
 export const topPickPositionClause=alias=>`(SELECT b.signal_id FROM paper_fills b WHERE b.namespace=${alias}.namespace AND b.strategy=${alias}.strategy AND b.symbol=${alias}.symbol AND b.side='BUY' ORDER BY b.id DESC LIMIT 1) IN (${TOP_PICK_SIGNAL_IDS})`;
 export const topPickTradeClause=alias=>`(SELECT b2.signal_id FROM paper_fills b2 WHERE b2.namespace=${alias}.namespace AND b2.strategy=${alias}.strategy AND b2.symbol=${alias}.symbol AND b2.side='BUY' AND b2.id<${alias}.id ORDER BY b2.id DESC LIMIT 1) IN (${TOP_PICK_SIGNAL_IDS})`;
+// WP-4 pick card: D5 late cutoff is still VVS's decision; one named
+// constant, proposed 10:30 IST, labelled "late, paper only".
+export const LATE_CUTOFF_IST='10:30';
+const HOLIDAYS_2026=new Set(['2026-11-10','2026-11-24','2026-12-25']);
+// Expected pick bar date: latest completed session before today IST
+// (the 08:45 scan ranks the previous completed bar). Null outside
+// the known 2026 calendar: stale is then unknown, never guessed.
+export function expectedBarDate(now=new Date()){
+ const ist=new Date(now.getTime()+5.5*3600*1000);
+ let d=new Date(Date.UTC(ist.getUTCFullYear(),ist.getUTCMonth(),ist.getUTCDate()));
+ for(let i=0;i<14;i++){d=new Date(d.getTime()-86400000);const day=d.toISOString().slice(0,10);const wd=d.getUTCDay();
+  if(day<'2026-11-01'||day>'2026-12-31')return null;
+  if(wd!==0&&wd!==6&&!HOLIDAYS_2026.has(day))return day;}
+ return null;
+}
+export function isLateFinal(finalizedAt){
+ if(typeof finalizedAt!=='string')return false;
+ const t=new Date(finalizedAt);if(Number.isNaN(t.getTime()))return false;
+ const ist=new Date(t.getTime()+5.5*3600*1000);
+ const hhmm=String(ist.getUTCHours()).padStart(2,'0')+':'+String(ist.getUTCMinutes()).padStart(2,'0');
+ return hhmm>LATE_CUTOFF_IST;
+}
 export const missingTopPicks=e=>/no such table/i.test(String(e?.message??''))&&/paper_top_picks/i.test(String(e?.message??''));
 
 export function parseJson(raw){if(typeof raw!=='string')return {};try{const v=JSON.parse(raw);return v&&typeof v==='object'&&!Array.isArray(v)?v:{};}catch{return {};}}
@@ -196,12 +218,15 @@ export async function readLedgerView(options,select,day,publicRows){
    const raw=await select('SELECT bar_date,strategy,rank,state,label,symbol,signal_id,score,unopposed,components_json,candidates_n,signals_n,missing_n,excluded_json,ref_close,shares_at_limit,not_affordable,limit_inr_used,ranking_version,created_at,finalized_at FROM paper_top_picks WHERE namespace=? AND bar_date=? ORDER BY strategy,rank',[ns,target]);
    const ids=[...new Set(raw.map(r=>r.signal_id).filter(Boolean))];
    const inList=ids.length?`(${ids.map(()=>'?').join(',')})`:null;
-   const [fills,signals,skips,capSkips]=await Promise.all([
+   const [fills,signals,skips,capSkips,sleeveRows]=await Promise.all([
     inList?joinRows(`SELECT signal_id,price,qty,filled_at FROM paper_fills WHERE namespace=? AND signal_id IN ${inList}`,[ns,...ids]):[],
     inList?joinRows(`SELECT id,status FROM paper_signals WHERE namespace=? AND id IN ${inList}`,[ns,...ids]):[],
     inList?joinRows(`SELECT signal_id,cause FROM paper_decisions WHERE namespace=? AND decision_type='SKIP' AND signal_id IN ${inList} ORDER BY seq DESC LIMIT 200`,[ns,...ids]):[],
     inList?joinRows(`SELECT signal_id,sector FROM paper_sector_cap_skips WHERE namespace=? AND signal_id IN ${inList}`,[ns,...ids]):[],
+    joinRows('SELECT strategy,COUNT(*) AS n FROM paper_positions WHERE namespace=? AND qty>0 GROUP BY strategy',[ns]),
    ]);
+   const sleeveByStrategy=new Map(sleeveRows.map(r=>[int(r.strategy),int(r.n)]));
+   const sleeveMax=int(capital.max_positions_per_sleeve);
    const fillById=new Map(fills.map(f=>[f.signal_id,f]));
    const statusById=new Map(signals.map(s=>[s.id,s.status]));
    const skipById=new Map();for(const d of skips)if(!skipById.has(d.signal_id))skipById.set(d.signal_id,d.cause);
@@ -226,9 +251,16 @@ export async function readLedgerView(options,select,day,publicRows){
      strength:num(comp.strength),relative63:num(comp.relative63),volume_ratio:num(comp.volume_ratio),prefilter_volume_ratio:num(comp.prefilter_volume_ratio),pct_strength:num(comp.pct_strength),pct_relative63:num(comp.pct_relative63),pct_volume:num(comp.pct_volume),measure_name:word(comp.measure_name,/^[a-z0-9_]{1,64}$/),missing_inputs:parseList(JSON.stringify(comp.missing_inputs??[])).filter(x=>typeof x==='string'),
      candidates_n:int(r.candidates_n),signals_n:int(r.signals_n),missing_n:int(r.missing_n),excluded,
      ref_close:num(r.ref_close),shares_at_limit:int(r.shares_at_limit),not_affordable:int(r.not_affordable)===1?1:0,limit_inr_used:num(r.limit_inr_used),ranking_version:word(r.ranking_version,/^[a-z0-9_]{1,64}$/),created_at:r.created_at??null,finalized_at:r.finalized_at??null,
-     outcome,outcome_reason,fill_price,fill_qty,filled_at,sector_cap_sector:typeof sector==='string'&&sector.length<=80?sector:null};
+     outcome,outcome_reason,fill_price,fill_qty,filled_at,sector_cap_sector:typeof sector==='string'&&sector.length<=80?sector:null,
+     manual_buy:comp.manual_buy&&typeof comp.manual_buy==='object'?{fillable:comp.manual_buy.fillable===true,block_reason:word(comp.manual_buy.block_reason,/^[a-z_]{1,64}$/),flag:typeof comp.manual_buy.flag==='string'&&comp.manual_buy.flag.length<=120?comp.manual_buy.flag:null}:null,
+     indicative_stop:comp.indicative_stop&&typeof comp.indicative_stop==='object'?{level:num(comp.indicative_stop.level),basis:typeof comp.indicative_stop.basis==='string'&&comp.indicative_stop.basis.length<=160?comp.indicative_stop.basis:null}:null,
+     no_signal_reason:word(comp.no_signal_reason,/^[a-z_]{1,64}$/),
+     skipped_manual_buy:parseList(JSON.stringify(comp.skipped_manual_buy??[])).map(x=>({symbol:typeof x?.symbol==='string'&&/^[A-Z0-9&_.-]{1,80}$/.test(x.symbol)?x.symbol:null,reason:word(x?.reason,/^[a-z_]{1,64}$/),flag:typeof x?.flag==='string'&&x.flag.length<=120?x.flag:null})).filter(x=>x.symbol!==null),
+     sleeve_status:sleeveMax!==null?`sleeve ${sleeveByStrategy.get(int(r.strategy))??0} of ${sleeveMax} open`:'sleeve status not available',
+     late:isLateFinal(r.finalized_at)};
    });
-   return page(options,[{total:rows.length}],rows,{available:true,bar_date:target,bar_dates:recent.slice(0,10)});
+   const expected=expectedBarDate(options.now instanceof Date?options.now:new Date());
+   return page(options,[{total:rows.length}],rows,{available:true,bar_date:target,bar_dates:recent.slice(0,10),expected_bar_date:expected,stale:expected!==null&&target<expected,late_cutoff_ist:LATE_CUTOFF_IST});
   }catch(e){if(missingTable(e))return page(options,[{total:0}],[],{available:false,reason:'top_picks_unavailable'});throw e;}
  }
  if(options.view==='toppicks-performance')return readToppicksPerformance(select,ns);

@@ -414,3 +414,24 @@ def archive_retry_allowed(job, attempts_done):
         max_retries = ARCHIVE_TOPUP_MAX_RETRIES
     max_retries = max(0, min(max_retries, ARCHIVE_TOPUP_MAX_RETRIES))
     return int(attempts_done or 0) <= max_retries
+
+
+def run_signal_digest_job(store, namespace, session_day, owner_id,
+                          send=False, sender=None, now=None):
+    """Run the 09:15 morning picks digest as a recorded job.
+
+    Dry-run by default: the message is built from the FINAL picks
+    and recorded in the job result, nothing is sent. A real send
+    needs send=True passed explicitly (the schedule never does);
+    `sender` is injected in tests. The supervisor's engine child
+    runs the same code via `engine.py signal-digest`."""
+    import signal_digest
+
+    def runner(job):
+        out = signal_digest.run_digest_job(
+            store.execute, namespace, now=now, send=send,
+            sender=sender)
+        return {'exit_code': 0, **out}
+
+    return run_job(store, namespace, 'signal_digest', session_day,
+                   owner_id, runner)
