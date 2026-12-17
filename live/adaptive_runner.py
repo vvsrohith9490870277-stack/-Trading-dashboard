@@ -266,6 +266,13 @@ def eod(day, no_wait=False, ro=None):
     out['protected_rows_changed'] = changed
     out['all_table_totals_changed'] = changed_total
     out['status'] = eod_run_status(p.returncode, changed)
+    # JM-8: hoist simulation_status to the top level, last in the
+    # report. It used to live only nested under daily{}, and the
+    # supervisor parses the last 2000 chars of stdout, so a BLOCKED
+    # day was recorded 'ok' and the adaptive_blocked detector could
+    # never fire. Last position keeps it inside that tail.
+    daily = out.get('daily') if isinstance(out.get('daily'), dict) else {}
+    out['simulation_status'] = daily.get('simulation_status')
     return out
 
 
@@ -383,6 +390,14 @@ def eod_catch_up(frm=None, to=None, force=False, ro=None, eod_fn=None, marked_da
         else:
             _fail(day, RuntimeError(f'eod_status:{status}'))
     out['status'] = 'OK'
+    # JM-8: same hoist for catch-up — a BLOCKED day anywhere in the
+    # run is the top-level status the supervisor records.
+    sims = [d.get('simulation_status') for d in out['days']]
+    blocked = [x for x in sims if isinstance(x, str)
+               and x.startswith('BLOCKED')]
+    out['simulation_status'] = blocked[0] if blocked else (
+        'SIMULATED' if sims and all(x == 'SIMULATED' for x in sims)
+        else None)
     return out
 
 

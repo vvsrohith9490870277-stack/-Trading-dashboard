@@ -544,6 +544,7 @@ class ShadowStepInEod(unittest.TestCase):
         self.assertEqual(shadow_argv[shadow_argv.index('--session') + 1], '2026-11-11')
         self.assertTrue(shadow_argv[shadow_argv.index('--db') + 1].endswith('adaptive.sqlite'))
         self.assertEqual(out['shadow']['status'], 'OK')
+        self.assertEqual(out['simulation_status'], 'SIMULATED')
         self.assertTrue(out['shadow']['turso_mirrored'])
         self.assertEqual(out['shadow']['strategies'], {'102': 'SHADOW_SIMULATED'})
 
@@ -554,6 +555,8 @@ class ShadowStepInEod(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(out['shadow']['status'], 'SKIPPED')
         self.assertEqual(out['shadow']['reason'], 'daily_not_simulated')
+        # JM-8: hoisted top-level so the supervisor tail parse sees it.
+        self.assertEqual(out['simulation_status'], 'BLOCKED_STALE_INPUT')
 
     def test_shadow_failure_does_not_flip_eod_status(self):
         out, calls = self._run_eod({'session_day': '2026-11-11', 'simulation_status': 'SIMULATED'},

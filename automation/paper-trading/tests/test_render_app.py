@@ -1108,6 +1108,132 @@ class JobGuardTests(unittest.TestCase):
         finally:
             ra.run_job_streaming = orig
 
+    def test_job_runner_nested_blocked_long_tail_and_unreadable(self):
+        # JM-8: the real runner nests simulation_status under
+        # daily{} and the report is far longer than the 2000-char
+        # stdout tail, so the tail is truncated JSON. The supervisor
+        # must still surface BLOCKED (nested parse, then a tail
+        # scan), SIMULATED must stay ok, and an adaptive report it
+        # cannot read at all must fail closed as blocked, never ok.
+        import render_app as ra
+        sup = ra.Supervisor.__new__(ra.Supervisor)
+        sup.mode = 'live'
+        sup.owner_id = 'test'
+        tail = {}
+
+        def fake_streaming(cmd, env, timeout=1800, rss_cap_mb=None):
+            return {'exit_code': 0, 'stdout_tail': tail.get('tail', ''),
+                    'stderr_tail': ''}
+
+        orig = ra.run_job_streaming
+        ra.run_job_streaming = fake_streaming
+        try:
+            report = {'phase': 'eod', 'status': 'OK',
+                      'daily': {'simulation_status':
+                                'BLOCKED_PIT_SERIES_ARCHIVE_P1',
+                                'padding': 'x' * 5000},
+                      'simulation_status':
+                          'BLOCKED_PIT_SERIES_ARCHIVE_P1'}
+            tail['tail'] = json.dumps(report)[-2000:]
+            out = sup._job_runner({'name': 'adaptive_eod',
+                                   'command': 'adaptive-eod'})(
+                                       'adaptive_eod')
+            self.assertEqual(out.get('simulation_status'),
+                             'BLOCKED_PIT_SERIES_ARCHIVE_P1')
+            # Nested only (pre-hoist shape), short enough to parse.
+            tail['tail'] = json.dumps(
+                {'phase': 'eod', 'status': 'OK',
+                 'daily': {'simulation_status':
+                           'BLOCKED_STALE_INPUT'}}) + '\n'
+            out = sup._job_runner({'name': 'adaptive_eod',
+                                   'command': 'adaptive-eod'})(
+                                       'adaptive_eod')
+            self.assertEqual(out.get('simulation_status'),
+                             'BLOCKED_STALE_INPUT')
+            # SIMULATED nested stays ok (no simulation_status key).
+            tail['tail'] = json.dumps(
+                {'phase': 'eod', 'status': 'OK',
+                 'daily': {'simulation_status': 'SIMULATED'}}) + '\n'
+            out = sup._job_runner({'name': 'adaptive_eod',
+                                   'command': 'adaptive-eod'})(
+                                       'adaptive_eod')
+            self.assertNotIn('simulation_status', out)
+            # Unreadable adaptive report: fail closed.
+            tail['tail'] = 'x' * 2000
+            out = sup._job_runner({'name': 'adaptive_eod',
+                                   'command': 'adaptive-eod'})(
+                                       'adaptive_eod')
+            self.assertEqual(out.get('simulation_status'),
+                             'BLOCKED_REPORT_UNREADABLE')
+            # Other jobs untouched by the fail-closed rule.
+            out = sup._job_runner({'name': 'scan',
+                                   'command': 'scan'})('scan')
+            self.assertNotIn('simulation_status', out)
+        finally:
+            ra.run_job_streaming = orig
+
+    def _adaptive_runner_out(self, tail_text):
+        import render_app as ra
+        sup = ra.Supervisor.__new__(ra.Supervisor)
+        sup.mode = 'live'
+        sup.owner_id = 'test'
+        orig = ra.run_job_streaming
+        ra.run_job_streaming = lambda cmd, env, timeout=1800, \
+            rss_cap_mb=None: {'exit_code': 0,
+                              'stdout_tail': tail_text,
+                              'stderr_tail': ''}
+        try:
+            return sup._job_runner({'name': 'adaptive_eod',
+                                    'command': 'adaptive-eod'})(
+                                        'adaptive_eod')
+        finally:
+            ra.run_job_streaming = orig
+
+    def test_pretty_printed_simulated_adaptive_report_stays_ok(self):
+        # JM-8 rework: adaptive_runner prints json.dumps(out,
+        # indent=1), so stdout is many lines and the last line is
+        # '}'. The supervisor must parse the whole tail as one
+        # JSON document: a SIMULATED report stays ok, never
+        # BLOCKED_REPORT_UNREADABLE.
+        report = {'phase': 'eod', 'status': 'OK',
+                  'daily': {'simulation_status': 'SIMULATED'},
+                  'simulation_status': 'SIMULATED'}
+        out = self._adaptive_runner_out(
+            json.dumps(report, indent=1) + '\n')
+        self.assertNotIn('simulation_status', out)
+
+    def test_pretty_printed_simulated_long_tail_stays_ok(self):
+        # Same report padded past the 2000-char tail: the tail
+        # starts mid-document, but the hoisted simulation_status
+        # is last, so its text is present and must read SIMULATED.
+        report = {'phase': 'eod', 'status': 'OK',
+                  'daily': {'simulation_status': 'SIMULATED',
+                            'padding': 'x' * 5000},
+                  'simulation_status': 'SIMULATED'}
+        tail = json.dumps(report, indent=1)[-2000:]
+        self.assertIn('"simulation_status": "SIMULATED"', tail)
+        out = self._adaptive_runner_out(tail)
+        self.assertNotIn('simulation_status', out)
+
+    def test_pretty_printed_blocked_adaptive_report_is_blocked(self):
+        report = {'phase': 'eod', 'status': 'OK',
+                  'daily': {'simulation_status':
+                            'BLOCKED_PIT_SERIES_ARCHIVE_P1',
+                            'padding': 'x' * 5000},
+                  'simulation_status':
+                      'BLOCKED_PIT_SERIES_ARCHIVE_P1'}
+        for tail in (json.dumps(
+                {'phase': 'eod', 'status': 'OK',
+                 'simulation_status': 'BLOCKED_STALE_INPUT'},
+                indent=1) + '\n',
+                     json.dumps(report, indent=1)[-2000:]):
+            out = self._adaptive_runner_out(tail)
+            self.assertTrue(
+                str(out.get('simulation_status', ''))
+                .startswith('BLOCKED'))
+            self.assertNotEqual(out.get('simulation_status'),
+                                'BLOCKED_REPORT_UNREADABLE')
+
     def test_job_runner_surfaces_partial_sync_report(self):
         # P5-01 (sync-partial brief Task 2): the real _job_runner
         # parses the engine child's JSON report: a 'partial' status

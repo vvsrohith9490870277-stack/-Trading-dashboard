@@ -595,7 +595,8 @@ class PostSyncTests(unittest.TestCase):
         self.assertEqual(result['created'], 1)
         self.assertIsNone(result['error'])
         self.assertEqual(result['budget']['rows'], 697)  # 5 + 692 + 0
-        self.assertEqual(result['budget']['statements'], 7)
+        # 5 archive + 2 bars + 1 adaptive-blocked probe (JM-8)
+        self.assertEqual(result['budget']['statements'], 8)
         rows = self.db.query(
             'SELECT detector, severity FROM support_findings'
             ' WHERE session_day=?', (DAY,))
@@ -609,6 +610,46 @@ class PostSyncTests(unittest.TestCase):
         self.assertEqual(
             sa.last_post_sync_pass_at(self.db, NS),
             MONDAY_1755.isoformat())
+
+    def test_post_sync_adaptive_blocked_today_and_yesterday(self):
+        # JM-8: adaptive_eod runs 17:45 for up to 20 min, after the
+        # 18:00 ops window can close, so the 18:10 post-sync pass
+        # checks the recorded job status for today and the previous
+        # session. A blocked run is a SEV1 adaptive_blocked finding
+        # correlated to the blocked day (dedupe with the ops pass).
+        self.db.batch([(
+            'CREATE TABLE render_job_runs(namespace TEXT, job TEXT,'
+            ' trade_date TEXT, status TEXT, started_at TEXT,'
+            ' finished_at TEXT, error_code TEXT)', ())])
+        self.db.batch([(
+            'INSERT INTO render_job_runs VALUES(?,?,?,?,?,?,?)',
+            (NS, 'adaptive_eod', '2026-11-20', 'blocked',
+             '2026-11-20T12:15:00', '2026-11-20T12:20:00',
+             'BLOCKED_PIT_SERIES_ARCHIVE_P1'))])
+        findings = sa._detect_adaptive_blocked_job(
+            self.db, CONFIG, DAY, MONDAY_1815,
+            read_budget.PostSyncBudget())
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]['detector'], 'adaptive_blocked')
+        self.assertEqual(findings[0]['severity'], 'SEV1')
+        self.assertEqual(findings[0]['correlation_id'],
+                         'adaptive_blocked:2026-11-20')
+        self.assertEqual(
+            findings[0]['details']['simulation_status'],
+            'BLOCKED_PIT_SERIES_ARCHIVE_P1')
+        # An ok run today does not hide yesterday's blocked run,
+        # and a clean table is quiet.
+        self.db.batch([(
+            'INSERT INTO render_job_runs VALUES(?,?,?,?,?,?,?)',
+            (NS, 'adaptive_eod', DAY, 'ok', None, None, None))])
+        self.assertEqual(len(sa._detect_adaptive_blocked_job(
+            self.db, CONFIG, DAY, MONDAY_1815,
+            read_budget.PostSyncBudget())), 1)
+        self.db.batch([(
+            "DELETE FROM render_job_runs WHERE status='blocked'", ())])
+        self.assertEqual(sa._detect_adaptive_blocked_job(
+            self.db, CONFIG, DAY, MONDAY_1815,
+            read_budget.PostSyncBudget()), [])
 
     def test_post_sync_row_cap_stops_the_pass(self):
         self._fill_archive(self._all_dates())
