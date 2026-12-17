@@ -28,7 +28,10 @@ How it works
   read quota is never touched.
 - Reads and writes are paged (PAGE_ROWS rows at a time, keyset
   paging, never OFFSET): peak memory no longer grows with table
-  size. Each page is written in its own target batch/transaction,
+  size. Each source page is read ONCE and written to every
+  configured target (DB1 and DB3), so two targets never double the
+  source read quota. Each page is written in its own target
+  batch/transaction,
   so a table that fails midway keeps the pages already written and
   a rerun re-copies the window with INSERT OR REPLACE, completing
   the table with no duplicates and no checkpoint file (idempotent,
@@ -614,67 +617,86 @@ def discover_source_tables(source):
     return [r['name'] for r in rows if isinstance(r.get('name'), str)]
 
 
-def sync_target(source, target, now, window_days=WINDOW_DAYS,
-                dry_run=True, total_cap=TOTAL_ROW_CAP):
-    """Mirror the window from `source` into one `target`
-    (a WriteOnlyStore). Returns the per-target report dict. Never
-    raises for a single table: a failed table is recorded and the
-    run continues, so one bad table cannot block the other 60."""
+def sync_targets(source, targets, now, window_days=WINDOW_DAYS,
+                 dry_run=True, total_cap=TOTAL_ROW_CAP):
+    """Mirror the window from `source` into every target in
+    `targets` [(name, WriteOnlyStore), ...], reading each source
+    page ONCE and writing it to every target (WP-52.4: with DB1+DB3
+    configured the old per-target loop read the whole window twice).
+
+    Per-target semantics are unchanged from the single-target sync:
+    each target keeps its own total-cap budget, capped/failed lists
+    and report; a target whose batch fails stops writing that table
+    (its read count freezes at the failure page) while the other
+    targets keep receiving pages; a target that hits the total cap
+    is skipped for later tables, and source reads for a table stop
+    only when no target still needs it. Never raises for a single
+    table or target. Returns {name: per-target report dict}."""
     date_bound, ts_bound = window_bounds(now, window_days)
-    tables = {}
-    written_total = 0
-    capped = []
-    failed = []
-    total_cap_hit = False
+    states = [{'name': name, 'store': store, 'tables': {},
+               'written_total': 0, 'capped': [], 'failed': [],
+               'total_cap_hit': False, 'total_cap_stop': False}
+              for name, store in targets]
     try:
         source_tables = set(discover_source_tables(source))
     except Exception as ex:  # noqa: BLE001 - a dead source fails all
-        return {'status': 'failed', 'error': type(ex).__name__,
-                'tables': {}, 'read': 0, 'written': 0, 'skipped': 0,
-                'capped': [], 'failed': ['<source tables>']}
+        return {st['name']: {'status': 'failed',
+                             'error': type(ex).__name__,
+                             'tables': {}, 'read': 0, 'written': 0,
+                             'skipped': 0, 'capped': [],
+                             'failed': ['<source tables>']}
+                for st in states}
     for entry in _TABLE_PLAN:
         table = entry['table']
-        if total_cap_hit:
-            tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
-                             'reason': 'total cap reached'}
-            continue
-        if entry['mode'] == 'skip':
-            tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
-                             'reason': entry['reason']}
-            continue
-        if table not in source_tables:
-            if entry.get('optional'):
-                tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
-                                 'reason': 'optional table not on'
-                                 ' source'}
-                continue
-            tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
-                             'reason': 'table missing on source'}
-            failed.append(table)
+        active = []
+        for st in states:
+            if st['total_cap_stop']:
+                st['tables'][table] = {'read': 0, 'written': 0,
+                                       'skipped': 0,
+                                       'reason': 'total cap reached'}
+            elif entry['mode'] == 'skip':
+                st['tables'][table] = {'read': 0, 'written': 0,
+                                       'skipped': 0,
+                                       'reason': entry['reason']}
+            elif table not in source_tables:
+                if entry.get('optional'):
+                    st['tables'][table] = {
+                        'read': 0, 'written': 0, 'skipped': 0,
+                        'reason': 'optional table not on source'}
+                else:
+                    st['tables'][table] = {
+                        'read': 0, 'written': 0, 'skipped': 0,
+                        'reason': 'table missing on source'}
+                    st['failed'].append(table)
+            else:
+                active.append({'st': st, 'fetched': 0, 'intended': 0,
+                               'wrote': 0, 'write_error': None,
+                               'done': False,
+                               'budget_at_start':
+                                   total_cap - st['written_total']})
+        if not active:
             continue
         bound = (date_bound if entry.get('bound') == 'date'
                  else ts_bound)
         cap = entry['cap']
-        # Paged copy: read one page, write that page, drop it, read
-        # the next. At most PAGE_ROWS row dicts (plus that page's
-        # INSERT statements) are held at a time, however large the
-        # window is. Each page is its own target batch/transaction:
-        # a page that fails leaves earlier pages written, marks the
-        # table failed, and a rerun re-copies the window with
-        # INSERT OR REPLACE, completing the table with no
-        # duplicates (idempotent, resumable, no checkpoint).
-        # Reading continues to cap+1 rows even once the total-cap
-        # budget is used up, so read/capped reporting is unchanged;
-        # only the writes stop. Dry-run reads and counts the same
-        # way and writes nothing.
-        fetched = 0        # rows read, incl. the cap+1th
-        intended = 0       # rows within cap and total budget
-        wrote = 0          # rows actually written (0 in dry-run)
-        budget_at_start = total_cap - written_total
+        # Paged copy, read once: read one page, write that page to
+        # every still-active target (one target's statements at a
+        # time, dropped before the next), drop the page, read the
+        # next. At most PAGE_ROWS row dicts plus one target's page
+        # statements are held at a time, however many targets there
+        # are. Each page is its own target batch/transaction: a page
+        # that fails on one target leaves earlier pages written
+        # there, marks that table failed for that target only, and a
+        # rerun re-copies the window with INSERT OR REPLACE,
+        # completing the table with no duplicates (idempotent,
+        # resumable, no checkpoint). Reading continues to cap+1 rows
+        # even once a target's total-cap budget is used up, so
+        # read/capped reporting is unchanged; only its writes stop.
+        # Dry-run reads and counts the same way, writes nothing.
+        fetched = 0        # rows read once, incl. the cap+1th
         cursor = None
         read_error = None
-        write_error = None
-        while fetched <= cap:
+        while fetched <= cap and any(not a['done'] for a in active):
             limit = min(PAGE_ROWS, cap + 1 - fetched)
             sql, args = _page_sql(entry, bound, cursor, limit)
             try:
@@ -687,81 +709,108 @@ def sync_target(source, target, now, window_days=WINDOW_DAYS,
             page_len = len(page)
             cursor = _page_cursor(entry, page[-1])
             fetched += len(page)
-            # Rows of this page inside the per-table cap (the
-            # cap+1th row is read only to make the cap hit
-            # visible, never written).
+            # Rows of this page inside the per-table cap (the cap+1th
+            # row is read only to make the cap hit visible, never
+            # written).
             page_rows = page[:max(0, cap - (fetched - len(page)))]
             for row in page_rows:
                 row.pop(_ROWID_ALIAS, None)
-            budget = total_cap - written_total - intended
-            statements, n = _chunked_upserts(
-                table, page_rows, max(0, budget))
-            intended += n
-            if statements and not dry_run:
-                try:
-                    target.batch(statements)
-                    wrote += n
-                except Exception as ex:  # noqa: BLE001 - per-table
-                    write_error = type(ex).__name__
-                    break
+            for a in active:
+                if a['done']:
+                    continue
+                a['fetched'] = fetched
+                st = a['st']
+                budget = total_cap - st['written_total'] - a['intended']
+                statements, n = _chunked_upserts(
+                    table, page_rows, max(0, budget))
+                a['intended'] += n
+                if statements and not dry_run:
+                    try:
+                        st['store'].batch(statements)
+                        a['wrote'] += n
+                    except Exception as ex:  # noqa: BLE001 - per-target
+                        a['write_error'] = type(ex).__name__
+                        a['done'] = True
+                statements = None
             page = None
             page_rows = None
-            statements = None
             if page_len < limit:
                 break  # short page: the window is exhausted
-        hit_cap = fetched > cap
-        if hit_cap:
-            capped.append(table)
-        if read_error is not None:
-            tables[table] = {'read': fetched, 'written': wrote,
-                             'skipped': fetched - wrote,
-                             'reason': 'read failed: %s' % read_error}
-            failed.append(table)
-            written_total += wrote
-            continue
-        if write_error is not None:
-            tables[table] = {'read': fetched, 'written': wrote,
-                             'skipped': fetched - wrote,
-                             'reason': 'write failed: %s'
-                             % write_error}
-            failed.append(table)
-            written_total += wrote
-            continue
-        if budget_at_start <= 0:
-            # Budget was already used up before this table: it was
-            # still read (cap reporting above), nothing written.
-            total_cap_hit = True
-            tables[table] = {'read': fetched, 'written': 0,
-                             'skipped': fetched,
-                             'reason': 'total cap reached'}
-            continue
-        if min(fetched, cap) > intended:
-            total_cap_hit = True  # truncated by the total cap
-        # Dry-run counts what WOULD be written against the same
-        # total cap, so a dry-run reports a total-cap hit too.
-        written_total += intended if dry_run else wrote
-        tables[table] = {
-            'read': fetched,
-            'written': wrote,
-            'skipped': fetched - intended,
-            'capped': hit_cap,
-            'would_write': intended if dry_run else 0}
-    for table in sorted(source_tables - set(PLAN)):
-        tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
-                         'reason': 'not in table plan -- add an'
-                         ' explicit entry before copying'}
-    read = sum(t['read'] for t in tables.values())
-    written = sum(t['written'] for t in tables.values())
-    status = 'ok'
-    if failed or capped or total_cap_hit:
-        status = 'partial'
-    if dry_run and status == 'ok':
-        status = 'dry_run'
-    return {'status': status, 'tables': tables, 'read': read,
-            'written': written,
+        for a in active:
+            st = a['st']
+            hit_cap = a['fetched'] > cap
+            if hit_cap:
+                st['capped'].append(table)
+            if a['write_error'] is not None:
+                st['tables'][table] = {
+                    'read': a['fetched'], 'written': a['wrote'],
+                    'skipped': a['fetched'] - a['wrote'],
+                    'reason': 'write failed: %s' % a['write_error']}
+                st['failed'].append(table)
+                st['written_total'] += a['wrote']
+                continue
+            if read_error is not None:
+                st['tables'][table] = {
+                    'read': a['fetched'], 'written': a['wrote'],
+                    'skipped': a['fetched'] - a['wrote'],
+                    'reason': 'read failed: %s' % read_error}
+                st['failed'].append(table)
+                st['written_total'] += a['wrote']
+                continue
+            if a['budget_at_start'] <= 0:
+                # Budget was already used up before this table: it
+                # was still read (cap reporting above), nothing
+                # written, and later tables are skipped for this
+                # target.
+                st['total_cap_hit'] = True
+                st['total_cap_stop'] = True
+                st['tables'][table] = {'read': a['fetched'],
+                                       'written': 0,
+                                       'skipped': a['fetched'],
+                                       'reason': 'total cap reached'}
+                continue
+            if min(a['fetched'], cap) > a['intended']:
+                # Truncated by the total cap: later tables skipped
+                # for this target (other targets keep syncing).
+                st['total_cap_hit'] = True
+                st['total_cap_stop'] = True
+            # Dry-run counts what WOULD be written against the same
+            # total cap, so a dry-run reports a total-cap hit too.
+            st['written_total'] += a['intended'] if dry_run else a['wrote']
+            st['tables'][table] = {
+                'read': a['fetched'],
+                'written': a['wrote'],
+                'skipped': a['fetched'] - a['intended'],
+                'capped': hit_cap,
+                'would_write': a['intended'] if dry_run else 0}
+    reports = {}
+    for st in states:
+        tables = st['tables']
+        for table in sorted(source_tables - set(PLAN)):
+            tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
+                             'reason': 'not in table plan -- add an'
+                             ' explicit entry before copying'}
+        status = 'ok'
+        if st['failed'] or st['capped'] or st['total_cap_hit']:
+            status = 'partial'
+        if dry_run and status == 'ok':
+            status = 'dry_run'
+        reports[st['name']] = {
+            'status': status, 'tables': tables,
+            'read': sum(t['read'] for t in tables.values()),
+            'written': sum(t['written'] for t in tables.values()),
             'skipped': sum(t['skipped'] for t in tables.values()),
-            'capped': capped, 'failed': failed,
-            'total_cap_hit': total_cap_hit}
+            'capped': st['capped'], 'failed': st['failed'],
+            'total_cap_hit': st['total_cap_hit']}
+    return reports
+
+
+def sync_target(source, target, now, window_days=WINDOW_DAYS,
+                dry_run=True, total_cap=TOTAL_ROW_CAP):
+    """Single-target sync (kept for existing callers/tests): the
+    read-once multi-target core with one target."""
+    return sync_targets(source, [('target', target)], now,
+                        window_days, dry_run, total_cap)['target']
 
 
 def target_configs(env=None):
@@ -834,11 +883,11 @@ def run_sync(now=None, window_days=WINDOW_DAYS, dry_run=True,
     else:
         targets = [(name, WriteOnlyStore(t))
                    for name, t in targets]
-    reports = {}
+    # Read each source window page once, write it to every target
+    # (WP-52.4): DB1+DB3 configured must not double the source reads.
+    reports = sync_targets(source, targets, now, window_days, dry_run)
     worst = 0
-    for name, target in targets:
-        rep = sync_target(source, target, now, window_days, dry_run)
-        reports[name] = rep
+    for rep in reports.values():
         if rep['status'] == 'failed':
             worst = max(worst, 1)
         elif rep['status'] == 'partial':
