@@ -1172,6 +1172,68 @@ class JobGuardTests(unittest.TestCase):
         finally:
             ra.run_job_streaming = orig
 
+    def _adaptive_runner_out(self, tail_text):
+        import render_app as ra
+        sup = ra.Supervisor.__new__(ra.Supervisor)
+        sup.mode = 'live'
+        sup.owner_id = 'test'
+        orig = ra.run_job_streaming
+        ra.run_job_streaming = lambda cmd, env, timeout=1800, \
+            rss_cap_mb=None: {'exit_code': 0,
+                              'stdout_tail': tail_text,
+                              'stderr_tail': ''}
+        try:
+            return sup._job_runner({'name': 'adaptive_eod',
+                                    'command': 'adaptive-eod'})(
+                                        'adaptive_eod')
+        finally:
+            ra.run_job_streaming = orig
+
+    def test_pretty_printed_simulated_adaptive_report_stays_ok(self):
+        # JM-8 rework: adaptive_runner prints json.dumps(out,
+        # indent=1), so stdout is many lines and the last line is
+        # '}'. The supervisor must parse the whole tail as one
+        # JSON document: a SIMULATED report stays ok, never
+        # BLOCKED_REPORT_UNREADABLE.
+        report = {'phase': 'eod', 'status': 'OK',
+                  'daily': {'simulation_status': 'SIMULATED'},
+                  'simulation_status': 'SIMULATED'}
+        out = self._adaptive_runner_out(
+            json.dumps(report, indent=1) + '\n')
+        self.assertNotIn('simulation_status', out)
+
+    def test_pretty_printed_simulated_long_tail_stays_ok(self):
+        # Same report padded past the 2000-char tail: the tail
+        # starts mid-document, but the hoisted simulation_status
+        # is last, so its text is present and must read SIMULATED.
+        report = {'phase': 'eod', 'status': 'OK',
+                  'daily': {'simulation_status': 'SIMULATED',
+                            'padding': 'x' * 5000},
+                  'simulation_status': 'SIMULATED'}
+        tail = json.dumps(report, indent=1)[-2000:]
+        self.assertIn('"simulation_status": "SIMULATED"', tail)
+        out = self._adaptive_runner_out(tail)
+        self.assertNotIn('simulation_status', out)
+
+    def test_pretty_printed_blocked_adaptive_report_is_blocked(self):
+        report = {'phase': 'eod', 'status': 'OK',
+                  'daily': {'simulation_status':
+                            'BLOCKED_PIT_SERIES_ARCHIVE_P1',
+                            'padding': 'x' * 5000},
+                  'simulation_status':
+                      'BLOCKED_PIT_SERIES_ARCHIVE_P1'}
+        for tail in (json.dumps(
+                {'phase': 'eod', 'status': 'OK',
+                 'simulation_status': 'BLOCKED_STALE_INPUT'},
+                indent=1) + '\n',
+                     json.dumps(report, indent=1)[-2000:]):
+            out = self._adaptive_runner_out(tail)
+            self.assertTrue(
+                str(out.get('simulation_status', ''))
+                .startswith('BLOCKED'))
+            self.assertNotEqual(out.get('simulation_status'),
+                                'BLOCKED_REPORT_UNREADABLE')
+
     def test_job_runner_surfaces_partial_sync_report(self):
         # P5-01 (sync-partial brief Task 2): the real _job_runner
         # parses the engine child's JSON report: a 'partial' status

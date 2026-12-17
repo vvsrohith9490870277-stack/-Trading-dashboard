@@ -588,34 +588,50 @@ class Supervisor:
             res = run_job_streaming(cmd, self._child_env(),
                                     timeout=timeout, rss_cap_mb=rss_cap)
             # A BLOCKED adaptive simulation rides in the child's JSON
-            # report (its stdout is one JSON line; the last non-empty
-            # line is parsed, as probe_result_from_child does). Surface
+            # report. The adaptive runner pretty-prints it
+            # (json.dumps(out, indent=1)), so parse the whole tail
+            # as one JSON document first; other jobs print one JSON
+            # line, so fall back to the last non-empty line. Surface
             # its status so run_job records 'blocked' instead of 'ok'
             # (Grok review of PR #25). Any other job's output, and any
             # unparseable tail, is untouched.
-            try:
-                lines = [ln for ln in str(res.get('stdout_tail') or '')
-                         .splitlines() if ln.strip()]
-                parsed = json.loads(lines[-1]) if lines else None
-            except Exception:
-                parsed = None
+            tail_text = str(res.get('stdout_tail') or '')
+            parsed = None
+            for candidate in (tail_text.strip(),
+                              tail_text.strip().splitlines()[-1]
+                              if tail_text.strip() else ''):
+                try:
+                    value = json.loads(candidate)
+                except Exception:
+                    continue
+                if isinstance(value, dict):
+                    parsed = value
+                    break
             if not isinstance(parsed, dict) and \
                     job['name'] == 'adaptive_eod' and \
                     res.get('exit_code') == 0:
                 # JM-8: the report is longer than the 2000-char
-                # tail, so the tail is truncated JSON. Scan it for
-                # the (hoisted, last-in-report) simulation_status;
-                # if even that is absent, fail closed as blocked
-                # instead of recording 'ok' for a day that may not
-                # have simulated.
+                # tail, so the tail starts mid-document and cannot
+                # parse. Scan it for simulation_status text (the
+                # hoisted status is last in the report, so it
+                # survives the tail): any BLOCKED is blocked, a
+                # readable non-BLOCKED status (SIMULATED) stays
+                # ok, and no readable status at all fails closed
+                # as blocked instead of recording 'ok' for a day
+                # that may not have simulated.
                 import re as _re
                 found = _re.findall(
-                    r'"simulation_status"\s*:\s*"(BLOCKED[^"]*)"',
-                    str(res.get('stdout_tail') or ''))
-                res = dict(res)
-                res['simulation_status'] = (
-                    found[-1] if found
-                    else 'BLOCKED_REPORT_UNREADABLE')
+                    r'"simulation_status"\s*:\s*"([^"]+)"',
+                    tail_text)
+                blocked = [x for x in found
+                           if x.startswith('BLOCKED')]
+                if blocked:
+                    res = dict(res)
+                    res['simulation_status'] = blocked[-1]
+                elif not found:
+                    res = dict(res)
+                    res['simulation_status'] = \
+                        'BLOCKED_REPORT_UNREADABLE'
             if isinstance(parsed, dict):
                 # JM-8: the status may be top-level (hoisted by the
                 # runner), nested under daily{} (older runner), or
