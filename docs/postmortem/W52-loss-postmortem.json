@@ -1,0 +1,217 @@
+{
+  "source": "fixture",
+  "real_report_status": "pending extract",
+  "trade_count": 5,
+  "insufficient_sample": true,
+  "sample_label": "insufficient sample (5 < 30 closed trades)",
+  "regime_status": "pending WP-52.6a",
+  "buckets": {
+    "app_execution_bug": {
+      "label": "1. App / execution bug",
+      "count": 1,
+      "gross_paise": -300000,
+      "charges_paise": 90000,
+      "net_paise": -390000,
+      "trade_ids": [
+        "FIX-BUG-1"
+      ]
+    },
+    "charges_slippage_drag": {
+      "label": "2. Charges and slippage drag",
+      "count": 1,
+      "gross_paise": 30000,
+      "charges_paise": 45000,
+      "net_paise": -15000,
+      "trade_ids": [
+        "FIX-CHG-1"
+      ]
+    },
+    "regime_mismatch": {
+      "label": "3. Market-regime mismatch",
+      "count": 0,
+      "gross_paise": 0,
+      "charges_paise": 0,
+      "net_paise": 0,
+      "trade_ids": []
+    },
+    "strategy_edge": {
+      "label": "4. Strategy edge",
+      "count": 3,
+      "gross_paise": -100000,
+      "charges_paise": 240000,
+      "net_paise": -340000,
+      "trade_ids": [
+        "FIX-REG-1",
+        "FIX-EDGE-1",
+        "FIX-WIN-1"
+      ]
+    }
+  },
+  "capped_vs_shadow": {
+    "matched_trades": 4,
+    "capped_net_paise": -1155000,
+    "shadow_net_paise": -425000,
+    "note": "Book 'shadow' records the 2xATR/10% protective stop (Track A 01-06 have no hard stop in book 'capped') since 2026-11-26; only trades with a matched shadow close are compared, unmatched trades are excluded, never assumed.",
+    "delta_paise": 730000
+  },
+  "charges_drag": {
+    "gross_win_net_loss_count": 1,
+    "recost_15k_fillable": 5,
+    "recost_15k_net_paise": -166555,
+    "recost_15k_net_with_slippage_paise": -178428,
+    "note": "Rs15,000 manual ticket: whole shares, fill_charges_paise() both legs (SELL overnight DP), 8bps slippage per leg shown separately. Flat round trip approx Rs95 charges, approx Rs119 with 8bps slippage."
+  },
+  "fix_proposals": [
+    {
+      "flag": "fill_vs_bhavcopy_open_beyond_modelled_plus_25bps",
+      "example_trade_ids": [
+        "FIX-BUG-1"
+      ],
+      "proposal": "Fill price is worse than the Bhavcopy open by more than modelled slippage + 25bps. Proposal (tests-first, for Grok/VVS): add a regression test replaying the fill against the official open, find why the modelled slippage bound was exceeded, fix in the fill path only.",
+      "status": "written proposal only - no fix applied in WP-52.1; needs Grok review + VVS yes"
+    }
+  ],
+  "trades": [
+    {
+      "trade_id": "FIX-BUG-1",
+      "strategy": 1,
+      "symbol": "FIXBUG",
+      "entry_date": "2026-11-20",
+      "exit_date": "2026-11-27",
+      "gross_paise": -300000,
+      "charges_paise": 90000,
+      "net_paise": -390000,
+      "primary_bucket": "app_execution_bug",
+      "secondary_flags": [
+        "fill_vs_bhavcopy_open_beyond_modelled_plus_25bps",
+        "execution_path_fallback_open",
+        "regime_pending_wp_52_6a"
+      ],
+      "confirmed_bug_flags": [
+        "fill_vs_bhavcopy_open_beyond_modelled_plus_25bps"
+      ],
+      "regime": null,
+      "fitness": null,
+      "recost_15k": {
+        "shares": 30,
+        "fillable": true,
+        "gross_paise": -90000,
+        "charges_paise": 9429,
+        "net_paise": -99429,
+        "slippage_paise": 2328,
+        "net_with_slippage_paise": -101757
+      },
+      "shadow_net_paise": -120000
+    },
+    {
+      "trade_id": "FIX-CHG-1",
+      "strategy": 3,
+      "symbol": "FIXCHG",
+      "entry_date": "2026-11-23",
+      "exit_date": "2026-11-30",
+      "gross_paise": 30000,
+      "charges_paise": 45000,
+      "net_paise": -15000,
+      "primary_bucket": "charges_slippage_drag",
+      "secondary_flags": [
+        "gross_win_net_loss",
+        "regime_pending_wp_52_6a"
+      ],
+      "confirmed_bug_flags": [],
+      "regime": null,
+      "fitness": null,
+      "recost_15k": {
+        "shares": 150,
+        "fillable": true,
+        "gross_paise": 15000,
+        "charges_paise": 9535,
+        "net_paise": 5465,
+        "slippage_paise": 2412,
+        "net_with_slippage_paise": 3053
+      },
+      "shadow_net_paise": -15000
+    },
+    {
+      "trade_id": "FIX-REG-1",
+      "strategy": 2,
+      "symbol": "FIXREG",
+      "entry_date": "2026-12-01",
+      "exit_date": "2026-12-08",
+      "gross_paise": -400000,
+      "charges_paise": 80000,
+      "net_paise": -480000,
+      "primary_bucket": "strategy_edge",
+      "secondary_flags": [
+        "regime_pending_wp_52_6a"
+      ],
+      "confirmed_bug_flags": [],
+      "regime": "bear",
+      "fitness": null,
+      "recost_15k": {
+        "shares": 60,
+        "fillable": true,
+        "gross_paise": -120000,
+        "charges_paise": 9428,
+        "net_paise": -129428,
+        "slippage_paise": 2304,
+        "net_with_slippage_paise": -131732
+      },
+      "shadow_net_paise": -200000
+    },
+    {
+      "trade_id": "FIX-EDGE-1",
+      "strategy": 5,
+      "symbol": "FIXEDGE",
+      "entry_date": "2026-12-02",
+      "exit_date": "2026-12-09",
+      "gross_paise": -200000,
+      "charges_paise": 70000,
+      "net_paise": -270000,
+      "primary_bucket": "strategy_edge",
+      "secondary_flags": [
+        "regime_pending_wp_52_6a"
+      ],
+      "confirmed_bug_flags": [],
+      "regime": "bull",
+      "fitness": null,
+      "recost_15k": {
+        "shares": 37,
+        "fillable": true,
+        "gross_paise": -74000,
+        "charges_paise": 9423,
+        "net_paise": -83423,
+        "slippage_paise": 2309,
+        "net_with_slippage_paise": -85732
+      },
+      "shadow_net_paise": -90000
+    },
+    {
+      "trade_id": "FIX-WIN-1",
+      "strategy": 7,
+      "symbol": "FIXWIN",
+      "entry_date": "2026-12-03",
+      "exit_date": "2026-12-10",
+      "gross_paise": 500000,
+      "charges_paise": 90000,
+      "net_paise": 410000,
+      "primary_bucket": "strategy_edge",
+      "secondary_flags": [
+        "regime_pending_wp_52_6a",
+        "profitable"
+      ],
+      "confirmed_bug_flags": [],
+      "regime": null,
+      "fitness": null,
+      "recost_15k": {
+        "shares": 15,
+        "fillable": true,
+        "gross_paise": 150000,
+        "charges_paise": 9740,
+        "net_paise": 140260,
+        "slippage_paise": 2520,
+        "net_with_slippage_paise": 137740
+      },
+      "shadow_net_paise": null
+    }
+  ]
+}
