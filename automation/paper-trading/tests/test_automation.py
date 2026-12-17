@@ -101,11 +101,14 @@ class AutomationTests(unittest.TestCase):
   cap=int(e.CFG['worker_backoff_max_seconds'])
   self.assertEqual(len(delays),3);self.assertTrue(all(0<d<=cap for d in delays));self.assertLessEqual(cap,e.CFG['worker_stale_seconds'])
  def test_rate_limit_cooloff_is_not_consumed_by_cycle_elapsed(self):
+  # SM-6 (WP-5): the 180 s rate-limit cooloff wins over
+  # worker_backoff_max_seconds; it is slept in heartbeat-sized chunks.
   delays=[]
   with patch.object(e,'monitor',side_effect=RuntimeError('market_data_rate_limit')):
    a.worker(e,self.db,sleep=delays.append,max_polls=2,api_factory=lambda:object())
-  cap=int(e.CFG['worker_backoff_max_seconds'])
-  self.assertEqual(len(delays),2);self.assertTrue(all(d==cap for d in delays));self.assertLessEqual(cap,e.CFG['worker_stale_seconds'])
+  cooloff=int(e.CFG['market_data']['rate_limit_cooloff_seconds'])
+  self.assertGreaterEqual(sum(delays),2*cooloff)
+  self.assertTrue(all(0<d<=e.CFG['worker_heartbeat_interval_seconds'] for d in delays))
  def test_worker_failure_classifies_server_and_unknown_tokens(self):
   with patch.object(e,'monitor',side_effect=RuntimeError('SERVER_ERROR')):
    a.worker(e,self.db,sleep=lambda _:None,max_polls=1,api_factory=lambda:object())

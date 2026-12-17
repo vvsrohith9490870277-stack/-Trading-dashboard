@@ -98,6 +98,51 @@ fresh at 08:15 pre-flight when the first ping wakes it. The last
 jobs (the 19:00 `record_outages` slot) are covered by the in-app
 window through 19:15, and the pinger's last hit is 19:10.
 
+## Second independent wake pinger (SM-10, Sprint W51)
+
+The morning wake is a single point of failure: if the one external
+pinger stops (account problem, provider outage, job disabled), the
+service stays asleep, the 08:45 scan slot passes beyond its 30-minute
+catch-up, and the day has no scan and no signals. The support agent
+does raise a `scan_missed` finding for that, but only once the service
+is awake to run it — a sleeping service cannot alert anyone.
+
+So run a **second, independent** wake pinger, on a different provider
+from the first, so one provider's outage cannot take out both. VVS
+adds this pinger himself (free account, no card, no env vars, nothing
+to deploy):
+
+1. Pick a provider different from cron-job.org, for example
+   UptimeRobot (free plan) or a second cron-job.org account is **not**
+   independent enough — use a different service.
+2. Create an HTTP(S) monitor / cron job:
+   - **Title:** `signal-atlas-paper wake backup`
+   - **URL:** `https://signal-atlas-paper.onrender.com/health`
+   - **Schedule:** every 5–10 minutes, weekdays (Monday–Friday),
+     07:45–18:00 IST (Asia/Kolkata). The critical hits are the early
+     ones: at least one hit before 08:15 IST wakes the service for
+     pre-flight, and hits through 09:15 cover the scan catch-up
+     window. Running to 18:00 also covers a midday sleep.
+   - Method GET, no auth, no body. A 200 or a 503 both mean the
+     pinger reached the service; only a timeout or connection error
+     means it did not.
+3. Offset it from the first pinger by a few minutes (for example
+   first pinger at :00/:10/:20…, second at :05/:15/:25…) so a wake
+   attempt lands at least every 5 minutes in the 07:45–09:15 window.
+4. Turn on the provider's own failure email/alert if the free plan
+   offers it, so a dead pinger is noticed the same morning.
+5. Check both pingers' logs once on the first trading day: hits every
+   5–10 minutes from 07:45 IST, and `/health` `self_keepalive.last_ok_at`
+   fresh after 08:00 IST.
+
+Cost: `/health` is served from an in-memory snapshot (see below), so
+the second pinger adds no Turso reads and no Fyers requests, and the
+instance-hours maths below is unchanged (the service is already awake
+in that window). If both pingers ever fail on the same morning, the
+`scan_missed` finding (SEV1) is the backstop once anything wakes the
+service; Senior Muse's 08:20 IST daily check reading `/health` is a
+third, human-timescale wake.
+
 ## /health is cheap
 
 A ping costs the service nothing measurable: `/health` is served
