@@ -555,10 +555,11 @@ class ShadowStepInEod(unittest.TestCase):
         self.assertEqual(out['shadow']['status'], 'SKIPPED')
         self.assertEqual(out['shadow']['reason'], 'daily_not_simulated')
 
-    def test_shadow_failure_does_not_flip_eod_status(self):
+    def test_shadow_failure_flips_eod_status_to_failed(self):
+        # WP-A: a failed shadow step is a failed job, not ok.
         out, calls = self._run_eod({'session_day': '2026-11-11', 'simulation_status': 'SIMULATED'},
                                    shadow={'returncode': 1, 'stdout': '', 'stderr': 'boom\nline2\n'})
-        self.assertEqual(out['status'], 'OK')
+        self.assertEqual(out['status'], 'FAILED')
         self.assertEqual(len(calls), 2)
         self.assertEqual(out['shadow']['status'], 'FAILED')
         self.assertEqual(out['shadow']['exit_code'], 1)

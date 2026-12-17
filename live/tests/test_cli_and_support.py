@@ -80,6 +80,20 @@ class Isolation(unittest.TestCase):
         self.assertEqual(ar.eod_run_status(1, {'paper_events|paper_v1': (14407, 14412)}), 'FAILED')
         self.assertEqual(ar.eod_run_status(1, {}), 'FAILED')
 
+    def test_shadow_failure_marks_adaptive_eod_failed(self):
+        # WP-A: daily step ok + shadow FAILED = job FAILED, never ok.
+        self.assertEqual(
+            ar.eod_run_status(0, {}, {'status': 'FAILED',
+                                      'exit_code': 1}), 'FAILED')
+        # Simulated success stays ok; SKIPPED (blocked day) unchanged.
+        self.assertEqual(
+            ar.eod_run_status(0, {}, {'status': 'OK'}), 'OK')
+        self.assertEqual(
+            ar.eod_run_status(0, {}, {'status': 'SKIPPED',
+                                      'reason': 'daily_not_simulated'}),
+            'OK')
+        self.assertEqual(ar.eod_run_status(0, {}, None), 'OK')
+
 
 class CalendarAndParse(unittest.TestCase):
     def test_session_days_skips_weekend_holiday_muhurat(self):

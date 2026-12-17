@@ -175,9 +175,9 @@ def shadow_step(day, daily_report=None):
     shadow sim would be stale too. The shadow step runs candidate_shadow.py
     as a subprocess with the same memory cap / niceness as the daily child,
     reading the refreshed state/market.sqlite and writing the sidecar plus
-    the Turso mirror (--turso). A shadow failure is recorded in the report
-    but never flips the eod status, which follows adaptive_daily's exit
-    code only (see eod_run_status).
+    the Turso mirror (--turso). A shadow failure flips the eod status
+    to FAILED (WP-A): a failed shadow step is a failed job, not ok
+    (see eod_run_status). A SKIPPED shadow does not.
     """
     daily_report = daily_report or {}
     if daily_report.get('simulation_status') != 'SIMULATED':
@@ -205,9 +205,22 @@ def shadow_step(day, daily_report=None):
             'strategies': {str(k): v.get('status') for k, v in (summary.get('results') or {}).items()}}
 
 
-def eod_run_status(returncode, protected_changed=None):
-    """Sidecar eod status follows adaptive_daily's exit code only.\n\n    Live Track A paper_v1 event counts can grow during a long shadow run; that is not a sidecar failure.\n    protected_changed is still recorded on the report for audit.\n    """
-    return 'OK' if int(returncode or 0) == 0 else 'FAILED'
+def eod_run_status(returncode, protected_changed=None, shadow=None):
+    """Sidecar eod status: adaptive_daily exit code AND shadow step.
+
+    WP-A: a shadow failure (status FAILED) fails the job even when
+    the daily step exited 0, so adaptive_eod is never recorded ok
+    for a day whose shadow evaluation failed. A SKIPPED shadow
+    (daily not simulated / BLOCKED) keeps the previous behaviour.
+    Live Track A paper_v1 event counts can grow during a long
+    shadow run; that is not a sidecar failure. protected_changed
+    is still recorded on the report for audit.
+    """
+    if int(returncode or 0) != 0:
+        return 'FAILED'
+    if isinstance(shadow, dict) and shadow.get('status') == 'FAILED':
+        return 'FAILED'
+    return 'OK'
 
 
 def eod(day, no_wait=False, ro=None):
@@ -265,7 +278,7 @@ def eod(day, no_wait=False, ro=None):
     changed_total = {k: (before[k], after.get(k)) for k in before if before[k] != after.get(k) and k.endswith('|*')}
     out['protected_rows_changed'] = changed
     out['all_table_totals_changed'] = changed_total
-    out['status'] = eod_run_status(p.returncode, changed)
+    out['status'] = eod_run_status(p.returncode, changed, out.get('shadow'))
     return out
 
 

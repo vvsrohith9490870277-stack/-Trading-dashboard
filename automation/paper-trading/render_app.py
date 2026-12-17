@@ -582,7 +582,18 @@ class Supervisor:
         ~401 MB; cap 407 MB = 512 MB container less the ~105 MB
         supervisor, so the container cannot OOM from this job)."""
         def runner(name):
-            cmd = [sys.executable, 'engine.py', job['command']]
+            if job['name'] == rj.ARCHIVE_TOPUP_JOB:
+                # WP-A archive top-up dispatch only (JM-8 parser below
+                # is untouched): live/archive_topup.py lands with WP-B;
+                # until then record an explicit dry-run stub.
+                from pathlib import Path as _Path
+                topup = (_Path(__file__).resolve().parents[2]
+                         / 'live' / 'archive_topup.py')
+                if not topup.exists():
+                    return rj.archive_topup_stub_result()
+                cmd = rj.archive_topup_argv(job, sys.executable, topup)
+            else:
+                cmd = [sys.executable, 'engine.py', job['command']]
             timeout = job.get('timeout_s') or 1800
             rss_cap = job.get('rss_cap_mb')
             res = run_job_streaming(cmd, self._child_env(),
@@ -1050,6 +1061,21 @@ class Supervisor:
                         now - last_sync_start < timedelta(minutes=15)):
                     due = [j for j in due
                            if j['name'] != 'sync_history']
+        # WP-A archive top-up: at most max_retries (2) retries after
+        # the first attempt today, whichever path offered it.
+        if any(j['name'] == rj.ARCHIVE_TOPUP_JOB for j in due):
+            try:
+                outcome = rj.last_job_outcome(
+                    self.store, self.namespace, rj.ARCHIVE_TOPUP_JOB,
+                    now.date().isoformat())
+                attempts = (outcome or {}).get('attempt') or 0
+            except Exception:
+                attempts = 0
+            archive_job = next(
+                j for j in due if j['name'] == rj.ARCHIVE_TOPUP_JOB)
+            if not rj.archive_retry_allowed(archive_job, attempts):
+                due = [j for j in due
+                       if j['name'] != rj.ARCHIVE_TOPUP_JOB]
         return due
 
     def _manage_jobs(self, now=None):
