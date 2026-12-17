@@ -114,7 +114,8 @@ class ScheduleTests(unittest.TestCase):
         # slot is due too; support (16:45) is past its window by then.
         now = datetime(2026, 11, 20, 17, 45, tzinfo=IST)
         self.assertEqual([j['name'] for j in rsch.due_jobs(sched, now)],
-                         ['sync_history', 'adaptive_eod', 'record_outages'])
+                         ['sync_history', 'adaptive_archive', 'adaptive_eod',
+                          'record_outages'])
         # 18:05: still inside the 30 min catch-up window (sync_history
         # is past its window by then); revalue (18:00) is due.
         now = datetime(2026, 11, 20, 18, 5, tzinfo=IST)
@@ -167,6 +168,8 @@ class ScheduleTests(unittest.TestCase):
         last = {'adaptive_eod': datetime(2026, 11, 20, 17, 47, tzinfo=IST),
                 'support': datetime(2026, 11, 20, 16, 50, tzinfo=IST),
                 'sync_history': datetime(2026, 11, 20, 17, 32, tzinfo=IST),
+                'adaptive_archive': datetime(2026, 11, 20, 17, 37,
+                                             tzinfo=IST),
                 'record_outages': datetime(2026, 11, 20, 17, 30, tzinfo=IST)}
         self.assertEqual(rsch.due_jobs(sched, now, last_run=last), [])
 
@@ -449,6 +452,61 @@ class BreakerTests(unittest.TestCase):
         self.assertEqual(rj.open_breakers(
             self.store, 'paper_v2', '2026-11-21',
             max_starts=3, window_min=30), {})
+
+
+class AdaptiveArchiveScheduleTests(unittest.TestCase):
+    """WP-A remaining schedule (overnight 16 Dec 2026)."""
+
+    def _by_name(self):
+        sched = rsch.load_schedule()
+        return {j['name']: j for j in sched['jobs']}
+
+    def test_adaptive_archive_job_is_scheduled_before_adaptive_eod(self):
+        by_name = self._by_name()
+        self.assertIn('adaptive_archive', by_name)
+        archive = by_name['adaptive_archive']
+        # After sync_history (evening Bhavcopy path), before adaptive_eod.
+        self.assertGreater(archive['time'], by_name['sync_history']['time'])
+        self.assertLess(archive['time'], by_name['adaptive_eod']['time'])
+        self.assertEqual(archive['time'], '17:35')
+        self.assertEqual(by_name['adaptive_eod']['time'], '17:45')
+
+    def test_adaptive_archive_does_not_overlap_db_sync(self):
+        by_name = self._by_name()
+        self.assertEqual(by_name['db_sync']['time'], '19:00')
+        self.assertLess(by_name['adaptive_archive']['time'],
+                        by_name['db_sync']['time'])
+        # Outside market hours too.
+        self.assertGreater(by_name['adaptive_archive']['time'], '15:30')
+
+    def test_adaptive_archive_retries_at_most_twice(self):
+        archive = self._by_name()['adaptive_archive']
+        self.assertEqual(archive['max_retries'], 2)
+        # First attempt + at most 2 retries.
+        self.assertTrue(rj.archive_retry_allowed(archive, 0))
+        self.assertTrue(rj.archive_retry_allowed(archive, 1))
+        self.assertTrue(rj.archive_retry_allowed(archive, 2))
+        self.assertFalse(rj.archive_retry_allowed(archive, 3))
+        self.assertFalse(rj.archive_retry_allowed(archive, 10))
+        # A schedule entry asking for more is still capped at 2.
+        greedy = dict(archive, max_retries=99)
+        self.assertFalse(rj.archive_retry_allowed(greedy, 3))
+
+    def test_adaptive_archive_defaults_to_dry_run(self):
+        archive = self._by_name()['adaptive_archive']
+        self.assertIs(archive['dry_run'], True)
+        argv = rj.archive_topup_argv(archive, 'python3',
+                                     'live/archive_topup.py')
+        self.assertNotIn('--live', argv)
+        # Even a missing dry_run flag defaults to dry-run.
+        argv2 = rj.archive_topup_argv({}, 'python3',
+                                      'live/archive_topup.py')
+        self.assertNotIn('--live', argv2)
+        # The pre-WP-B stub writes nothing and says so.
+        stub = rj.archive_topup_stub_result()
+        self.assertEqual(stub['exit_code'], 0)
+        self.assertEqual(stub['report']['written'], 0)
+        self.assertIs(stub['report']['dry_run'], True)
 
 
 if __name__ == '__main__':

@@ -367,3 +367,50 @@ def last_run_times(store, namespace, since_day=None, now=None, days=1):
                 r['f'], '%Y-%m-%dT%H:%M:%S').replace(
                     tzinfo=timezone.utc).astimezone(ist)
     return out
+
+
+# WP-A remaining schedule (overnight 16 Dec 2026): the adaptive archive
+# top-up runs at 17:35 IST, after sync_history (17:30, the evening
+# Bhavcopy path) and before adaptive_eod (17:45), never overlapping the
+# 19:00 db_sync. It is dry-run by default: live/archive_topup.py only
+# writes with an explicit --live, which the schedule never passes
+# unless dry_run is explicitly false. The top-up command itself lands
+# with WP-B (feat/archive-fill-w51); until then the job is registered
+# and the runner returns an explicit dry-run stub result instead of
+# pretending a fill happened.
+ARCHIVE_TOPUP_JOB = 'adaptive_archive'
+ARCHIVE_TOPUP_MAX_RETRIES = 2
+
+
+def archive_topup_argv(job, python, topup_path):
+    """Argv for the archive top-up child. Dry-run unless the schedule
+    entry explicitly sets dry_run to false."""
+    argv = [python, str(topup_path)]
+    if isinstance(job, dict) and job.get('dry_run') is False:
+        argv.append('--live')
+    return argv
+
+
+def archive_topup_stub_result():
+    """Result recorded when live/archive_topup.py is not on this
+    branch yet (WP-B not merged): an explicit dry-run stub, no fetch,
+    no writes, never reported as a real fill."""
+    report = {'status': 'dry_run_stub', 'dry_run': True, 'live': False,
+              'written': 0,
+              'note': 'archive_topup.py lands with WP-B '
+                      '(feat/archive-fill-w51); stub writes nothing'}
+    return {'exit_code': 0, 'report_status': 'dry_run_stub',
+            'report': report, 'stdout_tail': json.dumps(report)}
+
+
+def archive_retry_allowed(job, attempts_done):
+    """At most max_retries retries after the first attempt (schedule
+    max_retries, default 2): attempts_done is how many attempts have
+    already run today."""
+    try:
+        max_retries = int((job or {}).get(
+            'max_retries', ARCHIVE_TOPUP_MAX_RETRIES))
+    except (TypeError, ValueError):
+        max_retries = ARCHIVE_TOPUP_MAX_RETRIES
+    max_retries = max(0, min(max_retries, ARCHIVE_TOPUP_MAX_RETRIES))
+    return int(attempts_done or 0) <= max_retries
