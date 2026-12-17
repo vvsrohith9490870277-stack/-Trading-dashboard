@@ -1,5 +1,6 @@
 import {useEffect, useState} from 'react';
-import {fetchEodBreakdown, paiseToInr, useDashboard} from './data';
+import {fetchEodBreakdown, paiseToInr, useAllPages, useDashboard} from './data';
+import {grossNetSummary, maxDrawdown, openRisk} from './ledger-stats';
 import {ACTIVE_BOOK, TOP_PICKS_BOOK, bookFromSearch} from './book';
 import {fmt, inr, istTime, pct, signedInr, strategyName, STRATEGY_HUES, tone} from './format';
 import {Blank, Callout, Loading, Section, SortTable, Tabs, Tag, Tile} from './ui';
@@ -121,9 +122,17 @@ function TopPicksEodBook() {
 }
 
 function CostBook({refreshKey, book}) {
-  const a = useDashboard({view: 'analytics'}, refreshKey);
+  const top = book === TOP_PICKS_BOOK;
+  const a = useDashboard({view: 'analytics'}, refreshKey); // top_picks: server answers unavailable (0 reads); UI shows N/A below, never the error
   const [tab, setTab] = useState('strategies');
   const [openDay, setOpenDay] = useState(null);
+  if (top) return <div className="ad-tiles">
+    <Tile label="Gross total" value="N/A" hint="Not applicable to Top Picks (filtered subset)"/>
+    <Tile label="Net after accrued costs" value="N/A" hint="Not applicable to Top Picks (filtered subset)"/>
+    <Tile label="Net after est. exit costs" value="N/A" hint="Not applicable to Top Picks (filtered subset)"/>
+    <Tile label="Week to date (net)" value="N/A" hint="Not applicable to Top Picks (filtered subset)"/>
+    <Tile label="Ledger reconciled" value="N/A" hint="Full-book check; not applicable to Top Picks"/>
+  </div>;
   if (a.loading && !a.data) return <Loading label="Reading net-of-cost analytics…"/>;
   if (a.error) return <Callout tone="warn" title="Net-of-cost analytics unavailable.">{a.error}</Callout>;
   const d = a.data, t = d.totals ?? {};
@@ -141,7 +150,7 @@ function CostBook({refreshKey, book}) {
     <Tabs label="Breakdown" value={tab} onChange={setTab} items={[['strategies', 'By strategy'], ['cohorts', 'By overlap cohort'], ['eod', 'End-of-day book', d.eods?.length ?? 0], ['charges', 'Charges']]}/>
     {tab === 'strategies' && <SortTable caption="net by strategy" rows={d.strategies ?? []} columns={[
       {key: 'strategy', title: 'Strategy', render: strat}, {key: 'fills', title: 'Fills', align: 'right'}, {key: 'open_positions', title: 'Open', align: 'right'},
-      {key: 'closed_trades', title: 'Closed', align: 'right'}, {key: 'win_rate', title: 'Win', align: 'right', render: v => pct(v)},
+      {key: 'closed_trades', title: 'Closed', align: 'right'}, {key: 'win_rate', title: 'Win (gross)', align: 'right', render: v => pct(v)},
       {key: 'gross_total_paise', title: 'Gross', align: 'right', render: v => money(paiseToInr(v))},
       {key: 'accrued_cost_paise', title: 'Costs', align: 'right', render: v => inr(paiseToInr(v))},
       {key: 'net_total_accrued_paise', title: 'Net', align: 'right', render: v => money(paiseToInr(v))},
@@ -200,12 +209,24 @@ function CostBook({refreshKey, book}) {
 }
 
 export default function Performance({overview, refreshKey}) {
+  const tradesRead = useAllPages({view: 'trades'}, refreshKey);
+  const positionsRead = useAllPages({view: 'positions'}, refreshKey);
   const live = overview.data;
   if (!live) return overview.loading ? <Loading label="Reading performance…"/> : <Blank title="Live ledger unavailable" text="Performance is only shown from a successful ledger read."/>;
   const t = live.totals ?? {}, c = live.cappedLedger, cs = live.closedStats ?? {};
   const book = bookFromSearch(window.location.search);
   const subsetNa = book === TOP_PICKS_BOOK && !c;
   const days = (live.dailyHistory ?? []).filter(d => d.daily !== null || d.total !== null);
+  const closedTrades = tradesRead.data?.rows ?? [];
+  const gn = grossNetSummary(closedTrades);
+  const dd = maxDrawdown(closedTrades);
+  // Failed/pending reads show Loading… / Unavailable, never a pretend
+  // "No closed trades yet" or a ₹0 risk from the capped live.positions
+  // fallback (20 rows, no exit_plan). No fallback: positions read only.
+  const tradesState = tradesRead.error ? 'Unavailable' : !tradesRead.data ? 'Loading…' : null;
+  const positionsState = positionsRead.error ? 'Unavailable' : !positionsRead.data ? 'Loading…' : null;
+  const risk = openRisk(positionsRead.data?.rows ?? []);
+  const riskPartial = risk.unpriced > 0 || (positionsRead.data && !positionsRead.data.complete);
   return <div className="ad-screen">
     <div className="ad-hero"><div><span className="ad-eyebrow">Performance · live paper</span><h1>The record so far</h1>
       <p>Every figure is read from the engine’s stored snapshots and fills. Days without a snapshot stay blank; nothing is interpolated. The isolated RELIANCE demo trade is excluded.</p></div>
@@ -214,33 +235,38 @@ export default function Performance({overview, refreshKey}) {
     </div>
     <div className="ad-tiles">
       <Tile label="Today (stored snapshot)" value={signedInr(t.daily)} tone={tone(t.daily)} hint={t.daily === null ? 'No snapshot for today yet' : 'Daily mark-to-market'}/>
-      <Tile label="Capital return (capped)" value={pct(c?.capital_return_pct, 3, true)} tone={tone(c?.capital_return_pct)} hint={subsetNa ? 'Not applicable to filtered subset' : `Net ${signedInr(paiseToInr(c?.headline_net_pnl_paise))}`}/>
+      <Tile label="Capital return (capped)" value={subsetNa ? 'N/A' : pct(c?.capital_return_pct, 3, true)} tone={tone(c?.capital_return_pct)} hint={subsetNa ? 'Not applicable to Top Picks (filtered subset)' : `Net ${signedInr(paiseToInr(c?.headline_net_pnl_paise))}`}/>
       <Tile label="Closed trades" value={fmt(cs.count, 0)} hint={`${cs.matchedClosures ?? 0} matched to entries`}/>
-      <Tile label="Win rate" value={pct(cs.winRate)} hint={cs.count ? 'Closed trades only' : 'No closed trades yet'}/>
+      <Tile label="Closed P&L (gross)" value={tradesState ?? signedInr(gn.grossPnl)} tone={tradesState ? 'warn' : tone(gn.grossPnl)} hint={tradesState ? 'Closed-trades read ' + (tradesRead.error ? 'failed' : 'pending') : 'Before charges'}/>
+      <Tile label="Closed P&L (net, after charges)" value={tradesState ?? signedInr(gn.netPnl)} tone={tradesState ? 'warn' : tone(gn.netPnl)} hint={tradesState ? 'Closed-trades read ' + (tradesRead.error ? 'failed' : 'pending') : gn.netPnl === null ? (gn.closedTrades ? `${gn.netMissing} trades missing charge rows` : 'No closed trades yet') : `Charges ${inr(gn.charges)}`}/>
+      <Tile label="Win rate (gross)" value={pct(gn.grossWinRate ?? cs.winRate)} hint={cs.count ? 'Closed trades, before charges' : 'No closed trades yet'}/>
+      <Tile label="Win rate (net, after charges)" value={tradesState ?? pct(gn.netWinRate)} tone={tradesState ? 'warn' : undefined} hint={tradesState ? 'Closed-trades read ' + (tradesRead.error ? 'failed' : 'pending') : gn.netWinRate === null ? 'Needs charge rows for every closed trade' : 'A gross win can be a net loss'}/>
+      <Tile label={`Max drawdown (closed trades, ${dd?.basis ?? 'net'})`} value={tradesState ?? (dd ? signedInr(dd.maxDrawdown) : 'N/A')} tone={tradesState ? 'warn' : tone(dd?.maxDrawdown)} hint={tradesState ? 'Closed-trades read ' + (tradesRead.error ? 'failed' : 'pending') : dd ? `${dd.closedTrades} closed trades${dd.troughDay ? ` · trough ${dd.troughDay}` : ''}` : 'No closed trades yet'}/>
+      <Tile label="Open risk to stop / rule level" value={positionsState ?? inr(risk.riskToStop)} tone={positionsState || riskPartial ? 'warn' : 'flat'} hint={positionsState ? 'Open-positions read ' + (positionsRead.error ? 'failed' : 'pending') : risk.positions === 0 ? 'No open positions' : `${risk.priced} of ${risk.positions} positions priced${risk.unpriced ? ` · ${risk.unpriced} without a downside stop level (${inr(risk.unpricedValue, 0)} deployed, not counted as 0)` : ''}${positionsRead.data && !positionsRead.data.complete ? ' · partial read' : ''}`}/>
       <Tile label="Avg hold" value={cs.averageHoldDays === null ? '—' : `${fmt(cs.averageHoldDays, 1)} d`}/>
     </div>
     <div className="ad-split">
       <Section eyebrow="Per session" title="Daily mark-to-market">
         <Columns unit="" rows={days.filter(d => d.daily !== null).map(d => ({label: d.day, value: d.daily}))} describe={() => '₹ daily MTM from the stored snapshot'}
-          empty={{title: 'No daily snapshots yet', text: 'The first bar appears after an EOD snapshot is written.'}}/>
+          empty={book === TOP_PICKS_BOOK ? {title: 'N/A for Top Picks', text: 'Daily snapshots are full-book only; use the Top Picks end-of-day book below.'} : {title: 'No daily snapshots yet', text: 'The first bar appears after an EOD snapshot is written.'}}/>
       </Section>
       <Section eyebrow="Cumulative" title="Latest known total P&L">
         <Lines baseline={0} series={[{name: 'Total P&L (₹)', color: 'var(--ad-brand)', points: days.filter(d => d.total !== null).map(d => ({x: d.day, y: d.total}))}]}
-          empty={{title: 'No totals recorded yet'}}/>
+          empty={book === TOP_PICKS_BOOK ? {title: 'N/A for Top Picks', text: 'Cumulative totals are full-book only.'} : {title: 'No totals recorded yet'}}/>
       </Section>
     </div>
     <Section eyebrow="Gross ledger" title="By strategy">
       <SortTable caption="performance by strategy" rows={(live.performance ?? []).map(p => ({...p, slots: c?.sleeves?.[p.strategy]?.slots_max ?? null, equity: paiseToInr(c?.sleeves?.[p.strategy]?.equity_paise), net: paiseToInr(c?.sleeves?.[p.strategy]?.net_pnl_paise)}))} rowKey={r => r.strategy} columns={[
         {key: 'strategy', title: 'Strategy', render: strat},
         {key: 'openPositions', title: 'Open / slots', align: 'right', render: (v, r) => <span className={r.slots && v > r.slots ? 'ad-down' : ''}>{v} / {r.slots ?? '—'}</span>},
-        {key: 'closedTrades', title: 'Closed', align: 'right'}, {key: 'winRate', title: 'Win', align: 'right', render: v => pct(v)},
-        {key: 'realized', title: 'Realized', align: 'right', render: money}, {key: 'equity', title: 'Sleeve equity', align: 'right', render: v => inr(v, 0)},
+        {key: 'closedTrades', title: 'Closed', align: 'right'}, {key: 'winRate', title: 'Win (gross)', align: 'right', render: v => pct(v)},
+        {key: 'realized', title: 'Realized (gross)', align: 'right', render: money}, {key: 'equity', title: 'Sleeve equity', align: 'right', render: v => inr(v, 0)},
         {key: 'net', title: 'Sleeve net', align: 'right', render: money},
       ]}/>
       {subsetNa && <p className="ad-muted ad-fine">Sleeve equity and sleeve net: not applicable to filtered subset.</p>}
     </Section>
     <Section eyebrow="After charges" title="Net-of-cost book"><CostBook refreshKey={refreshKey} book={book}/></Section>
     {book === TOP_PICKS_BOOK && <TopPicksEodBook/>}
-    <p className="ad-muted ad-fine">Not shown on purpose: CAGR, Sharpe, drawdown and other risk ratios. The paper record is too short for them to mean anything, so they are not computed.</p>
+    <p className="ad-muted ad-fine">Not shown on purpose: CAGR, Sharpe and other risk ratios. The paper record is too short for them to mean anything, so they are not computed. Max drawdown above is the closed-trade equity-curve drawdown only.</p>
   </div>;
 }

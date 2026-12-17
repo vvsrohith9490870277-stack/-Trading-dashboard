@@ -1,7 +1,8 @@
 import {useState} from 'react';
 import LedgerBrowser from './LedgerBrowser';
 import {Link, stockHref} from './router';
-import {paiseToInr} from './data';
+import {paiseToInr, useAllPages} from './data';
+import {openRisk} from './ledger-stats';
 import {TOP_PICKS_BOOK, bookFromSearch, withBook} from './book';
 import {fmt, inr, istTime, pct, signedInr, strategyName, STRATEGY_HUES, ticker, tone} from './format';
 import {Blank, Loading, Meter, Section, Tag, Tile} from './ui';
@@ -29,6 +30,7 @@ function SleeveBoard({live}) {
 }
 
 export default function PaperDesk({overview, refreshKey}) {
+  const positionsRead = useAllPages({view: 'positions'}, refreshKey);
   const live = overview.data;
   const [ledgerView, setLedgerView] = useState('positions');
   const openLedger = v => { setLedgerView(v); document.getElementById('ad-ledger')?.scrollIntoView?.({behavior: 'smooth', block: 'start'}); };
@@ -37,18 +39,23 @@ export default function PaperDesk({overview, refreshKey}) {
   const book = bookFromSearch(window.location.search);
   const subsetNa = book === TOP_PICKS_BOOK && !c;
   const net = paiseToInr(c?.headline_net_pnl_paise);
+  // No live.positions fallback (capped at 20, no exit_plan): a failed or
+  // pending positions read shows Unavailable / Loading…, never ₹0 risk.
+  const positionsState = positionsRead.error ? 'Unavailable' : !positionsRead.data ? 'Loading…' : null;
+  const risk = openRisk(positionsRead.data?.rows ?? []);
   return <div className="ad-screen">
     <div className="ad-hero">
       <div><span className="ad-eyebrow">Paper desk · {live.day} IST</span><h1>What the engine is holding right now</h1>
         <p>Orders are placed only by the scheduled paper engine. This desk is read-only — there is no order ticket and no broker connection.</p></div>
-      <div className="ad-hero-figure"><span>Capped-ledger net P&amp;L</span><strong className={`ad-${tone(net)}`}>{signedInr(net)}</strong>
+      <div className="ad-hero-figure"><span>Capped-ledger net P&amp;L</span><strong className={`ad-${tone(net)}`}>{subsetNa ? 'N/A' : signedInr(net)}</strong>
         <small>{subsetNa ? 'Not applicable to filtered subset' : c?.capital_return_pct !== null && c?.capital_return_pct !== undefined ? `${pct(c.capital_return_pct, Math.abs(c.capital_return_pct) < 0.01 ? 4 : 2, true)} of ${inr(paiseToInr(c.master_capital_paise), 0)} paper capital` : c?.marks_missing ? 'Unavailable: some marks or fee rows are missing' : 'Unavailable'}</small></div>
     </div>
     <div className="ad-tiles">
-      <Tile label="Equity (capped book)" value={inr(paiseToInr(c?.equity_paise), 0)} hint={subsetNa ? 'Not applicable to filtered subset' : `Cash ${inr(paiseToInr(c?.cash_paise), 0)}`}/>
+      <Tile label="Equity (capped book)" value={subsetNa ? 'N/A' : inr(paiseToInr(c?.equity_paise), 0)} hint={subsetNa ? 'Not applicable to Top Picks (filtered subset)' : `Cash ${inr(paiseToInr(c?.cash_paise), 0)}`}/>
       <Tile label="Open positions" value={fmt(t.openPositions, 0)} hint={`${t.staleMarks ?? 0} stale · ${t.missingMarks ?? 0} missing marks`} tone={t.staleMarks ? 'warn' : 'flat'}/>
-      <Tile label="Unrealized" value={signedInr(t.unrealized)} tone={tone(t.unrealized)} hint="Gross, from last marks"/>
-      <Tile label="Realized" value={signedInr(t.realized)} tone={tone(t.realized)} hint={`${t.closedTrades} closed trades`}/>
+      <Tile label="Unrealized (gross)" value={signedInr(t.unrealized)} tone={tone(t.unrealized)} hint="Before charges, from last marks"/>
+      <Tile label="Realized (gross)" value={signedInr(t.realized)} tone={tone(t.realized)} hint={`${t.closedTrades} closed trades, before charges`}/>
+      <Tile label="Open risk to stop / rule level" value={positionsState ?? inr(risk.riskToStop)} tone={positionsState || risk.unpriced ? 'warn' : 'flat'} hint={positionsState ? 'Open-positions read ' + (positionsRead.error ? 'failed' : 'pending') : risk.positions === 0 ? 'No open positions' : `${risk.priced} of ${risk.positions} positions priced${risk.unpriced ? ` · ${risk.unpriced} without a downside stop level (${inr(risk.unpricedValue, 0)} deployed, not counted as 0)` : ''}${positionsRead.data && !positionsRead.data.complete ? ' · partial read' : ''}`}/>
       <Tile label="Today’s fills" value={fmt(t.todayFills, 0)} hint={`${t.filledOrders} fills all-time`}/>
       <Tile label="Pending signals" value={fmt(t.pendingSignals, 0)} hint={`${live.signalsToday ?? 0} detected today`}/>
     </div>

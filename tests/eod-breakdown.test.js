@@ -6,7 +6,7 @@ import {readFileSync,mkdtempSync,rmSync} from 'node:fs';import {tmpdir} from 'no
 import {createClient} from '@libsql/client';import {afterEach,beforeEach,describe,it,expect,vi} from 'vitest';
 import {readDashboard,parseOptions,resetCoverageCountsCache} from '../server/data.mjs';
 import {createHandler,resetDashboardCache,VIEW_TTL_MS} from '../api/dashboard.js';
-import {rankStrategies,rankStocks} from '../server/eod-breakdown.mjs';
+import {rankStrategies,rankStocks,readEodBreakdown} from '../server/eod-breakdown.mjs';
 
 const clients=[];
 afterEach(()=>{clients.splice(0).forEach(({db,dir})=>{db.close();rmSync(dir,{recursive:true,force:true});});vi.useRealTimers();});
@@ -344,5 +344,44 @@ describe('eod-breakdown cache and read budget',()=>{
   for(const seen of [seenA,seenO]){
    expect(seen.some(q=>/bhavcopy_series_archive|mark_observations|eod-breakdown/.test(q.sql))).toBe(false);
   }
+ });
+});
+
+describe('eod-breakdown JM-25 pagination',()=>{
+ it('test_eod_breakdown_reconciles_5000_fills_with_bounded_reads',async()=>{
+  const db=await fixture();
+  // 2500 closed Top Picks round trips = 5000 fills, all before baseline.
+  const fills=[],costs=[],picks=[];
+  for(let i=0;i<2500;i++){
+   const buy=2*i+1,sell=2*i+2,sid='sig-'+i;
+   fills.push(`(${buy},'paper_v2','${sid}',1,'AAA-EQ','BUY',1,100,'2026-12-08T09:20:00+05:30','2026-12-08T09:20:00+05:30','daily_entry',0,-100)`);
+   fills.push(`(${sell},'paper_v2','${sid}-sell',1,'AAA-EQ','SELL',1,110,'2026-12-09T09:20:00+05:30','2026-12-09T09:20:00+05:30','daily_exit',10,110)`);
+   for(const id of [buy,sell])costs.push(`('paper_v2',${id},'2026-12-09',1,'AAA-EQ','INE000000000','BUY',10000,'FIXTURE','{}',10,'2026-12-08T09:20:00+05:30',-10000,-10010)`);
+   const bar=new Date(Date.UTC(2026,11,7)-i*86400000).toISOString().slice(0,10);
+   picks.push(`('paper_v2','${bar}',1,1,'FINAL','TOP_PICK','AAA-EQ','${sid}',80,0,'{}',3,3,0,'[]',100,150,0,15000,'top_pick_v1','2026-12-07T16:00:00+05:30','2026-12-07T16:00:00+05:30')`);
+  }
+  const chunk=async(sql,rows)=>{for(let i=0;i<rows.length;i+=500)await db.executeMultiple(sql+rows.slice(i,i+500).join(',')+';');};
+  await chunk('INSERT INTO paper_fills(id,namespace,signal_id,strategy,symbol,side,qty,price,quote_at,filled_at,reason,realized_pnl,cashflow) VALUES',fills);
+  await chunk('INSERT INTO paper_fill_costs(namespace,fill_id,day,strategy,symbol,isin,side,turnover_paise,policy_version,components_json,total_paise,entry_at,gross_cashflow_paise,net_cashflow_paise) VALUES',costs);
+  await chunk('INSERT INTO paper_top_picks VALUES',picks);
+  await eod(db,'2026-12-10',report({observations:[],total:0,baselineDay:'2026-12-09'}));
+  await eod(db,'2026-12-11',report({observations:[],total:0}));
+  const seen=[];const r=await read(db,{view:'eod-breakdown',day:'2026-12-11',book:'top_picks'},seen);
+  expect(r.available).toBe(true);
+  // gross 2500*1000p - costs 5000*10p = 2450000p
+  expect(r.totals.net_total_paise).toBe(2450000);
+  expect(r.truncated).toBeFalsy();
+  expect(r.rows_read).toBeGreaterThan(5000);
+  expect(r.rows_read).toBeLessThanOrEqual(13000);
+  for(const q of seen)expect(q.sql).toMatch(/LIMIT \d+/i);
+ });
+ it('test_eod_breakdown_reports_cap_explicitly_if_hard_ceiling_hit',async()=>{
+  const db=await seedStandard(await fixture());
+  const select=execOf(db);
+  const r=await readEodBreakdown({book:'top_picks',eod_day:'2026-12-11',maxHistoryFills:2},select,now);
+  expect(r.available).toBe(false);
+  expect(r.code).toBe('HISTORY_TOO_LONG');
+  expect(r.truncated).toBe(true);
+  expect(r.ceiling).toBe(2);
  });
 });
