@@ -1,4 +1,4 @@
-import {ACTIVE_BOOK} from './books.mjs';
+import {ACTIVE_BOOK,ADAPTIVE_REGISTRY_LIMIT} from './books.mjs';
 import {cappedLedger,PUBLIC_LABELS} from './capped-ledger.mjs';
 import inputEvidence from '../automation/paper-trading/session_input_evidence.json' with {type:'json'};
 import inputPolicy from '../automation/paper-trading/session_input_policy.json' with {type:'json'};
@@ -69,18 +69,18 @@ export async function readAdaptiveSummary(select,ns=DEFAULT_NS){
   const logs=await select('SELECT seq AS seq_id,prev_hash,entry_hash,correlation_id,spawn_id,track AS tier,strategy,category,decision_type AS event_type,named_cause,execution_details_json AS payload_json,recorded_at AS created_at FROM adaptive_decision_logs WHERE namespace=? ORDER BY seq DESC LIMIT 100',[ns]);
   // JM-9: live shadow candidate rows (adaptive_v1 namespace, written by
   // live/candidate_shadow.py). Every query is explicitly bounded so this
-  // adds no read burn: latest date (1 row), that date's daily rows (<=9),
+  // adds no read burn: latest date (1 row), that date's daily rows (<= registry size, max 32),
   // distinct observed days (subquery capped at 366), and per-candidate
-  // closed-trade aggregates over a 400-day entry window (<=9 rows out).
+  // closed-trade aggregates over a 400-day entry window (<= registry size rows out).
   // Missing shadow tables are an honest 'not available yet' state, never
   // synthetic fallback data, and never fail the whole adaptive summary.
   let shadowCandidates=def.shadow_candidates;
   try{
    const latest=(await select("SELECT MAX(trade_date) AS latest FROM adaptive_candidate_daily WHERE namespace='adaptive_v1'",[]))[0]?.latest??null;
    if(latest){
-    const daily=await select("SELECT strategy,trade_date,equity_paise FROM adaptive_candidate_daily WHERE namespace='adaptive_v1' AND trade_date=? ORDER BY strategy LIMIT 9",[latest]);
+    const daily=await select(`SELECT strategy,trade_date,equity_paise FROM adaptive_candidate_daily WHERE namespace='adaptive_v1' AND trade_date=? ORDER BY strategy LIMIT ${ADAPTIVE_REGISTRY_LIMIT}`,[latest]);
     const days=(await select("SELECT COUNT(*) AS days FROM (SELECT trade_date FROM adaptive_candidate_daily WHERE namespace='adaptive_v1' GROUP BY trade_date LIMIT 366)",[]))[0]?.days??0;
-    const trades=await select("SELECT strategy,COUNT(*) AS closed_trades,SUM(CASE WHEN net_pnl_paise>0 THEN 1 ELSE 0 END) AS wins,COALESCE(SUM(net_pnl_paise),0) AS net_pnl_paise FROM adaptive_candidate_trades WHERE namespace='adaptive_v1' AND exit_date IS NOT NULL AND entry_date>=date(?,'-400 days') GROUP BY strategy ORDER BY strategy LIMIT 9",[latest]);
+    const trades=await select(`SELECT strategy,COUNT(*) AS closed_trades,SUM(CASE WHEN net_pnl_paise>0 THEN 1 ELSE 0 END) AS wins,COALESCE(SUM(net_pnl_paise),0) AS net_pnl_paise FROM adaptive_candidate_trades WHERE namespace='adaptive_v1' AND exit_date IS NOT NULL AND entry_date>=date(?,'-400 days') GROUP BY strategy ORDER BY strategy LIMIT ${ADAPTIVE_REGISTRY_LIMIT}`,[latest]);
     const byStrategy=new Map(trades.map(r=>[Number(r.strategy),r]));
     shadowCandidates={available:true,latest_trade_date:latest,days_observed:Number(days),candidates:daily.map(r=>{const t=byStrategy.get(Number(r.strategy));return {strategy:Number(r.strategy),trade_date:r.trade_date,equity_paise:safe(r.equity_paise),closed_trades:Number(t?.closed_trades??0),wins:Number(t?.wins??0),net_pnl_paise:safe(t?.net_pnl_paise??0)};})};
    }else shadowCandidates={available:true,latest_trade_date:null,days_observed:0,candidates:[]};

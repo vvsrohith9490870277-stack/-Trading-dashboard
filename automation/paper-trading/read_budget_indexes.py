@@ -19,6 +19,8 @@ yet (a fresh trial DB) or a database that is refusing reads/writes at
 the moment (Turso quota block) cannot stop the supervisor from booting.
 Building an index on an existing table reads that table once and
 writes one index row per table row; see docs/turso-read-budget.md.
+Indexes that must not be built yet live in GATE_G3_DEFERRED_INDEXES
+below (defined only, never ensured) until VVS opens Gate G3.
 """
 
 READ_BUDGET_INDEXES = (
@@ -74,6 +76,22 @@ READ_BUDGET_INDEXES = (
     ('daily_ohlcv_symbol_trade_date_idx',
      'CREATE INDEX IF NOT EXISTS daily_ohlcv_symbol_trade_date_idx'
      ' ON daily_ohlcv(symbol, trade_date)'),
+)
+
+
+# GATE_G3 deferred indexes (WP-52.5): DEFINED ONLY. These are NOT in
+# READ_BUDGET_INDEXES and ensure_read_indexes() must never create them:
+# building one reads and writes the whole table once, so creation waits
+# for VVS's Gate G3 decision (after the 1 Jan 2027 quota reset), applied
+# as its own reviewed step. Until then the dashboard queries that will
+# use them are correct without them, just not seek-priced.
+GATE_G3_DEFERRED_INDEXES = (
+    # exit-plan latest qualifier state per held (strategy, symbol)
+    # (server/exit-plan.mjs loadExitInputs): one
+    # ORDER BY bar_date DESC LIMIT 1 seek per pair on this index
+    # instead of the old correlated MAX(bar_date) scan (H1).
+    ('paper_qualifier_states_ns_strategy_symbol_bar_idx',
+     'CREATE INDEX IF NOT EXISTS paper_qualifier_states_ns_strategy_symbol_bar_idx ON paper_qualifier_states(namespace,strategy,symbol,bar_date)'),
 )
 
 

@@ -129,17 +129,30 @@ const IN = n => Array.from({length: n}, () => '?').join(',');
 async function tryRead(select, sql, args) { try { return {ok: true, rows: await select(sql, args)}; } catch (e) { if (missing(e)) return {ok: false, rows: []}; throw e; } }
 
 // Inputs for exitPlan for a set of positions: watermark bar, stored bars, latest scan snapshot.
+// WP-52.5 (H1): latest qualifier state per held (strategy,symbol) pair is
+// one ORDER BY bar_date DESC LIMIT 1 seek per pair inside a single
+// statement, never a correlated MAX(bar_date) over every qualifier row
+// of the held symbols. With the Gate-G3 index
+// paper_qualifier_states(namespace,strategy,symbol,bar_date) (defined in
+// read_budget_indexes.py, not yet created on a real DB) each seek reads
+// one index row; statement count is independent of qualifier rows.
+// Watermarks are likewise per-pair PK seeks. Semantics are unchanged:
+// the snapshot is still the latest bar_date row for that exact pair in
+// that namespace, and only held pairs are returned.
 export async function loadExitInputs(select, namespace, positions) {
-  const symbols = [...new Set(positions.map(p => p.symbol).filter(v => typeof v === 'string'))].slice(0, 200);
+  const pairs = [...new Map(positions
+    .filter(p => typeof p.symbol === 'string' && Number.isInteger(Number(p.strategy)))
+    .map(p => [key(p.strategy, p.symbol), [Number(p.strategy), p.symbol]])).values()].slice(0, 200);
+  const symbols = [...new Set(pairs.map(([, symbol]) => symbol))];
   const empty = {barsAvailable: false, bars: new Map(), watermarks: new Map(), snapshots: new Map()};
-  if (!symbols.length) return {...empty, barsAvailable: true};
+  if (!pairs.length) return {...empty, barsAvailable: true};
+  const pairsJson = JSON.stringify(pairs);
   const [wm, snaps] = await Promise.all([
-    tryRead(select, `SELECT strategy,symbol,bar_date FROM paper_watermarks WHERE namespace=? AND symbol IN (${IN(symbols.length)})`, [namespace, ...symbols]),
-    tryRead(select, `SELECT q.strategy,q.symbol,q.bar_date,q.scanned_at,q.checklist_json FROM paper_qualifier_states q WHERE q.namespace=? AND q.symbol IN (${IN(symbols.length)}) AND q.bar_date=(SELECT MAX(m.bar_date) FROM paper_qualifier_states m WHERE m.namespace=q.namespace AND m.strategy=q.strategy AND m.symbol=q.symbol)`, [namespace, ...symbols]),
+    tryRead(select, `SELECT w.strategy,w.symbol,w.bar_date FROM json_each(?) p CROSS JOIN paper_watermarks w ON w.namespace=? AND w.strategy=CAST(json_extract(p.value,'$[0]') AS INTEGER) AND w.symbol=json_extract(p.value,'$[1]') LIMIT ?`, [pairsJson, namespace, pairs.length]),
+    tryRead(select, `SELECT q.strategy,q.symbol,q.bar_date,q.scanned_at,q.checklist_json FROM json_each(?) p CROSS JOIN paper_qualifier_states q ON q.rowid=(SELECT m.rowid FROM paper_qualifier_states m WHERE m.namespace=? AND m.strategy=CAST(json_extract(p.value,'$[0]') AS INTEGER) AND m.symbol=json_extract(p.value,'$[1]') ORDER BY m.bar_date DESC LIMIT 1) LIMIT ?`, [pairsJson, namespace, pairs.length]),
   ]);
   const watermarks = new Map(wm.rows.map(r => [key(r.strategy, r.symbol), day(r.bar_date)]));
-  const held = new Set(positions.map(p => key(p.strategy, p.symbol)));
-  const snapshots = new Map(snaps.rows.filter(r => held.has(key(r.strategy, r.symbol))).map(r => [key(r.strategy, r.symbol), snapshotOf(r)]));
+  const snapshots = new Map(snaps.rows.map(r => [key(r.strategy, r.symbol), snapshotOf(r)]));
   const through = [...watermarks.values()].filter(Boolean).sort().at(-1);
   if (!through) return {...empty, barsAvailable: true, watermarks, snapshots};
   const from = new Date(Date.parse(through + 'T00:00:00Z') - 160 * 86400000).toISOString().slice(0, 10);

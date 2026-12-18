@@ -615,5 +615,269 @@ class BackfillRetryPassthrough(unittest.TestCase):
         self.assertNotIn('--retry-missing', calls[0])
 
 
+class RegimeHookInEod(unittest.TestCase):
+    """WP-52.4 (S3): eod() calls live/regime_daily.py (contract C1 CLI)
+    right after market_snapshot.refresh, fail-soft and reported. A
+    missing module (Junior Muse WP-52.6a not merged yet) reports
+    {"regime": "pending WP-52.6a"} and never fails the job.
+    simulation_status stays the LAST key of the final JSON."""
+
+    def _run_eod(self, regime_script=None, daily_status='BLOCKED_STALE_INPUT'):
+        import adaptive_runner as ar
+        import types
+        from unittest import mock
+        day = '2026-11-11'
+        order = []
+        with tempfile.TemporaryDirectory() as t:
+            reports = Path(t) / 'reports'
+            state = Path(t) / 'state'
+            order_file = Path(t) / 'order.txt'
+            regime_path = Path(t) / 'regime_daily.py'
+            if regime_script is not None:
+                regime_path.write_text(
+                    regime_script.replace('__ORDER_FILE__', str(order_file)))
+            old_state, old_env = ar.STATE, os.environ.get('ADAPTIVE_REPORT_DIR')
+            os.environ['ADAPTIVE_REPORT_DIR'] = str(reports)
+            ar.STATE = state
+            stub = types.ModuleType('market_snapshot')
+            def fake_refresh(ro):
+                with open(order_file, 'a') as fh:
+                    fh.write('snapshot\n')
+                return {'stubbed': True}
+            stub.refresh = fake_refresh
+            old_ms = sys.modules.get('market_snapshot')
+            sys.modules['market_snapshot'] = stub
+            old_runnable = ar.ag.assert_runnable
+            ar.ag.assert_runnable = lambda **kw: True
+            old_counts = ar.protected_counts
+            ar.protected_counts = lambda ro: {}
+            old_ns = ar.get_track_a_namespace
+            ar.get_track_a_namespace = lambda: 'paper_v1'
+            old_regime_path = getattr(ar, 'REGIME_DAILY_PATH', None)
+            ar.REGIME_DAILY_PATH = regime_path
+            calls = []
+            real_run = subprocess.run
+            def fake_run(argv, **kw):
+                calls.append(list(argv))
+                if 'adaptive_daily.py' in argv[1]:
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        stdout=json.dumps({'session_day': day,
+                                           'simulation_status': daily_status}) + '\n',
+                        stderr='')
+                return real_run(argv, **kw)
+            class FakeRO:
+                def query(self, sql, args=()):
+                    if 'paper_eod' in sql:
+                        return [{'report_json': json.dumps({'ledger_reconciled': True})}]
+                    return []
+                def many(self, qs):
+                    return [[{'n': 0}] for _ in qs]
+            try:
+                with mock.patch('subprocess.run', side_effect=fake_run):
+                    out = ar.eod(day, no_wait=True, ro=FakeRO())
+            finally:
+                ar.STATE = old_state
+                ar.ag.assert_runnable = old_runnable
+                ar.protected_counts = old_counts
+                ar.get_track_a_namespace = old_ns
+                if old_regime_path is None:
+                    if hasattr(ar, 'REGIME_DAILY_PATH'):
+                        del ar.REGIME_DAILY_PATH
+                else:
+                    ar.REGIME_DAILY_PATH = old_regime_path
+                if old_ms is None:
+                    sys.modules.pop('market_snapshot', None)
+                else:
+                    sys.modules['market_snapshot'] = old_ms
+                if old_env is None:
+                    os.environ.pop('ADAPTIVE_REPORT_DIR', None)
+                else:
+                    os.environ['ADAPTIVE_REPORT_DIR'] = old_env
+            if order_file.exists():
+                order = order_file.read_text().split()
+        return out, calls, order
+
+    def test_regime_hook_runs_after_snapshot_and_is_reported(self):
+        script = (
+            "import json, sys\n"
+            "open('__ORDER_FILE__', 'a').write('regime\\n')\n"
+            "open('__ORDER_FILE__' + '.argv', 'w').write(json.dumps(sys.argv))\n"
+            "print(json.dumps({'status': 'ok', 'trade_date': '2026-11-11',"
+            " 'regime_raw': 'bull', 'regime': 'bull', 'inputs': {},"
+            " 'policy_version': 'fake-1'}))\n")
+        out, calls, order = self._run_eod(regime_script=script)
+        self.assertEqual(out['status'], 'OK')
+        self.assertEqual(order, ['snapshot', 'regime'])
+        self.assertEqual(out['regime']['status'], 'ok')
+        self.assertEqual(out['regime']['regime'], 'bull')
+        regime_calls = [c for c in calls if 'regime_daily.py' in c[1]]
+        self.assertEqual(len(regime_calls), 1)
+        argv = regime_calls[0]
+        self.assertIn('--market-sqlite', argv)
+        self.assertTrue(argv[argv.index('--market-sqlite') + 1]
+                        .endswith('market.sqlite'))
+        self.assertEqual(argv[argv.index('--date') + 1], '2026-11-11')
+        self.assertEqual(list(out)[-1], 'simulation_status')
+
+    def test_regime_hook_failure_never_fails_job(self):
+        script = ("import sys\n"
+                  "print('boom-regime', file=sys.stderr)\n"
+                  "sys.exit(3)\n")
+        out, calls, order = self._run_eod(regime_script=script)
+        self.assertEqual(out['status'], 'OK')
+        self.assertEqual(out['regime']['status'], 'failed')
+        self.assertEqual(out['regime']['exit_code'], 3)
+        self.assertIn('boom-regime', ' '.join(out['regime']['stderr_tail']))
+        self.assertEqual(list(out)[-1], 'simulation_status')
+
+    def test_regime_hook_missing_reports_pending(self):
+        out, calls, order = self._run_eod(regime_script=None)
+        self.assertEqual(out['status'], 'OK')
+        self.assertEqual(out['regime'], {'regime': 'pending WP-52.6a'})
+        self.assertEqual([c for c in calls if 'regime_daily.py' in c[1]], [])
+        self.assertEqual(list(out)[-1], 'simulation_status')
+
+    def test_main_final_json_simulation_status_last(self):
+        import adaptive_runner as ar
+        from unittest import mock
+        import contextlib
+        with tempfile.TemporaryDirectory() as t:
+            old_env = os.environ.get('ADAPTIVE_REPORT_DIR')
+            os.environ['ADAPTIVE_REPORT_DIR'] = t
+            buf = io.StringIO()
+            try:
+                with mock.patch.object(ar, 'assert_not_market_hours',
+                                       lambda phase: None), \
+                     mock.patch.object(ar, 'acquire_run_lock',
+                                       lambda: None), \
+                     mock.patch.object(
+                         ar, 'eod_catch_up',
+                         lambda *a, **k: {'phase': 'eod', 'status': 'OK',
+                                          'simulation_status': 'BLOCKED_X'}), \
+                     contextlib.redirect_stdout(buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        ar.main(['eod', '--catch-up', '--from', '2026-11-11',
+                                 '--session', '2026-11-11'])
+            finally:
+                if old_env is None:
+                    os.environ.pop('ADAPTIVE_REPORT_DIR', None)
+                else:
+                    os.environ['ADAPTIVE_REPORT_DIR'] = old_env
+            self.assertEqual(ctx.exception.code, 0)
+            out = json.loads(buf.getvalue())
+            self.assertIn('timings_seconds', out)
+            self.assertEqual(list(out)[-1], 'simulation_status')
+            self.assertEqual(out['simulation_status'], 'BLOCKED_X')
+
+
+class MarketSnapshotColdStart(unittest.TestCase):
+    """WP-52.4 (S3): market_snapshot.refresh reports a cold-start
+    counter (cumulative in the local snapshot DB) so evening read
+    waste from cold containers is measurable."""
+
+    DDL = {
+        'daily_ohlcv': 'CREATE TABLE daily_ohlcv(trade_date TEXT, symbol TEXT,'
+                       ' open REAL, high REAL, low REAL, close REAL,'
+                       ' volume INTEGER, turnover REAL, source TEXT,'
+                       ' loaded_at TEXT)',
+        'index_ohlcv': 'CREATE TABLE index_ohlcv(trade_date TEXT)',
+        'paper_corporate_actions':
+            'CREATE TABLE paper_corporate_actions(ex_date TEXT)',
+        'paper_price_bands': 'CREATE TABLE paper_price_bands(trade_date TEXT)',
+    }
+
+    def test_cold_start_counter_in_report(self):
+        import sqlite3
+        import market_snapshot as ms
+        class FakeRO:
+            def query(self, sql, args=()):
+                if 'sqlite_master' in sql:
+                    return [{'name': n, 'sql': s}
+                            for n, s in MarketSnapshotColdStart.DDL.items()]
+                return []
+        with tempfile.TemporaryDirectory() as t:
+            old_path = ms.DB_PATH
+            ms.DB_PATH = Path(t) / 'state' / 'market.sqlite'
+            try:
+                first = ms.refresh(FakeRO())
+                self.assertTrue(first['cold_start'])
+                self.assertEqual(first['cold_start_count'], 1)
+                # Still empty (nothing copied): cold again, counter grows.
+                second = ms.refresh(FakeRO())
+                self.assertTrue(second['cold_start'])
+                self.assertEqual(second['cold_start_count'], 2)
+                # Warm: a local daily row exists.
+                conn = sqlite3.connect(ms.DB_PATH)
+                conn.execute("INSERT INTO daily_ohlcv(trade_date, symbol)"
+                             " VALUES ('2026-12-16', 'TCS')")
+                conn.commit(); conn.close()
+                third = ms.refresh(FakeRO())
+                self.assertFalse(third['cold_start'])
+                self.assertEqual(third['cold_start_count'], 2)
+            finally:
+                ms.DB_PATH = old_path
+
+
+class RowsReadTelemetry(unittest.TestCase):
+    """WP-52.4 (S3): rows-read capture if the libsql client exposes it;
+    otherwise documented not-exposed + dashboard-delta method. The
+    capture helper must accept rowsRead / rows_read and reject junk."""
+
+    def test_turso_ro_rows_read_helper(self):
+        if not libsql_available():
+            self.skipTest('@libsql/client not resolvable on this machine')
+        js = (f"import('{HERE / 'turso_ro.mjs'}').then(m=>{{"
+              "console.log(JSON.stringify(["
+              "m.rowsReadOf({rowsRead: 42}),"
+              "m.rowsReadOf({rows_read: 7}),"
+              "m.rowsReadOf({rows: []}),"
+              "m.rowsReadOf(null),"
+              "m.rowsReadOf({rowsRead: 'x'}),"
+              "m.rowsReadOf({rowsRead: -1})]))})")
+        r = subprocess.run(['node', '-e', js], capture_output=True,
+                           text=True, cwd=HERE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout.strip()),
+                         [42, 7, None, None, None, None])
+
+    def test_rows_read_not_exposed_documented(self):
+        for rel in ('turso_ro.mjs',):
+            src = (HERE / rel).read_text()
+            self.assertIn('not exposed', src, rel)
+            self.assertIn('dashboard-delta', src, rel)
+        db_src = (HERE.parent / 'automation' / 'paper-trading'
+                  / 'db.mjs').read_text()
+        self.assertIn('not exposed', db_src)
+        self.assertIn('dashboard-delta', db_src)
+
+    def test_db_mjs_telemetry_stderr_opt_in(self):
+        # Local-file libsql only; stdout shape unchanged, telemetry on
+        # stderr only when TURSO_ROWS_READ_TELEMETRY=1.
+        root = HERE.parent / 'automation' / 'paper-trading'
+        if not (root / 'node_modules' / '@libsql' / 'client').exists():
+            self.skipTest('@libsql/client not installed in '
+                          'automation/paper-trading (npm ci)')
+        fd, name = tempfile.mkstemp(prefix='test_w52_telemetry_',
+                                    suffix='.sqlite',
+                                    dir=str(root / 'tests'))
+        os.close(fd)
+        try:
+            env = dict(os.environ, TURSO_ROWS_READ_TELEMETRY='1')
+            r = subprocess.run(
+                ['node', 'db.mjs'],
+                input=json.dumps({'action': 'query',
+                                  'sql': 'SELECT 1 AS ok', 'args': [],
+                                  'test_database': name}),
+                capture_output=True, text=True, cwd=root, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout), [{'ok': 1}])
+            telemetry = json.loads(r.stderr.strip().splitlines()[-1])
+            self.assertEqual(telemetry['rows_read_source'], 'not_exposed')
+            self.assertIsNone(telemetry['rows_read'])
+        finally:
+            os.unlink(name)
+
+
 if __name__ == '__main__':
     unittest.main()

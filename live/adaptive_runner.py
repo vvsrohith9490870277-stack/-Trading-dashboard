@@ -9,7 +9,7 @@
   shadow check can read the results.
 - backfill (P1, minimal UDiFF era): guarded NSE Bhavcopy fetch into the LOCAL archive; refuses before the 11 Nov EOD.
 """
-import argparse, fcntl, json, os, resource, subprocess, sys, time
+import argparse, fcntl, json, os, re, resource, subprocess, sys, time
 from contextlib import contextmanager
 from datetime import datetime, date, time as dt_time
 from pathlib import Path
@@ -54,15 +54,65 @@ def get_track_a_namespace():
     return apath.track_a_namespace(TRACK_A, CFG)
 
 
+def _has_namespace_column(sql):
+    """True only when the CREATE TABLE body defines a column named
+    exactly `namespace` (a substring test also matched namespace_x
+    and then the count query failed on a missing column)."""
+    body = re.search(r'\((.*)\)\s*(?:WITHOUT\s+ROWID|STRICT)?\s*;?\s*$',
+                     sql or '', re.IGNORECASE | re.DOTALL)
+    if not body:
+        return False
+    depth, parts, cur = 0, [], ''
+    for ch in body.group(1):
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+        if ch == ',' and depth == 0:
+            parts.append(cur); cur = ''
+        else:
+            cur += ch
+    parts.append(cur)
+    for part in parts:
+        token = part.strip().split(None, 1)[0].strip('"`[]') if part.strip() else ''
+        if token.lower() == 'namespace':
+            return True
+    return False
+
+
 def protected_counts(ro):
+    """Protected-namespace row counts (WP-52.4 read waste): ONE
+    GROUP BY per namespace table, restricted to the protected
+    namespaces -- no whole-table totals and no counts at all for
+    tables without a namespace column. Every protected namespace is
+    present for every namespace table (0 when it has no rows), so
+    the guard still trips when a protected row appears from zero.
+    Statements: 1 discovery + 1 per namespace table."""
     tables = ro.query("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-    qs, keys = [], []
-    for t in tables:
-        qs.append((f'SELECT COUNT(*) AS n FROM "{t["name"]}"', ())); keys.append((t['name'], '*'))
-        if 'namespace' in (t['sql'] or ''):
-            for ns in CFG['protected_namespaces']:
-                qs.append((f'SELECT COUNT(*) AS n FROM "{t["name"]}" WHERE namespace=?', (ns,))); keys.append((t['name'], ns))
-    return {f'{n}|{ns}': r[0]['n'] for (n, ns), r in zip(keys, ro.many(qs))}
+    protected = list(CFG['protected_namespaces'])
+    namespace_tables = [t['name'] for t in tables
+                        if _has_namespace_column(t['sql'])]
+    counts = {f'{name}|{ns}': 0
+              for name in namespace_tables for ns in protected}
+    if not namespace_tables or not protected:
+        return counts
+    placeholders = ','.join('?' * len(protected))
+    qs = [(f'SELECT namespace, COUNT(*) AS n FROM "{name}" '
+           f'WHERE namespace IN ({placeholders}) GROUP BY namespace',
+           tuple(protected)) for name in namespace_tables]
+    for name, rows in zip(namespace_tables, ro.many(qs)):
+        for row in rows:
+            if row['namespace'] in protected:
+                counts[f"{name}|{row['namespace']}"] = row['n']
+    return counts
+
+
+def protected_changed(before, after):
+    """Guard comparison, unchanged semantics: any protected count
+    that moved (keys are table|namespace; whole-table totals are no
+    longer counted, so nothing is filtered out here)."""
+    return {k: (before[k], after.get(k)) for k in before
+            if before[k] != after.get(k)}
 
 
 
@@ -205,6 +255,192 @@ def shadow_step(day, daily_report=None):
             'strategies': {str(k): v.get('status') for k, v in (summary.get('results') or {}).items()}}
 
 
+# Contract C1 (Junior Muse WP-52.6a): live/regime_daily.py CLI
+#   python live/regime_daily.py --market-sqlite <path> --date YYYY-MM-DD
+# prints one JSON line {status, trade_date, regime_raw, regime,
+# inputs, policy_version}. Until that module merges, the hook reports
+# pending and the job runs exactly as before.
+REGIME_DAILY_PATH = HERE / 'regime_daily.py'
+
+
+def regime_step(day):
+    """Evening regime hook (WP-52.4): run regime_daily.py right after
+    the market snapshot refresh. Fail-soft and reported -- a missing
+    module, a non-zero exit, a timeout or non-JSON stdout is recorded
+    in the report and NEVER fails the adaptive_eod job."""
+    if not Path(REGIME_DAILY_PATH).exists():
+        return {'regime': 'pending WP-52.6a'}
+    def limits():
+        mb = int(AP['runner_memory_max_mb']) * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (mb, mb)); os.nice(10); apply_ionice_idle()
+    env = ag.scrubbed_env()
+    env['PYTHONPATH'] = os.pathsep.join([str(LIB), str(HERE)])
+    try:
+        p = subprocess.run([PY, str(REGIME_DAILY_PATH),
+                            '--market-sqlite', str(STATE / 'market.sqlite'),
+                            '--date', day],
+                           env=env, capture_output=True, text=True,
+                           preexec_fn=limits, timeout=600)
+    except Exception as e:  # noqa: BLE001 - fail-soft by contract
+        return {'status': 'failed', 'error_code': type(e).__name__}
+    if p.returncode:
+        return {'status': 'failed', 'exit_code': p.returncode,
+                'stderr_tail': p.stderr.strip().splitlines()[-5:]}
+    try:
+        summary = json.loads(p.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {'status': 'failed', 'exit_code': p.returncode,
+                'reason': 'regime_stdout_not_json'}
+    if not isinstance(summary, dict):
+        return {'status': 'failed', 'exit_code': p.returncode,
+                'reason': 'regime_stdout_not_json'}
+    return summary
+
+
+
+# WP-52.9a evening steps (contracts C5/C6): after the C101-C109 shadow
+# child, the A-pack child (only if a 201-208 entry is live_shadow --
+# never in W52), then the Adaptive Top Picks publisher and the
+# dashboard_daily_summary writer. Each step is fail-soft and reported
+# in the flat final JSON; none can fail adaptive_eod, and
+# simulation_status stays the last key (JM-8). Publisher/summary
+# writes are Gate G1: env ADAPTIVE_GATE_G1_LIVE must be exactly "1"
+# (VVS opens the gate) or the step is SKIPPED and writes nothing.
+def fail_soft_step(name, fn, day):
+    """Run one evening step; failure is reported, never raised."""
+    try:
+        out = fn(day)
+        return out if isinstance(out, dict) else {'status': 'ok'}
+    except Exception as e:  # noqa: BLE001 - fail-soft by contract
+        return {'status': 'failed', 'step': name,
+                'error_code': type(e).__name__}
+
+
+def pack_step(day, registry=None, runner_fn=None):
+    """A-pack child (C5): started ONLY if a 201-208 registry entry is
+    live_shadow. All are replay_only in W52, so it never starts."""
+    import adaptive_top_picks as atp
+    ids = atp.live_shadow_pack_ids(registry)
+    if not ids:
+        return {'status': 'SKIPPED', 'reason': 'a_pack_replay_only_w52',
+                'started': []}
+    if runner_fn is not None:
+        runner_fn(ids)
+        return {'status': 'OK', 'started': ids}
+    def limits():
+        mb = int(AP['runner_memory_max_mb']) * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (mb, mb)); os.nice(10)
+        apply_ionice_idle()
+    p = subprocess.run(
+        [PY, str(HERE / 'candidate_shadow.py'),
+         '--db', str(HERE.parent / CFG['adaptive_db']),
+         '--session', day,
+         '--market-sqlite', str(STATE / 'market.sqlite'),
+         '--strategies', ','.join(str(i) for i in ids), '--turso'],
+        env=shadow_child_env(), capture_output=True, text=True,
+        preexec_fn=limits)
+    if p.returncode:
+        return {'status': 'FAILED', 'exit_code': p.returncode,
+                'started': ids,
+                'stderr_tail': p.stderr.strip().splitlines()[-5:]}
+    return {'status': 'OK', 'started': ids}
+
+
+def _gate_g1_open():
+    return os.environ.get('ADAPTIVE_GATE_G1_LIVE') == '1'
+
+
+def top_picks_step(day, publisher_fn=None):
+    """Adaptive Top Picks publisher (C6), fail-soft, Gate G1."""
+    if publisher_fn is None and not _gate_g1_open():
+        return {'status': 'SKIPPED', 'reason': 'gate_g1_closed'}
+    return fail_soft_step(
+        'adaptive_top_picks',
+        publisher_fn or _publish_top_picks_live, day)
+
+
+def _publish_top_picks_live(day):
+    """Gate-G1 live publisher: rank from the refreshed market snapshot
+    and write adaptive_top_picks via the Turso write client."""
+    import adaptive_top_picks as atp
+    from turso_write import TursoWrite
+    signals, frames = _top_pick_inputs(day)
+    built = atp.build_picks(signals, frames, day,
+                            adv_floor_inr=_adv_floor())
+    return atp.publish_picks(TursoWrite(), built['rows'], day)
+
+
+def _adv_floor():
+    try:
+        import capital as cap
+        return cap.POLICY['adv_floor_inr']
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _top_pick_inputs(day):
+    """New entry signals per live-shadow strategy from market.sqlite.
+
+    Bounded: symbols with a bar on `day`, frames capped at `day`.
+    Candidate entry conditions come from adaptive_candidates (the
+    same evaluator the shadow child uses); strength is left to the
+    signal dict when the evaluator provides none."""
+    import sqlite3
+    import pandas as pd
+    import adaptive_candidates as ac
+    import adaptive_top_picks as atp
+    path = STATE / 'market.sqlite'
+    conn = sqlite3.connect(str(path))
+    try:
+        bars = pd.read_sql(
+            'SELECT symbol,trade_date,open,high,low,close,volume '
+            'FROM daily_ohlcv WHERE trade_date<=? ORDER BY symbol,'
+            'trade_date', conn, params=(day,))
+    finally:
+        conn.close()
+    frames, signals = {}, {}
+    universe = bars
+    for symbol, frame in bars.groupby('symbol'):
+        frame = frame.reset_index(drop=True)
+        if str(frame['trade_date'].iloc[-1]) != str(day):
+            continue
+        frames[symbol] = frame
+    for sid in range(101, 110):
+        if atp.REGISTRY[sid]['status'] != 'live_shadow':
+            continue
+        picked = []
+        for symbol, frame in frames.items():
+            try:
+                out = ac.candidate_signals(sid, frame, universe=universe)
+            except Exception:  # noqa: BLE001 - one symbol never sinks it
+                continue
+            entry = out.get('entry_condition') if isinstance(out, dict) \
+                else getattr(out, 'entry_condition', None)
+            try:
+                fired = bool(entry.iloc[-1]) if entry is not None else False
+            except Exception:  # noqa: BLE001
+                fired = False
+            if fired:
+                picked.append({'symbol': symbol, 'strength': 0.0,
+                               'gate': {}})
+        if picked:
+            signals[sid] = picked
+    return signals, frames
+
+
+def summary_step(day, writer_fn=None):
+    """dashboard_daily_summary writer (S5 module), fail-soft, G1."""
+    if writer_fn is None and not _gate_g1_open():
+        return {'status': 'SKIPPED', 'reason': 'gate_g1_closed'}
+    def run(d):
+        if writer_fn is not None:
+            return writer_fn(d)
+        import adaptive_summary
+        from turso_write import TursoWrite
+        return adaptive_summary.write_summary(TursoWrite(), d)
+    return fail_soft_step('adaptive_summary', run, day)
+
+
 def eod_run_status(returncode, protected_changed=None, shadow=None):
     """Sidecar eod status: adaptive_daily exit code AND shadow step.
 
@@ -230,6 +466,7 @@ def eod(day, no_wait=False, ro=None):
     rep = wait_for_eod(ro, day, no_wait)
     if rep is None:
         out['status'] = 'SKIPPED_TRACK_A_EOD_NOT_RECONCILED_BY_DEADLINE'
+        out['simulation_status'] = None  # JM-8: last key, always present
         return out
     eod_path = STATE / f'track_a_eod-{day}.json'
     STATE.mkdir(parents=True, exist_ok=True)
@@ -250,6 +487,10 @@ def eod(day, no_wait=False, ro=None):
     timings = {}
     with _timed(timings, 'snapshot'):
         out['snapshot'] = market_snapshot.refresh(ro)
+    # WP-52.4 regime hook: right after the snapshot refresh (fresh
+    # market.sqlite), fail-soft and reported, never fails the job.
+    with _timed(timings, 'regime'):
+        out['regime'] = regime_step(day)
     with _timed(timings, 'protected_counts_before'):
         before = protected_counts(ro)
     def limits():
@@ -271,13 +512,22 @@ def eod(day, no_wait=False, ro=None):
         out['daily'] = json.loads(p.stdout.strip().splitlines()[-1])
     with _timed(timings, 'shadow'):
         out['shadow'] = shadow_step(day, out.get('daily'))
+    # WP-52.9a: A-pack (never in W52), picks publisher, summary --
+    # each fail-soft and reported flat; simulation_status stays last.
+    with _timed(timings, 'a_pack'):
+        out['a_pack'] = fail_soft_step('a_pack', pack_step, day)
+    with _timed(timings, 'adaptive_top_picks'):
+        out['adaptive_top_picks'] = top_picks_step(day)
+    with _timed(timings, 'adaptive_summary'):
+        out['adaptive_summary'] = summary_step(day)
     with _timed(timings, 'protected_counts_after'):
         after = protected_counts(ro)
     out['timings_seconds'] = timings
-    changed = {k: (before[k], after.get(k)) for k in before if before[k] != after.get(k) and not k.endswith('|*')}
-    changed_total = {k: (before[k], after.get(k)) for k in before if before[k] != after.get(k) and k.endswith('|*')}
+    changed = protected_changed(before, after)
     out['protected_rows_changed'] = changed
-    out['all_table_totals_changed'] = changed_total
+    # Whole-table totals are no longer counted (WP-52.4); kept as an
+    # empty dict so the report shape does not break existing readers.
+    out['all_table_totals_changed'] = {}
     out['status'] = eod_run_status(p.returncode, changed, out.get('shadow'))
     # JM-8: hoist simulation_status to the top level, last in the
     # report. It used to live only nested under daily{}, and the
@@ -546,6 +796,11 @@ def main(argv=None):
         sys.exit(1)
     (rdir / f'runner-{a.phase}-FAILED.json').unlink(missing_ok=True)
     out.setdefault('timings_seconds', {})['total'] = total
+    # JM-8: simulation_status must be the LAST key of the final JSON
+    # (the supervisor parses the stdout tail). Adding timings above
+    # would otherwise push it out of last place on catch-up runs.
+    if 'simulation_status' in out:
+        out['simulation_status'] = out.pop('simulation_status')
     (rdir / f'runner-{a.phase}.json').write_text(json.dumps(out, indent=2, default=str))
     try:
         print(json.dumps(out, indent=1, default=str))

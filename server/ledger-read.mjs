@@ -134,6 +134,14 @@ async function costsFor(select,namespace,ids){
 }
 
 const page=(options,count,rows,extra={})=>({page:options.page,limit:options.limit,total:Number(count?.[0]?.total??0),rows,...extra});
+// WP-52.5 capped counts: ledger totals count at most LEDGER_COUNT_CAP
+// matching rows (same cap as runs/quotes in server/data.mjs), so a total
+// never scans an unbounded append-only table. totalCapped tells the UI
+// to show "N+" (LedgerBrowser already renders it); a capped total is
+// never presented as the exact total.
+export const LEDGER_COUNT_CAP=5000;
+const cappedCountSql=fromWhere=>`SELECT COUNT(*) AS total FROM (SELECT 1 FROM ${fromWhere} LIMIT ${LEDGER_COUNT_CAP})`;
+const cappedExtra=(count,extra={})=>({totalCapped:Number(count?.[0]?.total??0)>=LEDGER_COUNT_CAP,...extra});
 
 // Fills, enriched with the fee/cash-flow row of each fill when one exists.
 export async function enrichFills(select,namespace,rows){
@@ -152,8 +160,8 @@ export async function readLedgerView(options,select,day,publicRows){
   if(options.filteredBook){where+=' AND '+topPickTradeClause('s');args.push(ns);}
   let count,raw;
   try{[count,raw]=await Promise.all([
-   select(`SELECT COUNT(*) AS total FROM paper_fills s WHERE ${where}`,args),
-   select(`SELECT s.id,s.strategy,s.symbol,s.qty,s.price AS exit_price,s.filled_at AS closed_at,s.quote_at AS exit_quote_at,s.reason AS exit_reason,s.realized_pnl,b.id AS entry_fill_id,b.qty AS entry_qty,b.price AS entry_price,b.filled_at AS opened_at,b.reason AS entry_reason,b.signal_id AS entry_signal_id FROM paper_fills s LEFT JOIN paper_fills b ON b.namespace=s.namespace AND b.id=(SELECT b2.id FROM paper_fills b2 WHERE b2.namespace=s.namespace AND b2.strategy=s.strategy AND b2.symbol=s.symbol AND b2.side='BUY' AND b2.id<s.id ORDER BY b2.id DESC LIMIT 1) WHERE ${where} ORDER BY s.filled_at DESC,s.id DESC LIMIT ? OFFSET ?`,[...args,...lim])]);}catch(e){if(options.filteredBook&&missingTopPicks(e))return page(options,[{total:0}],[],{available:true,costsAvailable:true,stopEventsAvailable:true,pairing:'Each exit is paired with the latest earlier BUY fill of the same strategy and stock. Unmatched exits show no entry.'});throw e;}
+   select(cappedCountSql(`paper_fills s WHERE ${where}`),args),
+   select(`SELECT s.id,s.strategy,s.symbol,s.qty,s.price AS exit_price,s.filled_at AS closed_at,s.quote_at AS exit_quote_at,s.reason AS exit_reason,s.realized_pnl,b.id AS entry_fill_id,b.qty AS entry_qty,b.price AS entry_price,b.filled_at AS opened_at,b.reason AS entry_reason,b.signal_id AS entry_signal_id FROM paper_fills s LEFT JOIN paper_fills b ON b.namespace=s.namespace AND b.id=(SELECT b2.id FROM paper_fills b2 WHERE b2.namespace=s.namespace AND b2.strategy=s.strategy AND b2.symbol=s.symbol AND b2.side='BUY' AND b2.id<s.id ORDER BY b2.id DESC LIMIT 1) WHERE ${where} ORDER BY s.filled_at DESC,s.id DESC LIMIT ? OFFSET ?`,[...args,...lim])]);}catch(e){if(options.filteredBook&&missingTopPicks(e))return page(options,[{total:0}],[],{available:true,totalCapped:false,costsAvailable:true,stopEventsAvailable:true,pairing:'Each exit is paired with the latest earlier BUY fill of the same strategy and stock. Unmatched exits show no entry.'});throw e;}
   const [c,hits]=await Promise.all([costsFor(select,ns,raw.flatMap(r=>[r.id,r.entry_fill_id]).filter(v=>v!==null&&v!==undefined)),stopHits(select,ns,raw.filter(r=>STOP_EXIT_REASONS.includes(r.exit_reason)))]);
   const rows=publicRows(raw.map(r=>({...r,reason:r.exit_reason}))).map(r=>{
    const {reason,...rest}=r;const exitCost=c.map.get(Number(r.id))??null,entryCost=r.entry_fill_id===null||r.entry_fill_id===undefined?null:c.map.get(Number(r.entry_fill_id))??null;
@@ -166,7 +174,7 @@ export async function readLedgerView(options,select,day,publicRows){
     charges_paise:charges,net_pnl_paise:net,entry_costs:entryCost,exit_costs:exitCost,industry:industryOf(r.symbol),exit_plan:closedPlan(r,reason,hits),
     entry_reason:word(r.entry_reason,/^[A-Za-z0-9_:.+-]{1,120}$/),entry_signal_id:word(r.entry_signal_id,/^[A-Za-z0-9_:.+-]{1,120}$/),
     break_even:matched&&charges!==null?closedBreakEven(entry,qty,charges):null,net_pnl_pct:matched&&net!==null&&entry>0?net/(Math.round(entry*100)*qty)*100:null};});
-  return page(options,count,rows,{...(options.filteredBook?{available:true}:{}),costsAvailable:c.available,stopEventsAvailable:hits.available,pairing:'Each exit is paired with the latest earlier BUY fill of the same strategy and stock. Unmatched exits show no entry.'});
+  return page(options,count,rows,cappedExtra(count,{...(options.filteredBook?{available:true}:{}),costsAvailable:c.available,stopEventsAvailable:hits.available,pairing:'Each exit is paired with the latest earlier BUY fill of the same strategy and stock. Unmatched exits show no entry.'}));
  }
  if(options.view==='costs'){
   // Transaction log with the running per-sleeve cash: sleeve capital + cumulative net cash flow.
@@ -175,31 +183,35 @@ export async function readLedgerView(options,select,day,publicRows){
   if(options.filteredBook)args.push(ns,ns,ns);
   let where='1=1';if(options.strategy!==null){where+=' AND t.strategy=?';args.push(options.strategy);}if(options.scope==='today'){where+=' AND t.day=?';args.push(day);}
   try{
-   const [count,raw]=await Promise.all([select(`SELECT COUNT(*) AS total FROM (${inner}) t WHERE ${where}`,args),select(`SELECT * FROM (${inner}) t WHERE ${where} ORDER BY t.fill_id DESC LIMIT ? OFFSET ?`,[...args,...lim])]);
+   // Count directly on paper_fill_costs with the same filters (the
+   // LEFT JOIN to fills cannot multiply rows), capped, instead of
+   // counting over the window-function subquery.
+   const countFrom='paper_fill_costs c WHERE c.namespace=?'+(options.filteredBook?' AND c.fill_id IN (SELECT id FROM paper_fills WHERE namespace=? AND '+topPickFillClause('paper_fills')+')':'')+(options.strategy!==null?' AND c.strategy=?':'')+(options.scope==='today'?' AND c.day=?':'');
+   const [count,raw]=await Promise.all([select(cappedCountSql(countFrom),args),select(`SELECT * FROM (${inner}) t WHERE ${where} ORDER BY t.fill_id DESC LIMIT ? OFFSET ?`,[...args,...lim])]);
    const sleeve=Math.round(capital.sleeve_capital_inr*100);
    const rows=raw.map(r=>({fill_id:int(r.fill_id),day:r.day,strategy:int(r.strategy),symbol:r.symbol,side:r.side==='SELL'?'SELL':'BUY',qty:int(r.qty),price:num(r.price),filled_at:r.filled_at??null,turnover_paise:int(r.turnover_paise),charges_paise:int(r.total_paise),gross_cashflow_paise:int(r.gross_cashflow_paise),net_cashflow_paise:int(r.net_cashflow_paise),policy_version:word(r.policy_version),sleeve_cash_after_paise:int(r.running_net_paise)===null?null:sleeve+int(r.running_net_paise)}));
-   return page(options,count,rows,{available:true,sleeveCapitalPaise:sleeve,balanceNote:'Sleeve cash after each fill = sleeve capital + running net cash flow of that sleeve. Dividend or other cash credits are listed separately and are not folded into this running figure.'});
-  }catch(e){if(options.filteredBook&&missingTopPicks(e))return page(options,[{total:0}],[],{available:true,sleeveCapitalPaise:Math.round(capital.sleeve_capital_inr*100),balanceNote:'Sleeve cash after each fill = sleeve capital + running net cash flow of that sleeve. Dividend or other cash credits are listed separately and are not folded into this running figure.'});if(missingTable(e))return page(options,[{total:0}],[],{available:false,reason:'fee_ledger_unavailable'});throw e;}
+   return page(options,count,rows,cappedExtra(count,{available:true,sleeveCapitalPaise:sleeve,balanceNote:'Sleeve cash after each fill = sleeve capital + running net cash flow of that sleeve. Dividend or other cash credits are listed separately and are not folded into this running figure.'}));
+  }catch(e){if(options.filteredBook&&missingTopPicks(e))return page(options,[{total:0}],[],{available:true,totalCapped:false,sleeveCapitalPaise:Math.round(capital.sleeve_capital_inr*100),balanceNote:'Sleeve cash after each fill = sleeve capital + running net cash flow of that sleeve. Dividend or other cash credits are listed separately and are not folded into this running figure.'});if(missingTable(e))return page(options,[{total:0}],[],{available:false,totalCapped:false,reason:'fee_ledger_unavailable'});throw e;}
  }
  if(options.view==='credits'){
   const args=[ns];const where='namespace=?'+strat('strategy',args)+today('recorded_at',args);
   try{
-   const [count,raw]=await Promise.all([select(`SELECT COUNT(*) AS total FROM paper_cash_credits WHERE ${where}`,args),select(`SELECT strategy,symbol,ex_date,kind,amount_paise,recorded_at FROM paper_cash_credits WHERE ${where} ORDER BY recorded_at DESC,symbol LIMIT ? OFFSET ?`,[...args,...lim])]);
-   return page(options,count,raw.map(r=>({strategy:int(r.strategy),symbol:r.symbol,ex_date:r.ex_date,kind:word(r.kind,/^[a-z_]{1,40}$/)??'credit',amount_paise:int(r.amount_paise),recorded_at:r.recorded_at})),{available:true});
-  }catch(e){if(missingTable(e))return page(options,[{total:0}],[],{available:false,reason:'cash_credits_unavailable'});throw e;}
+   const [count,raw]=await Promise.all([select(cappedCountSql(`paper_cash_credits WHERE ${where}`),args),select(`SELECT strategy,symbol,ex_date,kind,amount_paise,recorded_at FROM paper_cash_credits WHERE ${where} ORDER BY recorded_at DESC,symbol LIMIT ? OFFSET ?`,[...args,...lim])]);
+   return page(options,count,raw.map(r=>({strategy:int(r.strategy),symbol:r.symbol,ex_date:r.ex_date,kind:word(r.kind,/^[a-z_]{1,40}$/)??'credit',amount_paise:int(r.amount_paise),recorded_at:r.recorded_at})),cappedExtra(count,{available:true}));
+  }catch(e){if(missingTable(e))return page(options,[{total:0}],[],{available:false,totalCapped:false,reason:'cash_credits_unavailable'});throw e;}
  }
  if(options.view==='dataaudit'){
   const args=[ns];const where='namespace=?'+today('observed_at',args);
-  const [count,raw]=await Promise.all([select(`SELECT COUNT(*) AS total FROM paper_data_audit WHERE ${where}`,args),select(`SELECT symbol,bar_date,reason,observed_at FROM paper_data_audit WHERE ${where} ORDER BY observed_at DESC,symbol,bar_date LIMIT ? OFFSET ?`,[...args,...lim])]);
-  return page(options,count,publicRows(raw),{available:true});
+  const [count,raw]=await Promise.all([select(cappedCountSql(`paper_data_audit WHERE ${where}`),args),select(`SELECT symbol,bar_date,reason,observed_at FROM paper_data_audit WHERE ${where} ORDER BY observed_at DESC,symbol,bar_date LIMIT ? OFFSET ?`,[...args,...lim])]);
+  return page(options,count,publicRows(raw),cappedExtra(count,{available:true}));
  }
  if(options.view==='events'){
   // Engine alerts: risk hits, blocked paper orders and WARN/ERROR/CRITICAL audit events.
   const args=[ns];const where="namespace=? AND (event_type IN ('risk_hit','paper_order_blocked') OR (event_type='paper_order_result' AND outcome='blocked') OR severity IN ('WARN','ERROR','CRITICAL'))"+strat('strategy',args)+today('source_at',args);
   try{
-   const [count,raw]=await Promise.all([select(`SELECT COUNT(*) AS total FROM paper_events WHERE ${where}`,args),select(`SELECT event_type,severity,outcome,strategy,symbol,bar_date,source_at,data_json FROM paper_events WHERE ${where} ORDER BY source_at DESC LIMIT ? OFFSET ?`,[...args,...lim])]);
-   return page(options,count,raw.map(r=>({event_type:word(r.event_type,/^[a-z_]{1,48}$/)??'event',severity:['INFO','WARN','ERROR','CRITICAL'].includes(r.severity)?r.severity:'INFO',outcome:word(r.outcome,/^[A-Za-z0-9_:]{1,80}$/)??'unclassified',strategy:int(r.strategy),symbol:r.symbol??null,bar_date:r.bar_date??null,source_at:r.source_at,...eventSummary(r.data_json)})),{available:true});
-  }catch(e){if(missingTable(e))return page(options,[{total:0}],[],{available:false,reason:'audit_events_unavailable'});throw e;}
+   const [count,raw]=await Promise.all([select(cappedCountSql(`paper_events WHERE ${where}`),args),select(`SELECT event_type,severity,outcome,strategy,symbol,bar_date,source_at,data_json FROM paper_events WHERE ${where} ORDER BY source_at DESC LIMIT ? OFFSET ?`,[...args,...lim])]);
+   return page(options,count,raw.map(r=>({event_type:word(r.event_type,/^[a-z_]{1,48}$/)??'event',severity:['INFO','WARN','ERROR','CRITICAL'].includes(r.severity)?r.severity:'INFO',outcome:word(r.outcome,/^[A-Za-z0-9_:]{1,80}$/)??'unclassified',strategy:int(r.strategy),symbol:r.symbol??null,bar_date:r.bar_date??null,source_at:r.source_at,...eventSummary(r.data_json)})),cappedExtra(count,{available:true}));
+  }catch(e){if(missingTable(e))return page(options,[{total:0}],[],{available:false,totalCapped:false,reason:'audit_events_unavailable'});throw e;}
  }
  if(options.view==='toppicks'){
   // One top pick per strategy per bar date, from paper_top_picks. Latest
@@ -528,3 +540,8 @@ export async function runHealth(select,namespace){
  }
  return {latestByKind:latest,lastAcceptedQuoteAt:quote[0]?.last_accepted_quote_at??null,quotedSymbols:Number(quote[0]?.quoted_symbols??0)};
 }
+
+// dashboard_daily_summary reader + Gate-G1 DDL live in
+// server/dashboard-summary.mjs (kept out of the read modules, which
+// must contain no write SQL); re-exported here for existing callers.
+export {DASHBOARD_DAILY_SUMMARY_DDL,SUMMARY_BACKED_VIEWS,ADAPTIVE_SUMMARY_VIEWS,readDailySummary,readSummaryOrLive} from './dashboard-summary.mjs';

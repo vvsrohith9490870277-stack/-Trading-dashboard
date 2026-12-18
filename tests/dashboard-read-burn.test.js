@@ -9,6 +9,7 @@ import {readFileSync,mkdtempSync,rmSync} from 'node:fs';import {tmpdir} from 'no
 import {createClient} from '@libsql/client';import {afterEach,beforeEach,describe,it,expect,vi} from 'vitest';
 import {readDashboard,parseOptions,resetCoverageCountsCache,COVERAGE_COUNTS_TTL_MS} from '../server/data.mjs';
 import {createHandler,resetDashboardCache,VIEW_TTL_MS} from '../api/dashboard.js';
+import {loadExitInputs} from '../server/exit-plan.mjs';
 
 const clients=[];afterEach(()=>{clients.splice(0).forEach(({db,dir})=>{db.close();rmSync(dir,{recursive:true,force:true});});vi.useRealTimers();});
 beforeEach(()=>{resetCoverageCountsCache();resetDashboardCache();});
@@ -123,5 +124,73 @@ describe('API cache absorbs routine reads of daily views',()=>{
   vi.setSystemTime(new Date('2026-11-14T05:00:21Z'));
   const second=res();await h(req({view:'quotes',page:'991'}),second);
   expect(reader).toHaveBeenCalledTimes(2);
+ });
+});
+
+describe('WP-52.5 H1 exit-plan qualifier latest-per-pair seeks',()=>{
+ const qual=(db,ns,bar,strategy,symbol,checklist)=>db.execute({sql:'INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) VALUES(?,?,?,?,1,?,\'{}\',?)',args:[ns,bar,strategy,symbol,JSON.stringify(checklist),bar+'T16:00:00+05:30']});
+ it('latest qualifier state per (strategy,symbol) is unchanged, without the correlated MAX',async()=>{
+  const db=await fixture();
+  await qual(db,'paper_v2','2026-11-10',2,'ACC-EQ',{observed_values:{supertrend:90,direction:-1}});
+  await qual(db,'paper_v2','2026-11-13',2,'ACC-EQ',{observed_values:{supertrend:95,direction:-1}});
+  await qual(db,'paper_v2','2026-11-14',3,'ACC-EQ',{observed_values:{rsi14:61,sma5:100,sma200:90}});
+  await qual(db,'paper_v2','2026-11-14',2,'OTHER-EQ',{observed_values:{supertrend:1,direction:-1}});
+  await qual(db,'paper_v1','2026-12-01',2,'ACC-EQ',{observed_values:{supertrend:999,direction:-1}});
+  await db.execute({sql:"INSERT INTO paper_watermarks(namespace,strategy,symbol,bar_date) VALUES('paper_v2',2,'ACC-EQ','2026-11-13'),('paper_v2',3,'ACC-EQ','2026-11-14')",args:[]});
+  const seen=[];const select=async(sql,args)=>{seen.push({sql,args});return (await db.execute({sql,args})).rows;};
+  const inputs=await loadExitInputs(select,'paper_v2',[{strategy:2,symbol:'ACC-EQ'}]);
+  expect(inputs.snapshots.size).toBe(1);
+  expect(inputs.snapshots.get('2|ACC-EQ')).toMatchObject({bar_date:'2026-11-13',values:{supertrend:95,direction:-1}});
+  expect(inputs.watermarks.size).toBe(1);
+  expect(inputs.watermarks.get('2|ACC-EQ')).toBe('2026-11-13');
+  const q=seen.filter(s=>/paper_qualifier_states/.test(s.sql));
+  expect(q).toHaveLength(1);
+  expect(q[0].sql).not.toMatch(/MAX\s*\(/i);
+  expect(q[0].sql).toMatch(/ORDER BY [a-z]\.bar_date DESC LIMIT 1/);
+ });
+ it('statement count per positions call is independent of qualifier rows',async()=>{
+  const counts=[];
+  for(const n of [10,5000]){
+   const db=await fixture();
+   await db.execute({sql:"INSERT INTO paper_positions(namespace,strategy,symbol,qty,entry_price,entry_at,high_water,mark_price,mark_at,updated_at) VALUES('paper_v2',2,'ACC-EQ',10,100,'2026-11-06T09:15:00+05:30',110,105,'2026-11-14T10:00:00+05:30','2026-11-14T10:00:00+05:30')",args:[]});
+   await db.execute({sql:"INSERT INTO paper_watermarks(namespace,strategy,symbol,bar_date) VALUES('paper_v2',2,'ACC-EQ','2026-11-13')",args:[]});
+   await db.execute({sql:`WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i+1<${n}) INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) SELECT 'paper_v2',date('2020-01-01','+'||i||' days'),2,'ACC-EQ',1,'{"observed_values":{"supertrend":95,"direction":-1}}','{}','2026-11-13T16:00:00+05:30' FROM seq`,args:[]});
+   const {seen,out}=await capture(db,{view:'positions'},new Date('2026-11-14T05:00:00Z'));
+   expect(out.rows).toHaveLength(1);
+   expect(out.rows[0].exit_plan.indicators.values.supertrend).toBe(95);
+   const q=seen.filter(s=>/paper_qualifier_states/.test(s.sql));
+   expect(q).toHaveLength(1);
+   expect(q[0].sql).not.toMatch(/MAX\s*\(/i);
+   counts.push(seen.length);
+  }
+  expect(counts[1]).toBe(counts[0]);
+ });
+ it('EXPLAIN uses the Gate-G3 qualifier index on a 79k-row fixture; index is defined only, never ensured',async()=>{
+  const py=readFileSync(process.cwd()+'/automation/paper-trading/read_budget_indexes.py','utf8');
+  const m=py.match(/CREATE INDEX IF NOT EXISTS (paper_qualifier_states\w+) ON paper_qualifier_states\(namespace,strategy,symbol,bar_date\)/);
+  expect(m,'qualifier index DDL defined in read_budget_indexes.py').toBeTruthy();
+  const indexName=m[1];
+  const gateAt=py.indexOf('GATE_G3');
+  expect(gateAt).toBeGreaterThan(0);
+  // Defined only: the name must not appear in the boot-time ensured list
+  // (everything before the deferred Gate-G3 section) nor in ensure itself.
+  expect(py.slice(0,gateAt)).not.toContain(indexName);
+  expect(py.slice(py.indexOf('def ensure_read_indexes'))).not.toContain(indexName);
+  const db=await fixture();
+  await db.execute({sql:`WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i+1<79000) INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) SELECT 'paper_v2',date('2020-01-01','+'||(i/3500)||' days'),1+((i/500)%7),'S'||(i%500)||'-EQ',1,'{}','{}','2026-11-13T16:00:00+05:30' FROM seq`,args:[]});
+  const n=(await db.execute({sql:'SELECT COUNT(*) AS n FROM paper_qualifier_states',args:[]})).rows[0].n;
+  expect(Number(n)).toBe(79000);
+  await db.execute({sql:m[0],args:[]}); // fixture only; never applied to a real DB in WP-52.5
+  await db.execute({sql:"INSERT INTO paper_watermarks(namespace,strategy,symbol,bar_date) VALUES('paper_v2',2,'S0-EQ','2026-11-13'),('paper_v2',3,'S1-EQ','2026-11-13')",args:[]});
+  const seen=[];const select=async(sql,args)=>{seen.push({sql,args});return (await db.execute({sql,args})).rows;};
+  const inputs=await loadExitInputs(select,'paper_v2',[{strategy:2,symbol:'S0-EQ'},{strategy:3,symbol:'S1-EQ'}]);
+  expect(inputs.snapshots.size).toBe(2);
+  for(const s of seen.filter(x=>/paper_qualifier_states|paper_watermarks/.test(x.sql))){
+   const plan=(await db.execute({sql:'EXPLAIN QUERY PLAN '+s.sql,args:s.args})).rows.map(r=>String(r.detail));
+   // Per-pair correlated seek is expected; a scan of the qualifier table is not.
+   expect(plan.filter(l=>/^SCAN (paper_qualifier_states|paper_watermarks|q|m|w)\b(?! USING)/.test(l)),s.sql+'\n'+plan.join('\n')).toEqual([]);
+   if(/paper_qualifier_states/.test(s.sql))expect(plan.join('\n')).toContain(`SEARCH m USING COVERING INDEX ${indexName} (namespace=? AND strategy=? AND symbol=?)`);
+   if(/paper_watermarks/.test(s.sql))expect(plan.join('\n')).toMatch(/SEARCH w USING INDEX \S+ \(namespace=\? AND strategy=\? AND symbol=\?\)/);
+  }
  });
 });
