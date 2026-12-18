@@ -34,6 +34,105 @@ export function useStatic(path) {
   return state;
 }
 
+
+// WP-52.5 request coalescing: identical concurrent dashboard requests
+// share one fetch instead of one per mounted component (Performance,
+// PaperDesk and LedgerBrowser mount the same trades/positions reads on
+// one screen). A page-1 read with a smaller limit may also share a
+// concurrent larger-limit read of the same view by slicing rows
+// (LedgerBrowser limit=25 sharing Performance/PaperDesk limit=100);
+// the reverse never shares, page>1 never shares, and a manual refresh
+// never shares a routine read. Subscribers are refcounted: unmounting
+// one does not abort the shared fetch for the others, and when the
+// last subscriber leaves the fetch is aborted and forgotten, so a
+// pending request can never stick and block the next mount/refresh.
+const inFlightDashboard = new Map();
+const SHAREABLE_LIMIT_VIEWS = new Set(['trades', 'fills', 'positions', 'signals', 'costs', 'credits', 'events', 'dataaudit', 'runs', 'quotes']);
+export function clearDashboardInFlight() {
+  for (const entry of inFlightDashboard.values()) entry.controller.abort();
+  inFlightDashboard.clear();
+}
+function canonicalDashboardParams(url) {
+  const params = new URLSearchParams(url.split('?')[1] ?? '');
+  const view = params.get('view') ?? '';
+  params.delete('refresh');
+  if (params.get('scope') === 'all') params.delete('scope');
+  if (params.get('book') === ACTIVE_BOOK) params.delete('book');
+  if (!params.has('page')) params.set('page', '1');
+  if (!params.has('limit')) params.set('limit', view === 'insights' ? '200' : '25');
+  const entries = [...params.entries()].sort(([a], [b]) => a.localeCompare(b));
+  return {
+    view,
+    page: Number(params.get('page')),
+    limit: Number(params.get('limit')),
+    exact: entries.map(([k, v]) => `${k}=${v}`).join('&'),
+    withoutLimit: entries.filter(([k]) => k !== 'limit').map(([k, v]) => `${k}=${v}`).join('&'),
+  };
+}
+function abortError() { const e = new Error('The operation was aborted'); e.name = 'AbortError'; return e; }
+function subscribeDashboard(entry, signal, sliceLimit) {
+  entry.subscribers += 1;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const cleanup = () => signal?.removeEventListener?.('abort', onAbort);
+    const finish = (fn, value) => { if (done) return; done = true; cleanup(); fn(value); };
+    const onAbort = () => {
+      entry.subscribers -= 1;
+      if (entry.subscribers <= 0 && !entry.settled) {
+        entry.controller.abort();
+        if (inFlightDashboard.get(entry.key) === entry) inFlightDashboard.delete(entry.key);
+      }
+      finish(reject, abortError());
+    };
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener?.('abort', onAbort, {once: true});
+    entry.promise.then(
+      data => {
+        entry.subscribers -= 1;
+        const out = sliceLimit !== null && Array.isArray(data?.rows)
+          ? {...data, rows: data.rows.slice(0, sliceLimit), limit: sliceLimit}
+          : data;
+        finish(resolve, out);
+      },
+      error => { entry.subscribers -= 1; finish(reject, error); },
+    );
+  });
+}
+export function fetchDashboardJson(url, {manual = false, signal, fallback = 'This read is unavailable.'} = {}) {
+  if (signal?.aborted) return Promise.reject(abortError());
+  const canon = canonicalDashboardParams(url);
+  const key = `${manual ? 'manual' : 'routine'}|${canon.exact}`;
+  let entry = inFlightDashboard.get(key);
+  let sliceLimit = null;
+  if (!entry && SHAREABLE_LIMIT_VIEWS.has(canon.view) && canon.page === 1) {
+    // Smallest sufficient concurrent larger-limit page-1 read.
+    for (const candidate of inFlightDashboard.values()) {
+      if (candidate.manual !== manual || candidate.settled) continue;
+      if (candidate.canon.withoutLimit !== canon.withoutLimit) continue;
+      if (candidate.canon.page !== 1 || candidate.canon.limit <= canon.limit) continue;
+      if (!entry || candidate.canon.limit < entry.canon.limit) entry = candidate;
+    }
+    if (entry) sliceLimit = canon.limit;
+  }
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = (async () => {
+      const r = await fetch(url, manualFetchOptions(manual, {signal: controller.signal}));
+      const d = await r.json();
+      if (!r.ok || d.available === false) throw new Error(d.error?.message ?? d.message ?? fallback);
+      return d;
+    })();
+    entry = {key, manual, canon, controller, promise, subscribers: 0, settled: false};
+    inFlightDashboard.set(key, entry);
+    const forget = () => {
+      entry.settled = true;
+      if (inFlightDashboard.get(key) === entry) inFlightDashboard.delete(key);
+    };
+    promise.then(forget, forget);
+  }
+  return subscribeDashboard(entry, signal, sliceLimit);
+}
+
 // Generic /api/dashboard reader. `params` must only contain keys the API accepts.
 // Turso read budget (fix/dashboard-read-burn): mount and five-minute timer
 // loads never pass refresh=1/no-store, so the API's per-view cache and the
@@ -51,12 +150,7 @@ export function useDashboard(params, refreshKey = 0, enabled = true) {
     const c = new AbortController();
     // A new query (e.g. another ledger tab) must never show the previous query's rows.
     setState(s => (s.query === query ? {...s, loading: true, error: ''} : {query, data: null, error: '', loading: true}));
-    fetch('/api/dashboard?' + query + (manual ? '&refresh=1' : ''), manualFetchOptions(manual, {signal: c.signal}))
-      .then(async r => {
-        const d = await r.json();
-        if (!r.ok || d.available === false) throw new Error(d.error?.message ?? d.message ?? 'This read is unavailable.');
-        return d;
-      })
+    fetchDashboardJson('/api/dashboard?' + query + (manual ? '&refresh=1' : ''), {manual, signal: c.signal})
       .then(data => setState({query, data, error: '', loading: false}))
       .catch(e => { if (e.name !== 'AbortError') setState(s => ({query, data: s.query === query ? s.data : null, error: e.message, loading: false})); });
     return () => c.abort();
@@ -76,15 +170,14 @@ export async function fetchAllPages(params, signal, manual = false) {
   const rows = [];
   let total = 0, page = 1, meta = null;
   for (; page <= MAX_PAGES; page++) {
-    const r = await fetch('/api/dashboard?' + new URLSearchParams({...all, page: String(page), limit: '100'}), manualFetchOptions(manual, {signal}));
-    const d = await r.json();
-    if (!r.ok || d.available === false) throw new Error(d.error?.message ?? d.message ?? 'This read is unavailable.');
+    const d = await fetchDashboardJson('/api/dashboard?' + new URLSearchParams({...all, page: String(page), limit: '100'}), {manual, signal});
     meta ??= d;
     total = Number(d.total ?? 0);
     rows.push(...(d.rows ?? []));
     if (!d.rows?.length || rows.length >= total) break;
   }
-  return {rows, total, complete: rows.length >= total, meta};
+  // A capped total (WP-52.5) is a lower bound, never proof of completeness.
+  return {rows, total, complete: rows.length >= total && !meta?.totalCapped, meta};
 }
 
 export function useAllPages(params, refreshKey = 0, enabled = true) {
@@ -121,10 +214,8 @@ export async function fetchEodBreakdown({day, book, signal} = {}) {
   const params = new URLSearchParams({view: 'eod-breakdown'});
   if (day) params.set('day', day);
   if (book && book !== ACTIVE_BOOK) params.set('book', book);
-  const r = await fetch('/api/dashboard?' + params, {signal});
-  const d = await r.json();
-  if (!r.ok || d.available === false || d.error)
-    throw new Error(d.error?.message ?? d.message ?? 'This breakdown is unavailable.');
+  const d = await fetchDashboardJson('/api/dashboard?' + params, {signal, fallback: 'This breakdown is unavailable.'});
+  if (d.error) throw new Error(d.error?.message ?? d.message ?? 'This breakdown is unavailable.');
   eodBreakdownCache.set(key, {at: Date.now(), data: d});
   return d;
 }

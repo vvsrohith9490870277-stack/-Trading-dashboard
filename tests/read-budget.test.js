@@ -7,7 +7,8 @@
 import {readFileSync,mkdtempSync,rmSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path';
 import {createClient} from '@libsql/client';import {afterEach,describe,it,expect} from 'vitest';
 import {readDashboard,parseOptions,ROW_COUNT_CAP} from '../server/data.mjs';
-import {createHandler} from '../api/dashboard.js';
+import {createHandler,VIEW_TTL_MS,ttlForView} from '../api/dashboard.js';
+import {LEDGER_COUNT_CAP,DASHBOARD_DAILY_SUMMARY_DDL,SUMMARY_BACKED_VIEWS,readDailySummary,readSummaryOrLive} from '../server/ledger-read.mjs';
 
 const clients=[];afterEach(()=>clients.splice(0).forEach(({db,dir})=>{db.close();rmSync(dir,{recursive:true,force:true});}));
 async function fixture(){
@@ -84,5 +85,89 @@ describe('dashboard API lets the CDN absorb repeat reads',()=>{
   expect(bad.code).toBe(400);expect(bad.headers['Cache-Control']).toBe('no-store');
   const down=res();await createHandler(async()=>{throw new Error('boom');})({method:'GET',query:{view:'fills',page:'7'},headers:{'x-forwarded-for':'10.0.0.3'}},down);
   expect(down.code).toBe(503);expect(down.headers['Cache-Control']).toBe('no-store');
+ });
+});
+
+describe('WP-52.5 ledger capped counts',()=>{
+ async function seeded(){
+  const db=await fixture();
+  await db.execute({sql:"INSERT INTO paper_fills(namespace,signal_id,strategy,symbol,side,qty,price,quote_at,filled_at,reason,realized_pnl,cashflow) VALUES('paper_v2','buy1',1,'ABB-EQ','BUY',10,100,'2026-11-12T09:15:00Z','2026-11-12T09:15:00Z','daily_entry',0,-1000),('paper_v2','sell1',1,'ABB-EQ','SELL',10,110,'2026-11-13T09:15:00Z','2026-11-13T09:15:00Z','daily_exit',100,1100)",args:[]});
+  const fillId=(await db.execute({sql:"SELECT id FROM paper_fills WHERE signal_id='sell1'",args:[]})).rows[0].id;
+  await db.execute({sql:"INSERT INTO paper_fill_costs(namespace,fill_id,day,strategy,symbol,isin,side,turnover_paise,policy_version,components_json,total_paise,entry_at,gross_cashflow_paise,net_cashflow_paise) VALUES('paper_v2',?,'2026-11-13',1,'ABB-EQ','INE000A01001','SELL',110000,'v1','{}',500,'2026-11-12T09:15:00Z',110000,109500)",args:[fillId]});
+  await db.execute({sql:"INSERT INTO paper_cash_credits(namespace,strategy,symbol,ex_date,kind,amount_paise,recorded_at) VALUES('paper_v2',1,'ABB-EQ','2026-11-13','dividend',250,'2026-11-13T10:00:00Z')",args:[]});
+  await db.execute({sql:"INSERT INTO paper_data_audit(namespace,symbol,bar_date,reason,observed_at) VALUES('paper_v2','ABB-EQ','2026-11-13','excluded','2026-11-13T10:00:00Z')",args:[]});
+  await db.execute({sql:"INSERT INTO paper_events(namespace,event_id,run_id,session_day,source_at,recorded_at,event_type,severity,outcome,strategy,symbol,data_json) VALUES('paper_v2','e1','r1','2026-11-13','2026-11-13T10:00:00Z','2026-11-13T10:00:00Z','risk_hit','WARN','recorded',1,'ABB-EQ','{}')",args:[]});
+  return db;
+ }
+ it('trades/costs/credits/dataaudit/events totals are capped counts with totalCapped',async()=>{
+  expect(LEDGER_COUNT_CAP).toBe(5000);
+  const db=await seeded();
+  for(const view of ['trades','costs','credits','dataaudit','events']){
+   const {seen,out}=await capture(db,{view});
+   const count=seen.find(s=>/COUNT\(\*\) AS total/.test(s.sql));
+   expect(count,view).toBeTruthy();
+   expect(count.sql,view).toContain(`LIMIT ${LEDGER_COUNT_CAP}`);
+   expect(out.total,view).toBe(1);
+   expect(out.totalCapped,view).toBe(false);
+   expect(out.rows,view).toHaveLength(1);
+  }
+ });
+ it('a count past the cap reports the cap and totalCapped, never a full scan total',async()=>{
+  const db=await seeded();
+  await db.execute({sql:`WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i+1<${LEDGER_COUNT_CAP+5}) INSERT INTO paper_events(namespace,event_id,run_id,session_day,source_at,recorded_at,event_type,severity,outcome,strategy,symbol,data_json) SELECT 'paper_v2','bulk'||i,'r1','2026-11-13','2026-11-13T10:00:00Z','2026-11-13T10:00:00Z','risk_hit','WARN','recorded',1,'ABB-EQ','{}' FROM seq`,args:[]});
+  const {out}=await capture(db,{view:'events'});
+  expect(out.total).toBe(LEDGER_COUNT_CAP);
+  expect(out.totalCapped).toBe(true);
+  expect(out.rows).toHaveLength(25);
+ });
+});
+
+describe('WP-52.5 dashboard_daily_summary reader (Gate G1 DDL, code only)',()=>{
+ const selectOf=db=>async(sql,args)=>(await db.execute({sql,args})).rows;
+ it('DDL is IF NOT EXISTS with PK(book,view,trade_date) and is never executed by the reader',async()=>{
+  expect(DASHBOARD_DAILY_SUMMARY_DDL).toMatch(/^CREATE TABLE IF NOT EXISTS dashboard_daily_summary\(/);
+  for(const col of ['book','view','trade_date','payload_json','computed_at'])expect(DASHBOARD_DAILY_SUMMARY_DDL).toContain(col);
+  expect(DASHBOARD_DAILY_SUMMARY_DDL).toContain('PRIMARY KEY(book,view,trade_date)');
+  const db=await fixture(); // no summary table: reader must fall back, not create it
+  const seen=[];const select=async(sql,args)=>{seen.push(sql);return (await db.execute({sql,args})).rows;};
+  const out=await readSummaryOrLive(select,{book:'paper_v2',view:'analytics',tradeDate:'2026-12-16'},async()=>({live:1}));
+  expect(out).toMatchObject({source:'live',data:{live:1}});
+  expect(seen.every(sql=>/^SELECT\s/i.test(sql))).toBe(true);
+  const tables=(await db.execute({sql:"SELECT name FROM sqlite_master WHERE type='table' AND name='dashboard_daily_summary'",args:[]})).rows;
+  expect(tables).toEqual([]);
+ });
+ it('serves the stored payload by PK seek; missing or corrupt rows fall back to live',async()=>{
+  const db=await fixture();
+  await db.execute({sql:DASHBOARD_DAILY_SUMMARY_DDL,args:[]}); // fixture only, Gate G1 for real DB
+  await db.execute({sql:"INSERT INTO dashboard_daily_summary(book,view,trade_date,payload_json,computed_at) VALUES('paper_v2','analytics','2026-12-16','{\"total\":42}','2026-12-16T18:00:00+05:30'),('paper_v2','scan','2026-12-16','not-json','2026-12-16T18:00:00+05:30')",args:[]});
+  const seen=[];const select=async(sql,args)=>{seen.push({sql,args});return (await db.execute({sql,args})).rows;};
+  let liveCalls=0;const live=async()=>{liveCalls++;return {live:liveCalls};};
+  const hit=await readSummaryOrLive(select,{book:'paper_v2',view:'analytics',tradeDate:'2026-12-16'},live);
+  expect(hit).toMatchObject({source:'summary',book:'paper_v2',view:'analytics',trade_date:'2026-12-16',computed_at:'2026-12-16T18:00:00+05:30',data:{total:42}});
+  expect(liveCalls).toBe(0);
+  expect(seen).toHaveLength(1);
+  const plan=(await db.execute({sql:'EXPLAIN QUERY PLAN '+seen[0].sql,args:seen[0].args})).rows.map(r=>String(r.detail));
+  expect(plan.join('\n')).toMatch(/SEARCH dashboard_daily_summary USING (COVERING )?INDEX/);
+  expect(await readDailySummary(selectOf(db),{book:'paper_v2',view:'analytics',tradeDate:'2026-12-15'})).toBeNull();
+  const miss=await readSummaryOrLive(selectOf(db),{book:'paper_v2',view:'analytics',tradeDate:'2026-12-15'},live);
+  expect(miss).toMatchObject({source:'live',data:{live:1}});
+  const corrupt=await readSummaryOrLive(selectOf(db),{book:'paper_v2',view:'scan',tradeDate:'2026-12-16'},live);
+  expect(corrupt).toMatchObject({source:'live',data:{live:2}});
+  await expect(readDailySummary(selectOf(db),{book:'paper_v2;DROP',view:'analytics',tradeDate:'2026-12-16'})).rejects.toThrow('BAD_REQUEST');
+  await expect(readDailySummary(selectOf(db),{book:'paper_v2',view:'analytics',tradeDate:'16-12-2026'})).rejects.toThrow('BAD_REQUEST');
+ });
+ it('summary-backed views carry 10-minute TTL entries; live paper views keep 20 s',()=>{
+  for(const view of ['analytics','scan','toppicks-performance','results-2week','eod-breakdown','regime','adaptive-toppicks']){
+   expect(SUMMARY_BACKED_VIEWS,view).toContain(view);
+   expect(ttlForView(view,'paper_v2'),view).toBe(600000);
+  }
+  expect(VIEW_TTL_MS.regime).toBe(600000);
+  expect(VIEW_TTL_MS['adaptive-toppicks']).toBe(600000);
+  // Adaptive book is EOD/summary written: its daily views may use the
+  // summary TTL, while the live paper book positions stay on 20 s.
+  expect(ttlForView('positions','adaptive')).toBe(600000);
+  expect(ttlForView('trades','adaptive')).toBe(600000);
+  expect(ttlForView('positions','paper_v2')).toBe(20000);
+  expect(ttlForView('overview','paper_v2')).toBe(20000);
  });
 });

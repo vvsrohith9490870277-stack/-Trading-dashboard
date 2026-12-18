@@ -1,0 +1,1 @@
+{"rows":[{"computed_at":"2026-12-17T12:00:00Z","inputs":{"close":25000},"policy_version":"regime_v1","regime":"bull","regime_raw":"bull","trade_date":"2026-12-17"},{"computed_at":"2026-12-16T12:00:00Z","inputs":{},"policy_version":"regime_v1","regime":"bull","regime_raw":"choppy","trade_date":"2026-12-16"}]}

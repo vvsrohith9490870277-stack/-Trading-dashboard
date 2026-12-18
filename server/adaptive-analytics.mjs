@@ -1,0 +1,234 @@
+// WP-52.7a Adaptive analytics API (contract C4): book=adaptive returns
+// the same JSON shape as book=paper_v2 for every view used by
+// Performance / Strategy Compare / Paper desk, plus top-level
+// evidence: 'replay' | 'live_shadow' (query evidence=, default
+// live_shadow). The two evidence sources are NEVER summed: each read
+// filters exactly one stored mode ('shadow' for live_shadow, 'replay'
+// for replay) in namespace 'adaptive_v1' only. Views that need orders,
+// fills, quotes or engine runs are explicit N/A — the shadow book has
+// no orders, so nothing is invented for them. A1-A8 (201-208) are
+// replay_only in W52 and never started; their live_shadow rows simply
+// do not exist yet and read as empty, not zero-filled performance.
+// Every query is a namespace/PK seek with an explicit LIMIT; each view
+// runs at most 2 statements here (+1 summary probe in server/data.mjs).
+import {ADAPTIVE_BOOK, ADAPTIVE_NAMESPACE, ADAPTIVE_STRATEGY_IDS, ADAPTIVE_REGISTRY_LIMIT} from './books.mjs';
+import {PUBLIC_LABELS} from './capped-ledger.mjs';
+import instruments from './instruments.json' with {type: 'json'};
+
+export const NOT_APPLICABLE_REASON = 'N/A for Adaptive (shadow book has no orders)';
+export const ADAPTIVE_VIEWS = Object.freeze(['overview', 'analytics', 'positions', 'trades']);
+export const ADAPTIVE_NA_VIEWS = Object.freeze([
+  'fills', 'signals', 'runs', 'quotes', 'history', 'history-batch', 'demo',
+  'scan', 'qualifiers', 'prefilter', 'insights', 'eod-breakdown',
+  'costs', 'credits', 'dataaudit', 'events',
+  'toppicks', 'toppicks-performance', 'results-2week',
+]);
+export const EVIDENCE_MODES = Object.freeze({live_shadow: 'shadow', replay: 'replay'});
+const NS = ADAPTIVE_NAMESPACE;
+const COUNT_CAP = 5000;
+// Per-strategy closed/open aggregates over the whole evidence window.
+// GROUP BY on the (namespace,strategy,symbol,entry_date) PK prefix.
+const TRADES_AGG = `SELECT strategy,SUM(CASE WHEN exit_date IS NOT NULL THEN 1 ELSE 0 END) AS closed_trades,SUM(CASE WHEN exit_date IS NOT NULL AND net_pnl_paise>0 THEN 1 ELSE 0 END) AS wins,COALESCE(SUM(CASE WHEN exit_date IS NOT NULL THEN net_pnl_paise ELSE 0 END),0) AS net_pnl_paise,SUM(CASE WHEN exit_date IS NULL THEN 1 ELSE 0 END) AS open_positions,AVG(CASE WHEN exit_date IS NOT NULL THEN julianday(exit_date)-julianday(entry_date) END) AS average_hold_days FROM adaptive_candidate_trades WHERE namespace=? AND mode=? GROUP BY strategy ORDER BY strategy LIMIT ${ADAPTIVE_REGISTRY_LIMIT}`;
+// Newest daily equity rows first (PK namespace seek), capped at a year
+// of book-level points after per-day aggregation in JS.
+const DAILY = `SELECT strategy,trade_date,equity_paise FROM adaptive_candidate_daily WHERE namespace=? AND mode=? ORDER BY trade_date DESC,strategy LIMIT 366`;
+const OPEN_WHERE = 'namespace=? AND mode=? AND exit_date IS NULL AND (? IS NULL OR strategy=?) AND (? IS NULL OR entry_date=?)';
+const CLOSED_WHERE = 'namespace=? AND mode=? AND exit_date IS NOT NULL AND (? IS NULL OR strategy=?) AND (? IS NULL OR exit_date=?)';
+export const ADAPTIVE_SQL = Object.freeze({
+  overviewTrades: TRADES_AGG,
+  overviewPositions: `SELECT strategy,symbol,qty,entry_price,entry_date FROM adaptive_candidate_trades WHERE ${OPEN_WHERE} ORDER BY strategy,symbol,entry_date LIMIT ? OFFSET ?`,
+  analyticsTrades: TRADES_AGG,
+  analyticsDaily: DAILY,
+  positionsCount: `SELECT COUNT(*) AS total FROM (SELECT 1 FROM adaptive_candidate_trades WHERE ${OPEN_WHERE} LIMIT ${COUNT_CAP})`,
+  positionsRows: `SELECT strategy,symbol,qty,entry_price,entry_date FROM adaptive_candidate_trades WHERE ${OPEN_WHERE} ORDER BY strategy,symbol,entry_date LIMIT ? OFFSET ?`,
+  tradesCount: `SELECT COUNT(*) AS total FROM (SELECT 1 FROM adaptive_candidate_trades WHERE ${CLOSED_WHERE} LIMIT ${COUNT_CAP})`,
+  tradesRows: `SELECT strategy,symbol,qty,entry_price,exit_price,entry_date,exit_date,net_pnl_paise FROM adaptive_candidate_trades WHERE ${CLOSED_WHERE} ORDER BY exit_date DESC,strategy,symbol LIMIT ? OFFSET ?`,
+});
+const num = v => { if (v === null || v === undefined || v === '') return null; const n = Number(v); return Number.isFinite(n) ? n : null; };
+const int = v => { const n = num(v); return n !== null && Number.isSafeInteger(n) ? n : null; };
+const missingTable = e => /no such (table|column)/i.test(String(e?.message ?? ''));
+async function safeSelect(select, sql, args) {
+  try { return await select(sql, args); }
+  catch (e) { if (missingTable(e)) return []; throw e; }
+}
+const base = (options, now, market) => ({
+  readAt: now.toISOString(), namespace: NS, book: ADAPTIVE_BOOK,
+  evidence: options.evidence ?? 'live_shadow', isArchive: false, market,
+});
+export function notApplicable(options, now, market) {
+  return {...base(options, now, market), view: options.view, not_applicable: true, reason: NOT_APPLICABLE_REASON};
+}
+function aggregates(rows) {
+  const byStrategy = new Map(rows.map(r => [int(r.strategy), r]));
+  const per = ADAPTIVE_STRATEGY_IDS.map(id => {
+    const r = byStrategy.get(id);
+    return {
+      strategy: id,
+      closed_trades: int(r?.closed_trades) ?? 0,
+      wins: int(r?.wins) ?? 0,
+      net_pnl_paise: int(r?.net_pnl_paise) ?? 0,
+      open_positions: int(r?.open_positions) ?? 0,
+      average_hold_days: num(r?.average_hold_days),
+    };
+  });
+  const totals = per.reduce((a, p) => ({
+    closed_trades: a.closed_trades + p.closed_trades,
+    wins: a.wins + p.wins,
+    net_pnl_paise: a.net_pnl_paise + p.net_pnl_paise,
+    open_positions: a.open_positions + p.open_positions,
+  }), {closed_trades: 0, wins: 0, net_pnl_paise: 0, open_positions: 0});
+  const hold = per.filter(p => p.average_hold_days !== null && p.closed_trades > 0);
+  const averageHoldDays = hold.length
+    ? hold.reduce((a, p) => a + p.average_hold_days * p.closed_trades, 0) / hold.reduce((a, p) => a + p.closed_trades, 0)
+    : null;
+  return {per, totals, averageHoldDays};
+}
+function dailyPoints(rows) {
+  const byDay = new Map();
+  for (const r of rows) {
+    const equity = int(r.equity_paise);
+    if (equity === null || typeof r.trade_date !== 'string') continue;
+    byDay.set(r.trade_date, (byDay.get(r.trade_date) ?? 0) + equity);
+  }
+  return [...byDay.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([day, equityPaise]) => ({day, equity_paise: equityPaise}));
+}
+async function readAggregates(select, mode) {
+  const [tradeRows, dailyRows] = await Promise.all([
+    safeSelect(select, TRADES_AGG, [NS, mode]),
+    safeSelect(select, DAILY, [NS, mode]),
+  ]);
+  return {...aggregates(tradeRows), daily: dailyPoints(dailyRows)};
+}
+const positionRow = r => ({
+  strategy: int(r.strategy), symbol: r.symbol, qty: int(r.qty),
+  entry_price: num(r.entry_price), entry_at: r.entry_date,
+  high_water: null, mark_price: null, mark_at: null, updated_at: null,
+  mark_age_seconds: null, mark_stale: true, mark_state: 'missing',
+  unrealized_pnl: null, unrealized_pct: null,
+  cost_basis: num(r.entry_price) !== null && int(r.qty) !== null ? num(r.entry_price) * int(r.qty) : null,
+  market_value: null, industry: instruments[r.symbol]?.industry ?? null,
+  pending_exit: null, pending_exit_since: null, exit_plan: null, entry_pause: null, entry_signal: null,
+});
+
+export async function readAdaptiveView(options, select, now, market, day) {
+  const evidence = options.evidence ?? 'live_shadow';
+  const mode = EVIDENCE_MODES[evidence];
+  if (!mode) throw new Error('BAD_REQUEST');
+  if (ADAPTIVE_NA_VIEWS.includes(options.view)) return notApplicable(options, now, market);
+  const head = base(options, now, market);
+  if (options.view === 'overview') {
+    const [tradeRows, openRows] = await Promise.all([
+      safeSelect(select, TRADES_AGG, [NS, mode]),
+      safeSelect(select, ADAPTIVE_SQL.overviewPositions, [NS, mode, null, null, null, null, 20, 0]),
+    ]);
+    const {per, totals, averageHoldDays} = aggregates(tradeRows);
+    // Daily equity history lives in the analytics view; overview stays
+    // within its statement budget and never invents a snapshot.
+    const history = [];
+    return {
+      ...head, day, cappedLedger: null, publicLabels: PUBLIC_LABELS,
+      totals: {
+        filledOrders: 0, closedTrades: totals.closed_trades, todayFills: 0,
+        openPositions: totals.open_positions, realized: totals.net_pnl_paise / 100,
+        unrealized: totals.open_positions ? null : 0,
+        total: totals.open_positions ? null : totals.net_pnl_paise / 100,
+        daily: null, staleMarks: totals.open_positions, missingMarks: totals.open_positions,
+        pendingSignals: 0,
+      },
+      closedStats: {
+        count: totals.closed_trades,
+        winRate: totals.closed_trades ? totals.wins / totals.closed_trades * 100 : null,
+        averageHoldDays, matchedClosures: totals.closed_trades,
+      },
+      signalsToday: 0, demoTrades: [], positions: openRows.map(positionRow),
+      performance: per.map(p => ({
+        strategy: p.strategy, closedTrades: p.closed_trades,
+        winRate: p.closed_trades ? p.wins / p.closed_trades * 100 : null,
+        realized: p.net_pnl_paise / 100, openPositions: p.open_positions,
+      })),
+      dailyHistory: history, latestSnapshot: history.at(-1) ?? null,
+      recentFills: [], recentSignals: [], lastRuns: [], quoteAudit: [],
+      coverage: {watermarks: 0, excluded_bars: 0, pending_signals: 0, signals_today: 0},
+    };
+  }
+  if (options.view === 'analytics') {
+    const {per, totals, daily} = await readAggregates(select, mode);
+    const empty = () => ({gross_paise: 0, accrued_cost_paise: 0, open_entry_cost_paise: 0, missing_costs: 0, missing_marks: 0, stale_marks: 0, fills: 0, closed_trades: 0, wins: 0, open_positions: 0, gross_total_paise: 0, net_total_accrued_paise: 0, win_rate: null});
+    const finish = (g, p) => ({
+      ...g, gross_paise: p.net_pnl_paise, closed_trades: p.closed_trades, wins: p.wins,
+      open_positions: p.open_positions, missing_marks: p.open_positions, stale_marks: p.open_positions,
+      gross_total_paise: p.open_positions ? null : p.net_pnl_paise,
+      net_total_accrued_paise: p.open_positions ? null : p.net_pnl_paise,
+      win_rate: p.closed_trades ? p.wins / p.closed_trades * 100 : null,
+    });
+    const totalRow = finish(empty(), totals);
+    const components = ['brokerage', 'exchange', 'sebi', 'ipft', 'clearing', 'stt', 'stamp', 'gst', 'dp', 'dp_gst'];
+    return {
+      ...head, available: true, totals: totalRow,
+      strategies: per.map(p => ({strategy: p.strategy, ...finish(empty(), p)})),
+      cohorts: ['single', 'exactly_2', 'exactly_3', '4_plus', 'unavailable'].map(cohort => ({
+        cohort, ...(cohort === 'unavailable' ? totalRow : empty()),
+      })),
+      capped_master_ledger: null, adaptive: null, public_labels: PUBLIC_LABELS,
+      policy: null, policyCurrent: false,
+      // Shadow net P&L already embeds modelled charges; the split is not
+      // stored, so it is unavailable (null), never shown as zero charges.
+      charge_breakdown_paise: Object.fromEntries(components.map(k => [k, null])),
+      ledger_reconciled: false,
+      gross_realized_paise: totals.net_pnl_paise, net_realized_paise: totals.net_pnl_paise,
+      net_unrealized_accrued_paise: totals.open_positions ? null : 0,
+      estimated_exit_cost_paise: null, net_after_estimated_exit_paise: null,
+      eods: daily.map(d => ({
+        day: d.day, as_of: null, gross_total_paise: null, net_total_accrued_paise: null,
+        daily_gross_paise: null, daily_net_accrued_paise: null,
+        closing_valuation_complete: false, daily_baseline_known: false,
+        revaluation: false, mark_basis: null, official_close_status: null,
+        official_close_reason: null, daily_baseline_day: null, performance: null,
+        equity_paise: d.equity_paise,
+      })),
+      outages: [], weekly: null, calendarCurrent: true, sessionExpected: false,
+      heartbeatStale: false, health: null, funded_capital: null, demoExcluded: true,
+    };
+  }
+  if (options.view === 'positions' || options.view === 'trades') {
+    const isPositions = options.view === 'positions';
+    const strategy = options.strategy ?? null;
+    const scopeDay = options.scope === 'today' ? day : null;
+    const args = [NS, mode, strategy, strategy, scopeDay, scopeDay];
+    const [count, rows] = await Promise.all([
+      safeSelect(select, isPositions ? ADAPTIVE_SQL.positionsCount : ADAPTIVE_SQL.tradesCount, args),
+      safeSelect(select, isPositions ? ADAPTIVE_SQL.positionsRows : ADAPTIVE_SQL.tradesRows,
+        [...args, options.limit, (options.page - 1) * options.limit]),
+    ]);
+    const total = int(count[0]?.total) ?? 0;
+    const pageHead = {...head, view: options.view, page: options.page, limit: options.limit, total};
+    if (isPositions) {
+      return {...pageHead, pausesAvailable: false, rows: rows.map(positionRow)};
+    }
+    return {
+      ...pageHead, totalCapped: total >= COUNT_CAP, costsAvailable: false, stopEventsAvailable: false,
+      pairing: 'Shadow round trips are stored as one row per entry/exit pair; charges are embedded in net P&L and are not split out.',
+      rows: rows.map(r => {
+        const entry = num(r.entry_price), exit = num(r.exit_price), qty = int(r.qty);
+        const netPaise = int(r.net_pnl_paise);
+        const opened = Date.parse(r.entry_date), closed = Date.parse(r.exit_date);
+        return {
+          id: null, strategy: int(r.strategy), symbol: r.symbol, qty,
+          exit_price: exit, closed_at: r.exit_date, exit_quote_at: null, exit_reason: null,
+          realized_pnl: netPaise === null ? null : netPaise / 100,
+          entry_fill_id: null, entry_qty: qty, entry_price: entry, opened_at: r.entry_date,
+          entry_reason: null, entry_signal_id: null, entry_matched: entry !== null,
+          pnl_pct: entry > 0 && exit !== null ? (exit - entry) / entry * 100 : null,
+          hold_hours: Number.isFinite(opened) && Number.isFinite(closed) ? (closed - opened) / 3600000 : null,
+          charges_paise: null, net_pnl_paise: netPaise,
+          entry_costs: null, exit_costs: null,
+          industry: instruments[r.symbol]?.industry ?? null, exit_plan: null,
+          break_even: null,
+          net_pnl_pct: netPaise !== null && entry > 0 && qty ? netPaise / (Math.round(entry * 100) * qty) * 100 : null,
+        };
+      }),
+    };
+  }
+  throw new Error('BAD_REQUEST');
+}
