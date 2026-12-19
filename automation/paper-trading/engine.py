@@ -25,6 +25,7 @@ import support_agent as sa
 import reference_feeds as rf
 import exit_selftest as xst
 import db_helper as dbh
+import bar_snapshot as bsnap
 ROOT=Path(__file__).resolve().parent; LEGACY=Path('/workspace/sahil-fyers-turso')  # box default; render mode never reads it
 IST=ZoneInfo('Asia/Kolkata'); CFG=json.loads((ROOT/'config.json').read_text()); PY=sys.executable
 RULES=json.loads((ROOT/'strategy_rules.json').read_text());ISINS={r['db_symbol']:r['ISIN Code'] for r in csv.DictReader((ROOT/'universe.csv').open())}
@@ -801,7 +802,7 @@ def sync(db,api,target,symbols,max_requests=None,sleep=time.sleep,wait_budget=Fa
  """Fetch only symbols still missing the target bar. max_requests caps calls (morning fallback). Stops on the day/reserve budget or a Fyers rate limit.
  The uncapped evening job waits out the shared per-second/per-minute window (bounded by history_sync_max_budget_wait_seconds) instead of
  stopping after one minute's worth of requests, and defers a symbol on an isolated transport failure instead of aborting the whole sync."""
- cv={x['symbol']:x['dmax'] for x in db.query('SELECT symbol,MAX(trade_date) AS dmax FROM daily_ohlcv GROUP BY symbol')};n=0;invalid=[];pending_sync=[];requests=0;deferred=[];stopped=None
+ cv=hr.coverage_extremes(db,symbols,'MAX');n=0;invalid=[];pending_sync=[];requests=0;deferred=[];stopped=None
  empty_trading_days=[];fetched=0;fetched_trading_day=False
  waited=0.0;wait_cap=float(CFG.get('history_sync_max_budget_wait_seconds') or 0) if wait_budget and max_requests is None else 0.0;step=float(CFG.get('history_sync_budget_wait_step_seconds') or 5)
  transport=0;transport_max=int(CFG.get('history_sync_transport_failures_max') or 0);transport_failed=[]
@@ -918,6 +919,59 @@ def _chunk_frame(raw, chunk_syms):
   return raw
  keep = set(chunk_syms)
  return raw[raw['symbol'].isin(keep)]
+
+_READ_HISTORY_ORIG=read_history
+def _snapshot_reader(db):
+ """bar_snapshot row reader. Real path: the same tuples query
+ read_history runs, streamed straight into the snapshot without
+ building a DataFrame per sub-chunk (peak memory, WP-52.3 G-RAM).
+ When read_history is patched (tests), adapt its frame instead,
+ keeping rows for exactly the requested symbols so a mock returning
+ extra rows cannot leak other symbols into the snapshot."""
+ if read_history is _READ_HISTORY_ORIG:
+  def reader(chunk,target):
+   return db.query('SELECT symbol,trade_date,open,high,low,close,volume FROM daily_ohlcv WHERE symbol IN ('+','.join('?'*len(chunk))+') AND trade_date<=? ORDER BY symbol,trade_date',list(chunk)+[str(target)],tuples=True)['rows']
+  return reader
+ def reader(chunk,target):
+  frame=read_history(db,chunk,target)
+  if len(frame) and set(frame.symbol)-set(chunk):frame=frame[frame.symbol.isin(set(chunk))]
+  return frame[_HISTORY_COLS].itertuples(index=False,name=None)
+ return reader
+def _acquire_bar_snapshot(db,symbols,target,reuse_ok,directory=None,identity=None,now_ts=None):
+ """Fetch-once snapshot for this scan (WP-52.3), or None to fall
+ back to per-chunk read_history. Reuse (scan-finalise reusing the
+ 08:45 file) is allowed only when the caller proved this run wrote
+ no bars; bar_snapshot additionally checks key, age and a
+ target-date probe fingerprint. PAPER_BAR_SNAPSHOT=off disables."""
+ if os.environ.get('PAPER_BAR_SNAPSHOT')=='off':return None
+ if directory is None:directory=os.environ.get('PAPER_BAR_SNAPSHOT_DIR') or rm.state_path(ROOT,'bar-snapshots')
+ if identity is None:
+  identity=NS+'|'+str(getattr(db,'test_database',None) or 'turso')
+  if getattr(db,'test_database',None):
+   # A fixture file rebuilt at the same path is a different bar
+   # history; its size/mtime keep snapshots from crossing fixtures.
+   try:
+    st=Path(db.test_database).stat();identity+='|%d|%d'%(st.st_size,st.st_mtime_ns)
+   except OSError:pass
+ def probe():
+  r=db.query('SELECT COUNT(*) n,SUM(close) sc,SUM(volume) sv FROM daily_ohlcv WHERE trade_date=?',(str(target),))[0]
+  return (r['n'],r['sc'],r['sv'])
+ return bsnap.acquire(_snapshot_reader(db),probe,symbols,target,directory,identity,reuse_ok,now_ts=now_ts)
+def _snapshot_frame(snapshot,chunk_syms,target):
+ """One chunk's frame from the snapshot: same columns, order and
+ dtypes as read_history, so downstream bytes are identical."""
+ return pd.DataFrame(snapshot.read(chunk_syms,target),columns=_HISTORY_COLS)
+def _history_frame(db,holder,chunk_syms,target):
+ """Chunk history from the snapshot when present, else read_history.
+ A snapshot read error disables the snapshot for the rest of the
+ scan and falls back to read_history for this and later chunks
+ (fail closed to the existing path)."""
+ snapshot=holder[0]
+ if snapshot is not None:
+  try:return _snapshot_frame(snapshot,chunk_syms,target)
+  except Exception:
+   holder[0]=None
+ return read_history(db,chunk_syms,target)
 
 
 def _scan_chunk_symbols():
@@ -1101,6 +1155,15 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
   # Plan A6/A7 inputs (corporate actions, ASM/GSM, BE/BZ). Fail-soft: a feed outage is reported, never invented.
   try:reference_report=rf.refresh(sys.modules[__name__],db,reference_day(t))
   except Exception as ex:reference_report={'status':'failed','error':au.safe_error(ex)}
+ # Fetch-once (WP-52.3): read the bar history once into a local
+ # snapshot and serve both passes from it. Reuse of the 08:45 file
+ # by scan-finalise is allowed only when this run's sync+repair
+ # wrote no bars; any snapshot error falls back to per-chunk
+ # read_history exactly as before.
+ _bar_writes=int((sync_report or {}).get('candidate_candles') or 0)+int((repair_report or {}).get('accepted_missing_rows') or 0)+int((repair_report or {}).get('corrected_invalid_rows') or 0)
+ snapshot_holder=[_acquire_bar_snapshot(db,syms,target,reuse_ok=bool(do_sync and _bar_writes==0))]
+ # No log() here: in render mode log mirrors to stdout, and the
+ # scan stdout must stay a single parseable JSON line.
  # Two passes over the universe in RENDER_SCAN_CHUNK_SYMBOLS-sized
  # chunks (Task 1). Pass A builds the prefilter gates; pass B runs the
  # strategy loop. Only one chunk frame, the gates dict (one small dict
@@ -1121,7 +1184,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  audit_events=[];stm=[];data_audit_stm=[]
  for i in range(0,len(syms),chunk):
   chunk_syms=syms[i:i+chunk]
-  raw_c=read_history(db,chunk_syms,target)
+  raw_c=_history_frame(db,snapshot_holder,chunk_syms,target)
   raw_c=_chunk_frame(raw_c,chunk_syms)
   saw_rows=saw_rows or len(raw_c)>0
   raw_c,details_c,audit_c=si.filter_history(raw_c,benchmark)
@@ -1159,7 +1222,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
   audit_events.append(al.event(sys.modules[__name__],'strategy_decisions',outcome='not_evaluated',symbol=row['symbol'],bar_date=str(target),decisions=[{'strategy':i,'outcome':'not_evaluated','reason':'original_audit_exclusion'} for i in range(1,8)]))
   _stm_append(db,stm,('INSERT INTO paper_prefilter_states VALUES(?,?,?,?,?,?,?) ON CONFLICT(namespace,bar_date,symbol,policy_version) DO UPDATE SET status=excluded.status,metrics_json=excluded.metrics_json,observed_at=excluded.observed_at',(NS,str(target),row['symbol'],pf.POLICY['version'],'UNAVAILABLE',js(r),t.isoformat())))
  _flush_stm(db,stm)
- wm={(r['strategy'],r['symbol']):r['bar_date'] for r in db.query('SELECT * FROM paper_watermarks WHERE namespace=?',(NS,))};pos={(p['strategy'],p['symbol']):p for p in positions};pending_rows=db.query("SELECT * FROM paper_signals WHERE namespace=? AND status='pending'",(NS,));pending=set()
+ wm={(r['strategy'],r['symbol']):r['bar_date'] for r in existing};pos={(p['strategy'],p['symbol']):p for p in positions};pending_rows=db.query("SELECT * FROM paper_signals WHERE namespace=? AND status='pending'",(NS,));pending=set()
  for s in pending_rows:
   if not snapshot_only and s['side']=='BUY' and s['eligible_date']<=str(target):_stm_append(db,stm,("UPDATE paper_signals SET status='expired' WHERE namespace=? AND id=?",(NS,s['id'])))
   else:pending.add((s['strategy'],s['symbol'],s['side']))
@@ -1199,7 +1262,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  strategy_audit={};qual=[];created=0;shadow_created=0;funnel={str(i):{'current_symbols':0,'individual_pass_counts':{},'sequential_pass_counts':{},'qualified':0} for i in range(1,8)}
  for i in range(0,len(syms),chunk):
   chunk_syms=syms[i:i+chunk]
-  raw_c=read_history(db,chunk_syms,target)
+  raw_c=_history_frame(db,snapshot_holder,chunk_syms,target)
   raw_c=_chunk_frame(raw_c,chunk_syms)
   raw_c,details_c,_audit_c=si.filter_history(raw_c,benchmark)
   valid_c=_valid_history_mask(raw_c)
@@ -1399,7 +1462,9 @@ def scan_finalise(db,api):
  """WP-3/JM-2 09:10 finalise: bounded repair sync + scan (which stamps
  FINAL at/after the 09:10 policy time), then record exactly which
  symbols are still missing and whether all 7 strategies are FINAL.
- Returns a small dict so the supervisor's stdout tail always parses.
+ The scan reuses the 08:45 bar snapshot when its sync+repair
+ wrote no bars (WP-52.3). Returns a small dict so the
+ supervisor's stdout tail always parses.
  Status 'partial' (not ok) when symbols are missing or any strategy is
  not FINAL, so the job is never recorded done on incomplete data."""
  report=scan(db,api,do_sync=True)

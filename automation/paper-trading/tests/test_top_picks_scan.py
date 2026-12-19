@@ -179,6 +179,43 @@ class TopPickScanTests(unittest.TestCase):
         self.assertEqual(row['limit_inr_used'], 15000.0)
         self.assertEqual(row['shares_at_limit'], 150)
 
+    def test_scan_reads_history_once_for_top_picks(self):
+        # WP-52.3: pass A, pass B and the top-pick ranking all serve
+        # from the fetch-once snapshot, so read_history runs once
+        # (the snapshot build for this small universe), not once per
+        # chunk per pass. Picks are unchanged.
+        import os
+        import tempfile
+        self.watermark(1, 'AAA-EQ', '2026-11-08')
+        self.watermark(1, 'BBB-EQ', '2026-11-08')
+        frame = frame_for(['AAA-EQ', 'BBB-EQ'], end='2026-11-09')
+        calls = {'n': 0}
+
+        def counting_read(db, symbols, target):
+            calls['n'] += 1
+            return frame
+
+        with tempfile.TemporaryDirectory() as snap_dir, \
+                patch.dict(os.environ,
+                           {'PAPER_BAR_SNAPSHOT_DIR': snap_dir}), \
+                patch.object(e, 'now', return_value=WED_0850), \
+                patch.object(e, 'universe',
+                             return_value=['AAA-EQ', 'BBB-EQ']), \
+                patch.object(e, 'read_history', side_effect=counting_read), \
+                patch.object(e.pf, 'benchmark',
+                             return_value=bench('2026-11-09')), \
+                patch.object(e.pf, 'evaluate', side_effect=make_gate()), \
+                patch.object(e, 'indicator', side_effect=make_indicator(
+                    1, entry_symbols={'AAA-EQ'})):
+            r = e.scan(self.db, None)
+        self.assertEqual(calls['n'], 1)
+        self.assertEqual(r['signals_queued'], 1)
+        rows = self.pick_rows('2026-11-09')
+        # Complete scan stamps FINAL for all 7 strategies; only
+        # strategy 1 has a pick.
+        self.assertEqual([row['symbol'] for row in rows if row['symbol']],
+                         ['AAA-EQ'])
+
     def test_rerun_adds_late_signal_and_reranks_while_provisional(self):
         # Run 1 (08:50 Tue): AAA has the Monday bar; DDD/EEE/FFF do not,
         # and 3 of 4 symbols missing is a majority, so watermarks do not
