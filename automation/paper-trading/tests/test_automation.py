@@ -151,10 +151,11 @@ class AutomationTests(unittest.TestCase):
  def test_partial_week_unavailable(self):
   e.now=lambda:T.replace(day=11,hour=16);a.eod(e,self.db);self.assertFalse(a.weekly(e,self.db)['complete'])
  def test_unknown_calendar_and_policy_expiry_fail_closed(self):
-  # I13: review warnings start 15 Dec 2026 (16 days before 31 Dec).
-  e.now=lambda:datetime(2026,12,14,10,tzinfo=e.IST);h=a.health(e,self.db);self.assertFalse(h['calendar_review_warning']);self.assertFalse(h['policy_review_warning'])
-  e.now=lambda:datetime(2026,12,15,10,tzinfo=e.IST);h=a.health(e,self.db);self.assertTrue(h['calendar_review_warning']);self.assertTrue(h['policy_review_warning'])
-  e.now=lambda:datetime(2027,1,4,10,tzinfo=e.IST);self.assertFalse(a.ensure_monitor(e,self.db)['started']);self.assertFalse(a.health(e,self.db)['calendar_verified']);self.assertTrue(a.health(e,self.db)['calendar_review_warning'])
+  # I13: review warnings start 15 Dec 2027 (16 days before 31 Dec 2027,
+  # after the WP-2 year-end renewal extended validity through 2027).
+  e.now=lambda:datetime(2027,12,14,10,tzinfo=e.IST);h=a.health(e,self.db);self.assertFalse(h['calendar_review_warning']);self.assertFalse(h['policy_review_warning'])
+  e.now=lambda:datetime(2027,12,15,10,tzinfo=e.IST);h=a.health(e,self.db);self.assertTrue(h['calendar_review_warning']);self.assertTrue(h['policy_review_warning'])
+  e.now=lambda:datetime(2028,1,4,10,tzinfo=e.IST);self.assertFalse(a.ensure_monitor(e,self.db)['started']);self.assertFalse(a.health(e,self.db)['calendar_verified']);self.assertTrue(a.health(e,self.db)['calendar_review_warning'])
  def test_test_namespace_data_does_not_mix_manual_demo(self):
   e.fill(self.db,self.signal(),self.quote(),T);self.assertEqual(len(self.db.positions()),1);self.assertEqual(a.finance(e,self.db)['gross_total_paise'],0);self.assertNotIn('paper_demo',Path(e.__file__).read_text()+Path(a.__file__).read_text())
  def test_manual_screen_does_not_advance_watermarks_or_queue(self):
