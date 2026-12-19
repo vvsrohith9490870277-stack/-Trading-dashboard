@@ -1,7 +1,7 @@
 {
   "version": "freeze_capital_v2",
   "effective_from": "2026-11-09",
-  "valid_through": "2026-12-31",
+  "valid_through": "2027-12-31",
   "currency": "INR",
   "master_capital_inr": 3500000,
   "sleeve_capital_inr": 500000,

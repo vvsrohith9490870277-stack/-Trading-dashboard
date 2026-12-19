@@ -9,6 +9,10 @@ import {DEMO_NAMESPACE,DEMO_SELECT} from './demo-read.mjs';
 import {createClient} from '@libsql/client/web';
 import {loadExitInputs,planFor,pauseStates,pauseFor,entryPlan,entryCosts,entrySignals,positionMoney} from './exit-plan.mjs';
 import {readLedgerView,runHealth,runSummary,enrichFills,industryOf,LEDGER_VIEWS,SIGNAL_STATUSES,RUN_KINDS,STRATEGY_VIEWS,topPickFillClause,topPickPositionClause,topPickSignalClause,topPickTradeClause,missingTopPicks} from './ledger-read.mjs';
+// Dashboard calendar derives from the engine config (single source:
+// holidays, special sessions, validity window incl. provisional 2027),
+// so it can never drift from automation/paper-trading/engine.py again.
+import calendar from '../automation/paper-trading/config.json' with {type:'json'};
 export const NAMESPACE=ACTIVE_BOOK;
 export const IST='Asia/Kolkata';
 export function istDay(value=new Date()){return new Intl.DateTimeFormat('en-CA',{timeZone:IST,year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(value));}
@@ -16,9 +20,9 @@ export function numeric(value){if(value===null||value===undefined||value==='')re
 export function ageSeconds(value,now=Date.now()){const d=Date.parse(value);return Number.isFinite(d)?(now-d)/1000:null;}
 export function marketState(now=new Date()){
  const day=istDay(now),time=new Intl.DateTimeFormat('en-GB',{timeZone:IST,hour:'2-digit',minute:'2-digit',hour12:false}).format(now),week=new Intl.DateTimeFormat('en-US',{timeZone:IST,weekday:'short'}).format(now);
- if(day<'2026-11-01'||day>'2026-12-31')return {open:false,label:'Calendar review required',calendarValidThrough:'2026-12-31'};
- const session=day==='2026-11-08'?['14:20','15:15']:['09:15','15:30'];const trading=day==='2026-11-08'||(!['Sat','Sun'].includes(week)&&!['2026-11-10','2026-11-24','2026-12-25'].includes(day));
- return {open:trading&&time>=session[0]&&time<session[1],label:trading&&time>=session[0]&&time<session[1]?'NSE session open':'NSE session closed',calendarValidThrough:'2026-12-31'};
+ if(day<calendar.calendar_valid_from||day>calendar.calendar_valid_through)return {open:false,label:'Calendar review required',calendarValidThrough:calendar.calendar_valid_through};
+ const special=calendar.special_sessions?.[day];const session=special??['09:15','15:30'];const trading=Boolean(special)||(!['Sat','Sun'].includes(week)&&!calendar.holidays.includes(day));
+ return {open:trading&&time>=session[0]&&time<session[1],label:trading&&time>=session[0]&&time<session[1]?'NSE session open':'NSE session closed',calendarValidThrough:calendar.calendar_valid_through};
 }
 export function positionView(row,now=Date.now()){
  const qty=numeric(row.qty),entry=numeric(row.entry_price),mark=numeric(row.mark_price),age=ageSeconds(row.mark_at,now);
