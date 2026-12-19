@@ -1,4 +1,10 @@
-"""WP-52.6a evening regime CLI (contract C1/C2). Local SQLite only.
+"""WP-52.6a evening regime CLI (contract C1/C2) + SM-2 Gate-G1 publish.
+
+The CLI itself stays local-SQLite only: adaptive_runner runs it in a
+scrubbed env (no gate flag, no credentials), then -- only when
+ADAPTIVE_GATE_G1_LIVE is exactly "1" in the runner process -- publishes
+the computed row to Turso via publish_regime() below, mirroring the
+top-picks/summary Gate-G1 publishers.
 
   python live/regime_daily.py --market-sqlite <path> --date YYYY-MM-DD [--dry-run]
 
@@ -10,13 +16,14 @@ Reads index_ohlcv (NIFTY50-INDEX) and daily_ohlcv breadth from the local
 market SQLite, using only bars on or before --date (no future bars).
 Without --dry-run it writes one row to market_regime_daily in that same
 local SQLite file (guarded CREATE TABLE IF NOT EXISTS, contract C2).
-It never touches Turso or any network; wiring the C2 write to the existing
-Turso write path is Grok/Senior Muse work after VVS approves Gate G1.
-Thresholds are provisional until VVS approves Gate G1.
+The CLI never touches Turso or any network. Thresholds are provisional
+until VVS approves Gate G1 (relayed claim; code stays env-gated off by
+default either way).
 """
 import argparse
 import json
 import math
+import os
 import sqlite3
 import statistics
 import sys
@@ -36,17 +43,85 @@ MARKET_REGIME_DDL = (
     'inputs_json TEXT, policy_version TEXT, computed_at TEXT)')
 
 
+# Column contract with server/regime-read.mjs REGIME_SQL (view=regime):
+# exactly these columns, in this order, no namespace column.
+REGIME_COLUMNS = ('trade_date', 'regime_raw', 'regime', 'inputs_json',
+                  'policy_version', 'computed_at')
+REGIME_UPSERT_SQL = (
+    'INSERT INTO market_regime_daily'
+    '(trade_date, regime_raw, regime, inputs_json, policy_version,'
+    ' computed_at) VALUES(?,?,?,?,?,?)'
+    ' ON CONFLICT(trade_date) DO UPDATE SET'
+    ' regime_raw=excluded.regime_raw, regime=excluded.regime,'
+    ' inputs_json=excluded.inputs_json,'
+    ' policy_version=excluded.policy_version,'
+    ' computed_at=excluded.computed_at')
+
+
+def gate_g1_open(env=None):
+    """Gate G1: open only when ADAPTIVE_GATE_G1_LIVE is exactly "1"
+    (no trimming, no truthy aliases -- same check as adaptive_runner)."""
+    src = os.environ if env is None else env
+    return src.get('ADAPTIVE_GATE_G1_LIVE') == '1'
+
+
+def _regime_values(row, computed_at=None):
+    """Validated REGIME_COLUMNS tuple for one computed row dict.
+
+    Accepts inputs as a dict (CLI summary) or a pre-encoded inputs_json
+    string. Raises ValueError on anything the reader would have to
+    guess at (bad date, unknown regime label, non-dict inputs)."""
+    if not isinstance(row, dict):
+        raise ValueError('regime_row_not_dict')
+    trade_date = row.get('trade_date')
+    datetime.strptime(str(trade_date), '%Y-%m-%d')  # raises if malformed
+    for key in ('regime_raw', 'regime'):
+        if row.get(key) not in mr.REGIMES:
+            raise ValueError(f'bad_{key}:{row.get(key)!r}')
+    if isinstance(row.get('inputs'), dict):
+        inputs_json = json.dumps(row['inputs'], sort_keys=True)
+    elif isinstance(row.get('inputs_json'), str):
+        json.loads(row['inputs_json'])  # must be readable JSON
+        inputs_json = row['inputs_json']
+    else:
+        raise ValueError('regime_inputs_missing')
+    policy_version = row.get('policy_version')
+    if policy_version is not None and not isinstance(policy_version, str):
+        raise ValueError('bad_policy_version')
+    stamp = computed_at or row.get('computed_at') or \
+        datetime.now(timezone.utc).isoformat()
+    return (str(trade_date), row['regime_raw'], row['regime'],
+            inputs_json, policy_version, str(stamp))
+
+
+def regime_statements(row, computed_at=None):
+    """Guarded DDL + one idempotent upsert (one row per trade_date)."""
+    return [(MARKET_REGIME_DDL, ()),
+            (REGIME_UPSERT_SQL, _regime_values(row, computed_at))]
+
+
+def publish_regime(db, row, computed_at=None):
+    """SM-2 Gate-G1 Turso write: create market_regime_daily if absent
+    and upsert the computed row, matching every column
+    server/regime-read.mjs selects. db needs batch(statements) (the
+    live/turso_write.py interface, or a local SQLite fake in tests).
+    Callers own the gate check and fail-soft handling; this raises on
+    a store error so the caller can record it. Never writes any
+    other table."""
+    db.batch(regime_statements(row, computed_at))
+    return {'status': 'ok', 'table': 'market_regime_daily',
+            'trade_date': str(row['trade_date']), 'written': 1}
+
+
 def write_regime_row(conn, row, computed_at=None):
-    """C2 write against an already-open local SQLite connection only."""
+    """C2 write against an already-open local SQLite connection only.
+    Returns the computed_at stamp used, so the Gate-G1 Turso row can
+    carry the identical stamp."""
+    values = _regime_values(row, computed_at)
     conn.execute(MARKET_REGIME_DDL)
-    conn.execute(
-        'INSERT OR REPLACE INTO market_regime_daily'
-        '(trade_date, regime_raw, regime, inputs_json, policy_version,'
-        ' computed_at) VALUES(?,?,?,?,?,?)',
-        (row['trade_date'], row['regime_raw'], row['regime'],
-         json.dumps(row['inputs'], sort_keys=True), row['policy_version'],
-         computed_at or datetime.now(timezone.utc).isoformat()))
+    conn.execute(REGIME_UPSERT_SQL, values)
     conn.commit()
+    return values[-1]
 
 
 def _sma(values, n):
@@ -172,7 +247,7 @@ def main(argv=None):
             row.update(status=status, regime_raw=raw, regime=regime,
                        inputs=inputs)
             if status == 'ok' and not args.dry_run:
-                write_regime_row(conn, row)
+                row['computed_at'] = write_regime_row(conn, row)
         finally:
             conn.close()
     except Exception as exc:  # one JSON line even on failure

@@ -263,7 +263,7 @@ def shadow_step(day, daily_report=None):
 REGIME_DAILY_PATH = HERE / 'regime_daily.py'
 
 
-def regime_step(day):
+def regime_step(day, publisher_fn=None):
     """Evening regime hook (WP-52.4): run regime_daily.py right after
     the market snapshot refresh. Fail-soft and reported -- a missing
     module, a non-zero exit, a timeout or non-JSON stdout is recorded
@@ -294,6 +294,13 @@ def regime_step(day):
     if not isinstance(summary, dict):
         return {'status': 'failed', 'exit_code': p.returncode,
                 'reason': 'regime_stdout_not_json'}
+    # SM-2: Gate-G1 Turso publish of the just-computed row, from the
+    # runner process (the CLI child runs scrubbed: no gate flag, no
+    # credentials). Fail-soft like the rest of this hook -- a store
+    # error is recorded under summary['turso'] and never fails
+    # adaptive_eod or Track A. The local SQLite write already landed.
+    summary['turso'] = regime_turso_step(summary,
+                                         publisher_fn=publisher_fn)
     return summary
 
 
@@ -348,6 +355,33 @@ def pack_step(day, registry=None, runner_fn=None):
 
 def _gate_g1_open():
     return os.environ.get('ADAPTIVE_GATE_G1_LIVE') == '1'
+
+
+def regime_turso_step(summary, publisher_fn=None):
+    """SM-2 market_regime_daily Turso publish, fail-soft, Gate G1.
+
+    Writes ONLY when the regime CLI computed ok AND
+    ADAPTIVE_GATE_G1_LIVE is exactly "1"; unset/"0"/anything else is
+    SKIPPED with zero store writes (the gate is checked even when a
+    publisher_fn is injected, unlike the older steps, so tests prove
+    the closed gate). A store error returns failed, never raises."""
+    if not isinstance(summary, dict) or summary.get('status') != 'ok':
+        return {'status': 'SKIPPED', 'reason': 'regime_not_ok'}
+    if not _gate_g1_open():
+        return {'status': 'SKIPPED', 'reason': 'gate_g1_closed'}
+    return fail_soft_step(
+        'regime_turso',
+        lambda _day: (publisher_fn or _publish_regime_live)(summary),
+        summary.get('trade_date'))
+
+
+def _publish_regime_live(summary):
+    """Gate-G1 live publisher: upsert the computed regime row into
+    market_regime_daily via the Turso write client (db.mjs reads its
+    credentials itself; this module never sees a token)."""
+    import regime_daily as rd
+    from turso_write import TursoWrite
+    return rd.publish_regime(TursoWrite(), summary)
 
 
 def top_picks_step(day, publisher_fn=None):
