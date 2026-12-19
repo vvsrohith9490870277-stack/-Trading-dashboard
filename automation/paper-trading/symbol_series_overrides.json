@@ -1,0 +1,22 @@
+{
+    "decision": "D12 Option A (VVS, 2026-12-17): exclude HINDWAREAP, map RAYMOND quote symbol to BE series, block new RAYMOND entries while in BE",
+    "excluded": [
+        {
+            "effective_from": "2026-12-11",
+            "reason": "suspended/delisted; successors unlisted, no mapping (SM-7)",
+            "symbol": "HINDWAREAP"
+        }
+    ],
+    "quote_symbol_overrides": [
+        {
+            "block_new_entries": true,
+            "effective_from": "2026-12-11",
+            "from_quote_symbol": "NSE:RAYMOND-EQ",
+            "reason": "moved to BE (trade-to-trade) series; existing position exits/valuation still allowed",
+            "series": "BE",
+            "symbol": "RAYMOND",
+            "to_quote_symbol": "NSE:RAYMOND-BE"
+        }
+    ],
+    "version": 1
+}
