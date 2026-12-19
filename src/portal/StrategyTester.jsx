@@ -2,14 +2,16 @@ import {useState} from 'react';
 import {FlaskConical, Lock} from 'lucide-react';
 import {Link, runIdFor, stockHref} from './router';
 import {useDashboard, useStatic} from './data';
-import {fmt, inr, pct, strategyName, STRATEGY_HUES, ticker, tone} from './format';
+import {fmt, inr, pct, strategyCode, strategyHue, strategyName, ticker, tone} from './format';
+import {ADAPTIVE_BOOK, bookFromSearch, strategiesFor} from './book';
 import {Blank, Callout, Loading, Section, SortTable, Tabs, Tag, Tile} from './ui';
 import {Columns, Funnel, MonthGrid} from './charts';
 
 function readParams() {
   const p = new URLSearchParams(window.location.search);
+  const ids = strategiesFor(bookFromSearch(window.location.search));
   const id = Number(p.get('strategy'));
-  return {id: Number.isInteger(id) && id >= 1 && id <= 7 ? id : 1, source: p.get('source') === 'scan' ? 'scan' : 'hist'};
+  return {id: ids.includes(id) ? id : ids[0], source: p.get('source') === 'scan' ? 'scan' : 'hist'};
 }
 
 function writeParams(next) {
@@ -85,8 +87,8 @@ function LiveScan({id, refreshKey}) {
       <Tag tone={s.prefilter?.ready ? 'good' : 'warn'}>{s.prefilter?.ready ? 'Pre-filter complete' : 'Pre-filter incomplete'}</Tag></div>
     {!s.prefilter?.ready && <Callout tone="warn">The market pre-filter for this bar is not complete, so qualified counts are held at zero rather than guessed.</Callout>}
     <div className="ad-tiles">
-      <Tile label="Screened" value={fmt(count?.screened, 0)}/>
-      <Tile label="Qualified" value={fmt(count?.qualified, 0)} tone={Number(count?.qualified) > 0 ? 'up' : 'flat'}/>
+      <Tile label="Screened" value={count ? fmt(count.screened, 0) : 'N/A'}/>
+      <Tile label="Qualified" value={count ? fmt(count.qualified, 0) : 'N/A'} tone={Number(count?.qualified) > 0 ? 'up' : 'flat'}/>
       <Tile label="Pre-filter pass" value={fmt(s.prefilter?.passed, 0)} hint={`of ${fmt(s.prefilter?.total, 0)} · ${fmt(s.prefilter?.unavailable, 0)} unavailable`}/>
       <Tile label="Multi-strategy names" value={fmt(s.stocks?.filter(x => x.strategies.length > 1).length, 0)} hint="Qualified in 2+ strategies"/>
     </div>
@@ -106,19 +108,23 @@ function LiveScan({id, refreshKey}) {
 }
 
 export default function StrategyTester({refreshKey}) {
+  const book = bookFromSearch(window.location.search);
+  const adaptive = book === ADAPTIVE_BOOK;
   const [cfg, setCfg] = useState(readParams);
   const history = useStatic('/data/historical.json');
   const catalog = useStatic('/data/strategy-catalog.json');
+  const adaptiveCatalogue = useStatic(adaptive ? '/data/adaptive-candidates.json' : null);
+  const ids = strategiesFor(book, adaptiveCatalogue.data);
   const update = patch => setCfg(c => { const next = {...c, ...patch}; writeParams(next); return next; });
   const strategy = history.data?.strategies.find(s => s.id === cfg.id);
   return <div className="ad-screen">
     <div className="ad-hero compact"><div><span className="ad-eyebrow">Strategy tester</span><h1>Test bench</h1>
-      <p>Pick a strategy and a run source. Saved runs come from the verified backtest export; live runs come from the engine’s latest completed-bar scan.</p></div></div>
+      <p>{adaptive ? 'Pick a shadow/replay strategy. Research only, never orders; saved Paper V2 backtest runs do not cover the adaptive book, so those cells are explicit N/A.' : 'Pick a strategy and a run source. Saved runs come from the verified backtest export; live runs come from the engine’s latest completed-bar scan.'}</p></div></div>
     <div className="ad-bench">
       <aside className="ad-bench-config" aria-label="Test configuration">
         <h3 className="ad-sub">Strategy</h3>
-        <div className="ad-pick">{[1, 2, 3, 4, 5, 6, 7].map(id => <button key={id} className={cfg.id === id ? 'on' : ''} aria-pressed={cfg.id === id} style={{'--ad-accent': STRATEGY_HUES[id - 1]}} onClick={() => update({id})}>
-          <span>{String(id).padStart(2, '0')}</span>{strategyName(id)}</button>)}</div>
+        <div className="ad-pick">{ids.map(id => <button key={id} className={cfg.id === id ? 'on' : ''} aria-pressed={cfg.id === id} style={{'--ad-accent': strategyHue(id)}} onClick={() => update({id})}>
+          <span>{strategyCode(id)}</span>{strategyName(id)}</button>)}</div>
         <h3 className="ad-sub">Run source</h3>
         <Tabs label="Run source" value={cfg.source} onChange={source => update({source})} items={[['hist', 'Saved backtest'], ['scan', 'Live scan']]}/>
         {history.data && <dl className="ad-facts">
@@ -128,10 +134,10 @@ export default function StrategyTester({refreshKey}) {
           <div><dt>Execution</dt><dd>Next-session open (backtest)</dd></div>
         </dl>}
         {strategy && <details className="ad-rules"><summary>Exact rules</summary>{Object.entries(strategy.rules).map(([k, v]) => <div key={k}><strong>{k.replaceAll('_', ' ')}</strong><p>{Array.isArray(v) ? v.join(' · ') : String(v)}</p></div>)}</details>}
-        <div className="ad-stub" aria-disabled="true"><Lock size={14}/><div><strong>Custom rule builder</strong><p>Not available yet: the dashboard has no backtest compute endpoint, so it can only show saved runs and live scans. Rules stay locked to the frozen seven strategies.</p></div></div>
+        <div className="ad-stub" aria-disabled="true"><Lock size={14}/><div><strong>Custom rule builder</strong><p>Not available yet: the dashboard has no backtest compute endpoint, so it can only show saved runs and live scans. {adaptive ? 'Rules stay locked to the 17 registry strategies (shadow + replay).' : 'Rules stay locked to the frozen seven strategies.'}</p></div></div>
       </aside>
       <div className="ad-bench-results">
-        {cfg.source === 'scan' ? <LiveScan id={cfg.id} refreshKey={refreshKey}/> : history.error ? <Callout tone="error">{history.error}</Callout> : !strategy ? <Loading label="Loading saved backtest…"/> : <SavedRun strategy={strategy} asOf={history.data.asOf} catalog={catalog.data}/>}
+        {cfg.source === 'scan' ? <LiveScan id={cfg.id} refreshKey={refreshKey}/> : history.error ? <Callout tone="error">{history.error}</Callout> : !history.data ? <Loading label="Loading saved backtest…"/> : !strategy ? <Blank title={`N/A — no saved backtest run for ${strategyCode(cfg.id)} ${strategyName(cfg.id)}`} text="The saved backtest export covers only the Paper V2 frozen seven, who are not in the adaptive book. Shadow/replay evidence for this strategy is on the Adaptive Engine screen and the adaptive paper desk; the two evidence kinds are never summed and never become orders."/> : <SavedRun strategy={strategy} asOf={history.data.asOf} catalog={catalog.data}/>}
         {cfg.source === 'hist' && history.data && <p className="ad-muted ad-fine"><FlaskConical size={12}/> {history.data.caveats[0]}</p>}
       </div>
     </div>

@@ -1,27 +1,32 @@
-// Adaptive Engine screen: the frozen seven vs the shadow candidates 101-108 and 109.
+// Adaptive Engine screen: the frozen seven (paper_v2, not in the
+// adaptive book) vs the 17 adaptive strategies (C101-C109 shadow +
+// A1-A8 replay-only).
 // Read-only. Nothing here promotes, demotes, spawns or trades anything.
 // Data provenance, stated on the screen itself:
 //   - Main 7: public/data/historical.json (saved research export, as of 2026-11-06).
 //     Win rate, mean gross return and closed trades come from each strategy's
 //     `metrics`. The export has no average holding period, so that cell is
 //     "not available" for the main 7, never estimated from the top/bottom lists.
-//   - Candidates 101-108 and 109: public/data/adaptive-candidates.json (registry facts
-//     generated from automation/paper-trading/adaptive_candidates.py) for names
-//     and sources, and the live shadow tables (adaptive_candidate_daily /
-//     adaptive_candidate_trades, namespace adaptive_v1) via the cached
-//     analytics view for numbers (JM-9). When the live shadow tables are
+//   - Candidates C101-C109 + A1-A8: public/data/adaptive-candidates.json
+//     (J5 registry_summary facts) for names/sources; live-shadow numbers
+//     from the shadow tables (adaptive_candidate_daily /
+//     adaptive_candidate_trades, namespace adaptive_v1) and replay
+//     numbers only when the analytics read carries replay_candidates,
+//     via the cached analytics view pinned to paper_v2/adaptive (never
+//     the active book). Evidence kinds are never summed. When the live
+//     shadow tables are
 //     empty or unavailable the screen shows "not available yet" — never the
 //     synthetic 21 Nov 2026 fixture numbers. Promotion machinery is labelled
 //     "not yet evaluated on live data" until live data can judge it (JM-30).
-import {useState} from 'react';
-import {useDashboard, useStatic} from './data';
-import {fmt, inr, pct, signedInr, strategyName, STRATEGY_HUES} from './format';
-import {Blank, Callout, KeyValues, Loading, Section, SortTable, Tag, Tile} from './ui';
+import {useEffect, useState} from 'react';
+import {useStatic} from './data';
+import {fmt, inr, pct, signedInr, strategyCode, strategyHue, strategyName} from './format';
+import {Blank, Callout, EvidenceToggle, KeyValues, Loading, Section, SortTable, Tag, Tile} from './ui';
 import {Columns, Lines, MonthGrid} from './charts';
-import {adaptiveHealth, candidateRows, fullMonths, mainAnalyticsRows, mainHealth, MAIN_IDS, CANDIDATE_IDS, NOT_AVAILABLE, NOT_AVAILABLE_YET, PROMOTION_NOT_EVALUATED, promotionLabel, PROPOSED_PROMOTION, shadowState} from './adaptive';
+import {adaptiveHealth, evidenceRows, fullMonths, mainAnalyticsRows, mainHealth, MAIN_IDS, CANDIDATE_IDS, NOT_AVAILABLE, NOT_AVAILABLE_YET, PROMOTION_NOT_EVALUATED, promotionLabel, PROPOSED_PROMOTION, shadowState} from './adaptive';
 
 const na = <span className="ad-muted">{NOT_AVAILABLE}</span>;
-const naYet = <span className="ad-muted">{NOT_AVAILABLE_YET}</span>;
+const naCell = <span className="ad-muted">N/A</span>;
 
 function HealthList({health}) {
   if (!health?.available) return <Blank title="Not available" text="The data file for this engine did not load, so its filters cannot be checked."/>;
@@ -32,35 +37,62 @@ function HealthList({health}) {
   </li>)}</ul>;
 }
 
-export default function AdaptiveEngine() {
+// Analytics is pinned to the paper_v2/adaptive read (no book param),
+// never the active book: useDashboard would append book=top_picks /
+// paper_v1 / adaptive and the shadow block would vanish or change
+// meaning. The adaptive shadow tables are book-independent research.
+function usePinnedAnalytics(refreshKey = 0) {
+  const [state, setState] = useState({data: null, error: '', loading: true});
+  useEffect(() => {
+    const c = new AbortController();
+    setState(st => ({...st, loading: true, error: ''}));
+    fetch('/api/dashboard?view=analytics', {signal: c.signal})
+      .then(async r => {
+        const d = await r.json();
+        if (!r.ok || d.available === false) throw new Error(d.error?.message ?? d.message ?? 'This read is unavailable.');
+        return d;
+      })
+      .then(data => setState({data, error: '', loading: false}))
+      .catch(e => { if (e.name !== 'AbortError') setState(st => ({data: st.data, error: e.message, loading: false})); });
+    return () => c.abort();
+  }, [refreshKey]);
+  return state;
+}
+
+export default function AdaptiveEngine({refreshKey = 0} = {}) {
   const history = useStatic('/data/historical.json');
   const catalogue = useStatic('/data/adaptive-candidates.json');
-  // Live shadow rows ride the cached analytics view (10-minute TTL): the
-  // shadow queries themselves are bounded to <=9 daily rows (JM-9/SM-5).
-  const analytics = useDashboard({view: 'analytics'});
+  // Live shadow rows ride the cached analytics view (10-minute TTL),
+  // pinned to paper_v2/adaptive (see usePinnedAnalytics). The server
+  // shadow queries are still LIMIT 9 (Senior-owned); this screen is
+  // registry-driven for all 17 and shows explicit N/A for any row the
+  // read does not return, including replay-only A1-A8 live-shadow.
+  const analytics = usePinnedAnalytics(refreshKey);
   const shadow = analytics.data?.adaptive?.shadow_candidates ?? null;
   const [trendId, setTrendId] = useState(1);
+  const [evidenceKind, setEvidenceKind] = useState('live_shadow');
 
   if (history.error) return <Callout tone="error">{history.error}</Callout>;
   if (!history.data) return <Loading label="Loading saved runs…"/>;
   const mains = mainAnalyticsRows(history.data);
-  const cands = candidateRows(catalogue.data, shadow);
-  const aHealth = adaptiveHealth(shadow);
+  const cands = evidenceRows(catalogue.data, analytics.data?.adaptive, evidenceKind);
+  const aHealth = adaptiveHealth(shadow, catalogue.data);
   const mHealth = mainHealth(history.data);
   const liveState = shadowState(shadow);
 
   return <div className="ad-screen">
-    <div className="ad-hero"><div><span className="ad-eyebrow">Adaptive engine · shadow only</span><h1>Adaptive Engine</h1>
-      <p>The frozen seven run the live paper book. Candidates 101–108 and 109 only watch from the side (shadow mode) and never trade. This screen compares them side by side and says plainly where the numbers come from — and where there are no numbers yet. No promotion or demotion happens here; promotion is {PROMOTION_NOT_EVALUATED}.</p></div>
-      <div className="ad-hero-figure"><span>Latest live shadow date</span><strong>{aHealth.latestTradeDate ?? '—'}</strong>
+    <div className="ad-hero"><div><span className="ad-eyebrow">Adaptive engine · shadow + replay</span><h1>Adaptive Engine</h1>
+      <p>The frozen seven run the live paper book and are not in the adaptive book. Candidates C101–C109 watch from the side (live shadow) and A1–A8 are replay-only; none of the 17 ever trades or places orders. Replay and live-shadow evidence are shown one kind at a time and never summed. No promotion or demotion happens here; promotion is {PROMOTION_NOT_EVALUATED}.</p></div>
+      <div className="ad-hero-figure"><span>Latest live shadow date</span><strong>{aHealth.latestTradeDate ?? 'N/A'}</strong>
         <small>{liveState === 'live' ? `Live shadow rows as of ${aHealth.latestTradeDate}` : NOT_AVAILABLE_YET}</small></div>
     </div>
     <div className="ad-tiles">
-      <Tile label="Adaptive candidates" value={String(cands.length)} hint="101–108 and 109 · shadow only"/>
-      <Tile label="Main strategies" value="7" hint="Frozen · run the paper book"/>
-      <Tile label="Forward shadow days" value={aHealth.daysObserved === undefined ? '—' : String(aHealth.daysObserved)} hint={aHealth.available ? 'Observed live shadow, not replay' : NOT_AVAILABLE_YET}/>
-      <Tile label="Candidates with a live shadow row" value={`${cands.filter(c => c.live).length} / ${cands.length}`} hint={cands.filter(c => c.live).length === cands.length ? 'All have a row' : 'Some have no row yet'}/>
-      <Tile label="Research export" value={history.data.asOf ?? '—'} hint={`${history.data.coverage?.current ?? '?'} of ${history.data.coverage?.universe ?? '?'} symbols current`}/>
+      <Tile label="Adaptive candidates" value={String(cands.length)} hint="C101–C109 shadow + A1–A8 replay-only"/>
+      <Tile label="Main strategies" value="7" hint="Frozen · run paper_v2, not in adaptive book"/>
+      <Tile label="Forward shadow days" value={aHealth.daysObserved === undefined ? 'N/A' : String(aHealth.daysObserved)} hint={aHealth.available ? 'Observed live shadow, not replay' : NOT_AVAILABLE_YET}/>
+      <Tile label="Shadow candidates with a live row" value={`${cands.filter(c => c.live).length} / 9`} hint="A1–A8 live-shadow is N/A (replay-only)"/>
+      <Tile label="Evidence shown" value={evidenceKind === 'replay' ? 'Replay' : 'Live shadow'} hint="One kind at a time, never summed"/>
+      <Tile label="Research export" value={history.data.asOf ?? 'N/A'} hint={`${history.data.coverage?.current ?? '?'} of ${history.data.coverage?.universe ?? '?'} symbols current`}/>
     </div>
 
     <Section eyebrow="Are the filters working?" title="Filter health">
@@ -77,30 +109,34 @@ export default function AdaptiveEngine() {
       </div>
     </Section>
 
-    <Section eyebrow="Candidates 101–108 and 109 · live shadow metrics" title="Adaptive candidates">
-      {liveState === 'live'
-        ? <p className="ad-muted">Live shadow rows as of {aHealth.latestTradeDate}, read from the live shadow tables. Simulated shadow equity and closed trades only; candidates never trade the paper book.</p>
-        : <p className="ad-muted">Live shadow results are “{NOT_AVAILABLE_YET}”: the live shadow tables hold no candidate rows yet, so every live metric below is “{NOT_AVAILABLE_YET}”. No synthetic or fixture numbers are shown instead.</p>}
-      <SortTable caption="adaptive candidates, live shadow metrics" rows={cands} rowKey={r => r.id} columns={[
-        {key: 'id', title: 'Candidate', render: (v, r) => <span><strong>C{v}</strong> · {r.name}</span>},
-        {key: 'trades', title: 'Closed trades', align: 'right', render: v => v === null || v === undefined ? naYet : fmt(v, 0)},
-        {key: 'winRate', title: 'Win rate', align: 'right', render: v => v === null || v === undefined ? naYet : pct(v)},
-        {key: 'netPnlPaise', title: 'Net shadow P&L', align: 'right', render: v => v === null || v === undefined ? naYet : signedInr(v / 100, 0)},
-        {key: 'equityPaise', title: 'Shadow equity', align: 'right', render: v => v === null || v === undefined ? naYet : inr(v / 100, 0)},
-        {key: 'missingReason', title: 'Why no live number', render: (v, r) => v ? <span className="ad-muted ad-fine">{v}</span> : <span className="ad-muted ad-fine">live row {r.tradeDate ?? ''}</span>},
+    <Section eyebrow="17 candidates · C101–C109 shadow + A1–A8 replay-only" title="Adaptive candidates">
+      <EvidenceToggle value={evidenceKind} onChange={setEvidenceKind}/>
+      {evidenceKind === 'replay'
+        ? <p className="ad-muted">Replay evidence only: historical simulation rows when the analytics read carries them, otherwise explicit N/A. Replay figures are never summed with live-shadow figures.</p>
+        : liveState === 'live'
+        ? <p className="ad-muted">Live shadow rows as of {aHealth.latestTradeDate}, read from the live shadow tables. Simulated shadow equity and closed trades only; candidates never trade the paper book. A1–A8 are replay-only, so their live-shadow cells are N/A.</p>
+        : <p className="ad-muted">Live shadow results are “{NOT_AVAILABLE_YET}”: the live shadow tables hold no candidate rows yet, so every live metric below is N/A (“{NOT_AVAILABLE_YET}”). No synthetic or fixture numbers are shown instead.</p>}
+      <SortTable caption="adaptive candidates, evidence metrics" rows={cands} rowKey={r => r.id} pageSize={cands.length} columns={[
+        {key: 'id', title: 'Candidate', render: (v, r) => <span><strong>{strategyCode(v)}</strong> · {r.name}</span>},
+        {key: 'trades', title: 'Closed trades', align: 'right', render: v => v === null || v === undefined ? naCell : fmt(v, 0)},
+        {key: 'winRate', title: 'Win rate', align: 'right', render: v => v === null || v === undefined ? naCell : pct(v)},
+        {key: 'netPnlPaise', title: 'Net shadow P&L', align: 'right', render: v => v === null || v === undefined ? naCell : signedInr(v / 100, 0)},
+        {key: 'equityPaise', title: 'Shadow equity', align: 'right', render: v => v === null || v === undefined ? naCell : inr(v / 100, 0)},
+        {key: 'missingReason', title: 'Why N/A', render: (v, r) => v ? <span className="ad-muted ad-fine">{v}</span> : <span className="ad-muted ad-fine">live row {r.tradeDate ?? ''}</span>},
         {key: 'promotion', title: 'Promotion', render: (v, r) => {
+          if (evidenceKind === 'replay' || r.id >= 200) return <span className="ad-muted ad-fine">N/A — promotion is judged on live shadow only</span>;
           const p = promotionLabel(shadow, r.id);
           return <span><Tag tone={p.verdict === 'yes' ? 'good' : p.verdict === 'no' ? 'warn' : 'neutral'}>{p.verdict}</Tag>{' '}<span className="ad-muted ad-fine">{p.reasons[0] ?? ''}</span></span>;
         }},
-        {key: 'status', title: 'Status', render: () => <Tag tone="neutral">shadow only</Tag>},
+        {key: 'status', title: 'Status', render: v => <Tag tone="neutral">{v === 'replay_only' ? 'replay only' : 'shadow only'}</Tag>},
       ]}/>
-      <KeyValues items={cands.map(c => [`C${c.id} · ${c.name}`, c.source ?? '—', c.tier ? `tier ${c.tier} · warm-up ${c.warmStartDays ?? '?'} days` : undefined])}/>
+      <KeyValues items={cands.map(c => [`${strategyCode(c.id)} · ${c.name}`, c.source ?? 'N/A', c.tier ? `tier ${c.tier} · warm-up ${c.warmStartDays ?? 'N/A'} days` : undefined])}/>
     </Section>
 
     <Section eyebrow={`Saved runs · as of ${history.data.asOf}`} title="Main 7 strategies — the comparison">
       <p className="ad-muted">Gross closed-trade statistics from the saved research export. Costs excluded. Survivorship-biased (present-day universe). Average holding period is “{NOT_AVAILABLE}” for all seven: the export does not record it.</p>
       <SortTable caption="main seven strategies" rows={mains} rowKey={r => r.id} columns={[
-        {key: 'id', title: 'Strategy', render: (v, r) => <span className="ad-strat"><i style={{background: STRATEGY_HUES[v - 1]}}/>{r.name}</span>},
+        {key: 'id', title: 'Strategy', render: (v, r) => <span className="ad-strat"><i style={{background: strategyHue(v)}}/>{r.name}</span>},
         {key: 'trades', title: 'Closed trades', align: 'right', render: v => fmt(v, 0)},
         {key: 'winRate', title: 'Win rate', align: 'right', render: v => pct(v)},
         {key: 'meanReturn', title: 'Mean gross / trade', align: 'right', render: v => pct(v, 2, true)},
@@ -131,8 +167,8 @@ export default function AdaptiveEngine() {
     <Section eyebrow="Trend over time · monthly mean gross return" title="Is it getting better or worse?">
       <div className="ad-chooser" role="group" aria-label="Strategy trend to show">{[...MAIN_IDS, ...CANDIDATE_IDS].map(id => {
         const isMain = id <= 7;
-        const label = isMain ? `S${id} ${strategyName(id)}` : `C${id}`;
-        return <button key={id} aria-pressed={trendId === id} className={trendId === id ? 'on' : ''} style={isMain ? {'--ad-accent': STRATEGY_HUES[id - 1]} : undefined} onClick={() => setTrendId(id)}><i/>{label}</button>;
+        const label = isMain ? `S${id} ${strategyName(id)}` : strategyCode(id);
+        return <button key={id} aria-pressed={trendId === id} className={trendId === id ? 'on' : ''} style={{'--ad-accent': strategyHue(id)}} onClick={() => setTrendId(id)}><i/>{label}</button>;
       })}</div>
       {(() => {
         const row = mains.find(m => m.id === trendId);
@@ -143,7 +179,7 @@ export default function AdaptiveEngine() {
         const months = fullMonths(row.monthly, history.data.asOf).slice(-24);
         return <>
           <p className="ad-muted">Mean gross return per closed trade, by exit month, last 24 full months{row.trend ? ` · recent ${row.trend.period}: ${pct(row.trend.mean, 2, true)} (${row.trend.label.toLowerCase()})` : ''}.</p>
-          <Lines unit="%" baseline={0} series={[{name: row.name, color: STRATEGY_HUES[row.id - 1], points: months.map(m => ({x: m.period, y: m.mean}))}]}
+          <Lines unit="%" baseline={0} series={[{name: row.name, color: strategyHue(row.id), points: months.map(m => ({x: m.period, y: m.mean}))}]}
             empty={{title: 'No monthly series', text: 'This strategy has no months with closed trades.'}}/>
           <h3 className="ad-sub">Month grid · mean gross return per closed trade</h3>
           <MonthGrid rows={fullMonths(row.monthly, history.data.asOf).map(m => ({period: m.period, mean: m.mean, closed: m.closed}))}/>

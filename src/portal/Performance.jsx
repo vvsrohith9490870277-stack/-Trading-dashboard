@@ -1,13 +1,13 @@
 import {useEffect, useState} from 'react';
 import {fetchEodBreakdown, paiseToInr, useAllPages, useDashboard} from './data';
 import {grossNetSummary, maxDrawdown, openRisk} from './ledger-stats';
-import {ACTIVE_BOOK, TOP_PICKS_BOOK, bookFromSearch} from './book';
-import {fmt, inr, istTime, pct, signedInr, strategyName, STRATEGY_HUES, tone} from './format';
+import {ACTIVE_BOOK, ADAPTIVE_BOOK, TOP_PICKS_BOOK, bookFromSearch, strategiesFor} from './book';
+import {fmt, inr, istTime, pct, signedInr, strategyHue, strategyName, tone} from './format';
 import {Blank, Callout, FitnessBadge, Loading, Section, SortTable, Tabs, Tag, Tile} from './ui';
 import {Columns, Lines} from './charts';
 
 const money = v => <span className={`ad-${tone(v)}`}>{signedInr(v)}</span>;
-const strat = v => <span className="ad-strat"><i style={{background: STRATEGY_HUES[Number(v) - 1]}}/>{strategyName(v)}</span>;
+const strat = v => <span className="ad-strat"><i style={{background: strategyHue(v)}}/>{strategyName(v)}</span>;
 
 // Phase 2 EOD metrics. A null value is shown as "not enough data yet", never 0, and no P&L
 // number is computed or altered here — every figure is read from the API as stored.
@@ -123,9 +123,17 @@ function TopPicksEodBook() {
 
 function CostBook({refreshKey, book, regime}) {
   const top = book === TOP_PICKS_BOOK;
+  const adaptive = book === ADAPTIVE_BOOK;
   const a = useDashboard({view: 'analytics'}, refreshKey); // top_picks: server answers unavailable (0 reads); UI shows N/A below, never the error
   const [tab, setTab] = useState('strategies');
   const [openDay, setOpenDay] = useState(null);
+  if (adaptive) return <div className="ad-tiles">
+    <Tile label="Gross total" value="N/A" hint="Adaptive book: shadow/replay evidence only, never summed into a cost book"/>
+    <Tile label="Net after accrued costs" value="N/A" hint="See Replay / Live-shadow evidence on the paper desk"/>
+    <Tile label="Net after est. exit costs" value="N/A" hint="No orders are placed from the adaptive book"/>
+    <Tile label="Week to date (net)" value="N/A" hint="Research only; Paper V2 frozen strategies are not in this book"/>
+    <Tile label="Ledger reconciled" value="N/A" hint="Full-book check applies to paper_v2 only"/>
+  </div>;
   if (top) return <div className="ad-tiles">
     <Tile label="Gross total" value="N/A" hint="Not applicable to Top Picks (filtered subset)"/>
     <Tile label="Net after accrued costs" value="N/A" hint="Not applicable to Top Picks (filtered subset)"/>
@@ -217,7 +225,8 @@ export default function Performance({overview, refreshKey, regime}) {
   if (!live) return overview.loading ? <Loading label="Reading performance…"/> : <Blank title="Live ledger unavailable" text="Performance is only shown from a successful ledger read."/>;
   const t = live.totals ?? {}, c = live.cappedLedger, cs = live.closedStats ?? {};
   const book = bookFromSearch(window.location.search);
-  const subsetNa = book === TOP_PICKS_BOOK && !c;
+  const adaptive = book === ADAPTIVE_BOOK;
+  const subsetNa = (book === TOP_PICKS_BOOK || adaptive) && !c;
   const days = (live.dailyHistory ?? []).filter(d => d.daily !== null || d.total !== null);
   const closedTrades = tradesRead.data?.rows ?? [];
   const gn = grossNetSummary(closedTrades);
@@ -237,7 +246,7 @@ export default function Performance({overview, refreshKey, regime}) {
     </div>
     <div className="ad-tiles">
       <Tile label="Today (stored snapshot)" value={signedInr(t.daily)} tone={tone(t.daily)} hint={t.daily === null ? 'No snapshot for today yet' : 'Daily mark-to-market'}/>
-      <Tile label="Capital return (capped)" value={subsetNa ? 'N/A' : pct(c?.capital_return_pct, 3, true)} tone={tone(c?.capital_return_pct)} hint={subsetNa ? 'Not applicable to Top Picks (filtered subset)' : `Net ${signedInr(paiseToInr(c?.headline_net_pnl_paise))}`}/>
+      <Tile label="Capital return (capped)" value={subsetNa ? 'N/A' : pct(c?.capital_return_pct, 3, true)} tone={tone(c?.capital_return_pct)} hint={subsetNa ? (adaptive ? 'N/A — no adaptive capped ledger read yet' : 'Not applicable to Top Picks (filtered subset)') : `Net ${signedInr(paiseToInr(c?.headline_net_pnl_paise))}`}/>
       <Tile label="Closed trades" value={fmt(cs.count, 0)} hint={`${cs.matchedClosures ?? 0} matched to entries`}/>
       <Tile label="Closed P&L (gross)" value={tradesState ?? signedInr(gn.grossPnl)} tone={tradesState ? 'warn' : tone(gn.grossPnl)} hint={tradesState ? 'Closed-trades read ' + (tradesRead.error ? 'failed' : 'pending') : 'Before charges'}/>
       <Tile label="Closed P&L (net, after charges)" value={tradesState ?? signedInr(gn.netPnl)} tone={tradesState ? 'warn' : tone(gn.netPnl)} hint={tradesState ? 'Closed-trades read ' + (tradesRead.error ? 'failed' : 'pending') : gn.netPnl === null ? (gn.closedTrades ? `${gn.netMissing} trades missing charge rows` : 'No closed trades yet') : `Charges ${inr(gn.charges)}`}/>
@@ -250,23 +259,29 @@ export default function Performance({overview, refreshKey, regime}) {
     <div className="ad-split">
       <Section eyebrow="Per session" title="Daily mark-to-market">
         <Columns unit="" rows={days.filter(d => d.daily !== null).map(d => ({label: d.day, value: d.daily}))} describe={() => '₹ daily MTM from the stored snapshot'}
-          empty={book === TOP_PICKS_BOOK ? {title: 'N/A for Top Picks', text: 'Daily snapshots are full-book only; use the Top Picks end-of-day book below.'} : {title: 'No daily snapshots yet', text: 'The first bar appears after an EOD snapshot is written.'}}/>
+          empty={book === TOP_PICKS_BOOK ? {title: 'N/A for Top Picks', text: 'Daily snapshots are full-book only; use the Top Picks end-of-day book below.'} : adaptive ? {title: 'N/A for Adaptive', text: 'No adaptive daily snapshot series yet; shadow/replay evidence is never summed into one.'} : {title: 'No daily snapshots yet', text: 'The first bar appears after an EOD snapshot is written.'}}/>
       </Section>
       <Section eyebrow="Cumulative" title="Latest known total P&L">
         <Lines baseline={0} series={[{name: 'Total P&L (₹)', color: 'var(--ad-brand)', points: days.filter(d => d.total !== null).map(d => ({x: d.day, y: d.total}))}]}
-          empty={book === TOP_PICKS_BOOK ? {title: 'N/A for Top Picks', text: 'Cumulative totals are full-book only.'} : {title: 'No totals recorded yet'}}/>
+          empty={book === TOP_PICKS_BOOK ? {title: 'N/A for Top Picks', text: 'Cumulative totals are full-book only.'} : adaptive ? {title: 'N/A for Adaptive', text: 'No adaptive cumulative total; evidence kinds are never summed.'} : {title: 'No totals recorded yet'}}/>
       </Section>
     </div>
     <Section eyebrow="Gross ledger" title="By strategy">
-      <SortTable caption="performance by strategy" rows={(live.performance ?? []).map(p => ({...p, slots: c?.sleeves?.[p.strategy]?.slots_max ?? null, equity: paiseToInr(c?.sleeves?.[p.strategy]?.equity_paise), net: paiseToInr(c?.sleeves?.[p.strategy]?.net_pnl_paise)}))} rowKey={r => r.strategy} columns={[
+      <SortTable caption="performance by strategy" pageSize={strategiesFor(book, live).length} rows={strategiesFor(book, live).map(id => {
+        const p = (live.performance ?? []).find(r => Number(r.strategy) === id);
+        return {strategy: id, openPositions: p?.openPositions ?? null, closedTrades: p?.closedTrades ?? null,
+          winRate: p?.winRate ?? null, realized: p?.realized ?? null,
+          slots: c?.sleeves?.[id]?.slots_max ?? null, equity: paiseToInr(c?.sleeves?.[id]?.equity_paise),
+          net: paiseToInr(c?.sleeves?.[id]?.net_pnl_paise), missing: !p && !c?.sleeves?.[id]};
+      })} rowKey={r => r.strategy} columns={[
         {key: 'strategy', title: 'Strategy', render: strat},
         {key: 'fitness', title: 'Market fit', render: (v, r) => <FitnessBadge strategyId={r.strategy} regime={regime}/>},
-        {key: 'openPositions', title: 'Open / slots', align: 'right', render: (v, r) => <span className={r.slots && v > r.slots ? 'ad-down' : ''}>{v} / {r.slots ?? '—'}</span>},
-        {key: 'closedTrades', title: 'Closed', align: 'right'}, {key: 'winRate', title: 'Win (gross)', align: 'right', render: v => pct(v)},
-        {key: 'realized', title: 'Realized (gross)', align: 'right', render: money}, {key: 'equity', title: 'Sleeve equity', align: 'right', render: v => inr(v, 0)},
-        {key: 'net', title: 'Sleeve net', align: 'right', render: money},
+        {key: 'openPositions', title: 'Open / slots', align: 'right', render: (v, r) => r.missing ? 'N/A' : <span className={r.slots && v > r.slots ? 'ad-down' : ''}>{v ?? 'N/A'} / {r.slots ?? 'N/A'}</span>},
+        {key: 'closedTrades', title: 'Closed', align: 'right', render: v => v === null || v === undefined ? 'N/A' : fmt(v, 0)}, {key: 'winRate', title: 'Win (gross)', align: 'right', render: v => v === null || v === undefined ? 'N/A' : pct(v)},
+        {key: 'realized', title: 'Realized (gross)', align: 'right', render: v => v === null || v === undefined ? 'N/A' : money(v)}, {key: 'equity', title: 'Sleeve equity', align: 'right', render: v => v === null || v === undefined ? 'N/A' : inr(v, 0)},
+        {key: 'net', title: 'Sleeve net', align: 'right', render: v => v === null || v === undefined ? 'N/A' : money(v)},
       ]}/>
-      {subsetNa && <p className="ad-muted ad-fine">Sleeve equity and sleeve net: not applicable to filtered subset.</p>}
+      {subsetNa && <p className="ad-muted ad-fine">{adaptive ? 'Sleeve equity and sleeve net: N/A until the adaptive capped ledger read lands.' : 'Sleeve equity and sleeve net: not applicable to filtered subset.'}</p>}
     </Section>
     <Section eyebrow="After charges" title="Net-of-cost book"><CostBook refreshKey={refreshKey} book={book} regime={regime}/></Section>
     {book === TOP_PICKS_BOOK && <TopPicksEodBook/>}

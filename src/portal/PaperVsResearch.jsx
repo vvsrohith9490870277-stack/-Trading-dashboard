@@ -3,14 +3,14 @@
 import {Fragment} from 'react';
 import {Link, stockHref} from './router';
 import {bookFromSearch} from './book';
-import {fmt, inr, pct, signedInr, strategyName, STRATEGY_HUES, ticker, tone} from './format';
+import {fmt, inr, pct, signedInr, strategyHue, strategyName, ticker, tone} from './format';
 import {Blank, Callout, Loading, Section, Tag} from './ui';
 import {paperAge, paperOverlap, paperStats, researchStats} from './paper-vs-research';
 
-const Strat = ({id}) => <span className="ad-strat"><i style={{background: STRATEGY_HUES[id - 1]}}/>{strategyName(id)}</span>;
+const Strat = ({id}) => <span className="ad-strat"><i style={{background: strategyHue(id)}}/>{strategyName(id)}</span>;
 const ret = (v, flagged) => <span className={`ad-${tone(v)}`} title={flagged ? 'Flagged in the export as data-sensitive (possible split / bad print). Treat with care.' : undefined}>{pct(v, 2, true)}{flagged ? ' *' : ''}</span>;
 const money = v => <span className={`ad-${tone(v)}`}>{signedInr(v)}</span>;
-const na = why => <span className="ad-muted-cell" title={why}>—</span>;
+const na = why => <span className="ad-muted-cell" title={why}>N/A</span>;
 
 export function Incomplete({set, what}) {
   if (!set || set.complete) return null;

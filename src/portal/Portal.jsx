@@ -1,7 +1,7 @@
 import {lazy, Suspense, useEffect, useState} from 'react';
 import {Moon, RefreshCw, Sun, ShieldCheck, LayoutGrid} from 'lucide-react';
 import {Link, PORTAL_ROUTES, parseRoute, useLocation} from './router';
-import {ACTIVE_BOOK, ARCHIVE_BOOK, ARCHIVE_LABEL, TOP_PICKS_BOOK, TOP_PICKS_LABEL, bookFromSearch, bookHref} from './book';
+import {ACTIVE_BOOK, ADAPTIVE_BANNER, ADAPTIVE_BOOK, ADAPTIVE_LABEL, ARCHIVE_BOOK, ARCHIVE_LABEL, TOP_PICKS_BOOK, TOP_PICKS_LABEL, bookFromSearch, bookHref} from './book';
 import {useTheme} from './theme';
 import {useDashboard} from './data';
 import {regimeState, useRegime} from './fitness';
@@ -59,7 +59,7 @@ export default function Portal() {
   useEffect(() => { const id = setInterval(() => setNow(Date.now()), 30000); return () => clearInterval(id); }, []);
   // Timer refresh only while visible and in NSE market hours (Turso read budget); the Refresh button is never gated.
   useEffect(() => { const id = setInterval(() => { if (autoRefreshAllowed()) setRefreshKey(k => nextRefreshToken(k, false)); }, AUTO_REFRESH_MS); return () => clearInterval(id); }, []);
-  useEffect(() => { document.title = book === TOP_PICKS_BOOK ? `${TITLES[route.key]} · Atlas Desk (Top Picks)` : book === ARCHIVE_BOOK ? `${TITLES[route.key]} · Atlas Desk (archive)` : `${TITLES[route.key]} · Atlas Desk`; }, [route.key, book]);
+  useEffect(() => { document.title = book === TOP_PICKS_BOOK ? `${TITLES[route.key]} · Atlas Desk (Top Picks)` : book === ARCHIVE_BOOK ? `${TITLES[route.key]} · Atlas Desk (archive)` : book === ADAPTIVE_BOOK ? `${TITLES[route.key]} · Atlas Desk (Adaptive)` : `${TITLES[route.key]} · Atlas Desk`; }, [route.key, book]);
   const market = overview.data?.market;
 
   const shared = {overview, refreshKey, route, regime};
@@ -87,12 +87,14 @@ export default function Portal() {
         <Link href={bookHref(loc.pathname + loc.search, ACTIVE_BOOK)} aria-current={book === ACTIVE_BOOK ? 'page' : undefined}>Live · paper_v2</Link>
         <Link href={bookHref(loc.pathname + loc.search, TOP_PICKS_BOOK)} aria-current={book === TOP_PICKS_BOOK ? 'page' : undefined}>Top Picks · 1/strategy</Link>
         <Link href={bookHref(loc.pathname + loc.search, ARCHIVE_BOOK)} aria-current={book === ARCHIVE_BOOK ? 'page' : undefined}>Archive · paper_v1</Link>
+        <Link href={bookHref(loc.pathname + loc.search, ADAPTIVE_BOOK)} aria-current={book === ADAPTIVE_BOOK ? 'page' : undefined}>{ADAPTIVE_LABEL}</Link>
       </nav>
       <span className="ad-rail-guard"><ShieldCheck size={13}/>Paper only · read-only · no broker access</span>
     </div>
     <RegimeStrip regime={regime}/>
     <Sev1Banner refreshKey={refreshKey}/>
     {book === TOP_PICKS_BOOK && <div className="ad-book-banner"><Callout tone="warn" title={TOP_PICKS_LABEL}>Filtered view of paper_v2: only trades from rank = 1 Top Picks (1 stock per strategy) are included. Unfilled Top Picks are not included. Full-book figures that do not apply to this subset are shown as not applicable, never estimated. <Link href={bookHref(loc.pathname + loc.search, ACTIVE_BOOK)}>Back to live book</Link></Callout></div>}
+    {book === ADAPTIVE_BOOK && <div className="ad-book-banner"><Callout tone="warn" title={ADAPTIVE_LABEL}><span>{ADAPTIVE_BANNER}</span> <Link href={bookHref(loc.pathname + loc.search, ACTIVE_BOOK)}>Back to live book</Link></Callout></div>}
     {book === ARCHIVE_BOOK && <div className="ad-book-banner"><Callout tone="warn" title={ARCHIVE_LABEL}>Read-only history. No trades are added here. The live book is paper_v2. <Link href={bookHref(loc.pathname + loc.search, ACTIVE_BOOK)}>Back to live book</Link></Callout></div>}
     <main className="ad-main">
       {overview.error && <Callout tone="error" title="Live ledger read failed.">{overview.error}{overview.data ? ' Showing the last successful read; do not treat it as current.' : ''}</Callout>}
@@ -105,6 +107,6 @@ export default function Portal() {
         {route.key === 'stock' && <StockDetail {...shared}/>}
       </Suspense>
     </main>
-    <footer className="ad-foot">Atlas Desk · {book === TOP_PICKS_BOOK ? 'filtered figures from the paper_v2 ledger (Top Picks · 1/strategy)' : `live figures from the ${book} ledger`}, research from saved backtest exports · not investment advice</footer>
+    <footer className="ad-foot">Atlas Desk · {book === TOP_PICKS_BOOK ? 'filtered figures from the paper_v2 ledger (Top Picks · 1/strategy)' : book === ADAPTIVE_BOOK ? 'shadow/replay research figures from the adaptive book (never orders)' : `live figures from the ${book} ledger`}, research from saved backtest exports · not investment advice</footer>
   </div>;
 }

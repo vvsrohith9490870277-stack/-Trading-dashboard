@@ -6,6 +6,7 @@ import {Badge,Empty,Panel} from './components';import {dateIST,money,names,numbe
 import {POLICY} from './policyText.js';
 import {FitnessBadge} from './portal/ui';
 import {useRegime} from './portal/fitness';
+import {TOP_PICKS_BOOK, strategiesFor} from './portal/book';
 export const strategyWhy=[
  'The completed close broke above the previous 20-session high. The exit watches the previous 10-session low.',
  'Supertrend turned from red to green and price closed above its line. A reverse flip is the exit.',
@@ -196,7 +197,7 @@ export function TopPicksPanel({refreshKey}) {
   return <div className="top-picks">
     <div className="calm-heading"><div><span className="eyebrow">TOP PICKS</span><h2>One top pick per strategy</h2><p>{data.stale ? `These picks are from ${data.bar_date}, not the latest session${data.expected_bar_date ? ` (${data.expected_bar_date})` : ''}. Do not treat them as new picks.` : 'Each strategy’s best new paper signal, plus two backups. Rank 1 is a pick you can buy by hand within ₹15,000.'}</p></div>{data.bar_date && <Badge>{data.bar_date}</Badge>}</div>
     {data.stale && <div className="notice amber" role="alert">Stale picks: newest bar date {data.bar_date} is not the expected session{data.expected_bar_date ? ` ${data.expected_bar_date}` : ''}. The scan may have failed or not run yet.</div>}
-    <div className="top-picks-grid">{[1, 2, 3, 4, 5, 6, 7].map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} stale={Boolean(data.stale)} regime={regime} />)}</div>
+    <div className="top-picks-grid">{strategiesFor(TOP_PICKS_BOOK).map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} stale={Boolean(data.stale)} regime={regime} />)}</div>
     <TopPicksPerformance data={perf} error={perfError} />
   </div>;
 }

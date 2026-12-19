@@ -55,6 +55,9 @@ describe('portal routing helpers', () => {
     expect(r).toMatchObject({key: 'stock', symbol: 'CUPID', runId: {kind: 'hist', asOf: '2026-11-06', strategyId: 3}});
     expect(parseRunId('scan-2026-11-09-s7')).toMatchObject({kind: 'scan', strategyId: 7});
     expect(parseRunId('hist-2026-11-06-s9')).toBeNull();
+    expect(parseRunId('hist-2026-12-17-s101')).toMatchObject({strategyId: 101, adaptive: true});
+    expect(parseRunId('scan-2026-12-17-s208')).toMatchObject({strategyId: 208, adaptive: true});
+    expect(parseRunId('hist-2026-12-17-s209')).toBeNull();
     expect(parseRunId('1;DROP')).toBeNull();
     expect(parseRoute('/stock/%3Cscript%3E', '').symbol).toBeNull();
     expect(runIdFor('2026-11-06', 2)).toBe('hist-2026-11-06-s2');

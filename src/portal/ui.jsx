@@ -1,6 +1,7 @@
 import {Fragment, useMemo, useState} from 'react';
 import {ArrowDown, ArrowUp, ChevronLeft, ChevronRight, CircleAlert, Inbox} from 'lucide-react';
 import {badgeFor} from './fitness';
+import {EVIDENCE_KINDS, evidenceLabel} from './adaptive';
 
 export function Section({eyebrow, title, actions, children, className = '', id}) {
   return <section className={`ad-section ${className}`} id={id}>
@@ -95,6 +96,17 @@ export function SortTable({rows = [], columns, pageSize = 12, empty, caption, ro
       <span>{current} / {pages}</span>
       <button aria-label="Next page" disabled={current >= pages} onClick={() => setPage(current + 1)}><ChevronRight size={14}/></button>
     </div>}
+  </div>;
+}
+
+// Replay / Live-shadow evidence toggle (J6). One kind at a time,
+// labelled, and the two are never summed or blended.
+export function EvidenceToggle({value, onChange}) {
+  const other = value === 'replay' ? 'live_shadow' : 'replay';
+  return <div className="ad-evidence-toggle">
+    <Tabs label="Evidence kind" value={value} onChange={onChange}
+      items={EVIDENCE_KINDS.map(k => [k.id, k.label])}/>
+    <p className="ad-muted ad-fine">{evidenceLabel(value)} evidence — never summed with {evidenceLabel(other).toLowerCase()} evidence. Research only, never orders.</p>
   </div>;
 }
 
