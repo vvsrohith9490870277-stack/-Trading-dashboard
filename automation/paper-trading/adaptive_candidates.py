@@ -1,4 +1,5 @@
-"""Candidate-strategy registry (B3): shadow challengers 101-108 and 109.
+"""Candidate-strategy registry (B3 + WP-52.8): shadow challengers
+101-109 and replay-only A1-A8 (201-208, provisional until Gate G1).
 
 Shadow / observation mode ONLY. Candidates never enter BASELINE_PARAMS,
 adaptive_policy.json tiers, strategy_rules.json, or the adaptive_daily.py
@@ -895,6 +896,186 @@ def _c109_exits(df):
 
 
 # ---------------------------------------------------------------------------
+# A1-A8 (201-208) — WP-52.8 replay-only pack, provisional until Gate G1
+# ---------------------------------------------------------------------------
+# Pre-registered BEFORE any replay run (2026-12-18, Junior Muse defaults;
+# SPRINT-W52-PLAN.md A-pack parameters were not available locally, Q1).
+# Eight distinct long-only daily-close swing families, chosen to differ
+# from the frozen seven and from C101-C109 and to match the J1 fitness
+# placeholders (201/204/205/206/207 bull, 202 pullback, 203 choppy,
+# 208 balanced). Status is replay_only: excluded from the live-shadow
+# default (live/candidate_shadow.default_strategies); they run only when
+# explicitly listed (--strategies 201,202) or in research replay.
+# Every A strategy carries a protective stop at entry close minus
+# stop_atr_mult x ATR(14) at entry, frozen for the trade, evaluated on
+# the daily close like C107. Signals use completed bars only.
+
+def _a_walk(df, entry_raw, exit_raw, stop_atr_mult, exit_reason):
+    """State-aware walk shared by A1-A8: entry_raw opens, then the first
+    of (close <= stop -> 'stop', exit_raw -> exit_reason) closes.
+    Returns (entry, exit_cond, stop_level, reasons) Series. No lookahead:
+    ATR(14) is taken at the entry bar and frozen."""
+    n = len(df)
+    entry = pd.Series(False, index=df.index)
+    exit_cond = pd.Series(False, index=df.index)
+    stop_level = pd.Series(np.nan, index=df.index, dtype=float)
+    reasons = pd.Series(None, index=df.index, dtype=object)
+    atr = _atr_wilder(df['high'], df['low'], df['close'], 14)
+    close = df['close'].astype(float)
+    entry_raw = entry_raw.fillna(False).astype(bool)
+    exit_raw = exit_raw.fillna(False).astype(bool)
+    holding = False
+    stop = None
+    for i in range(n):
+        if holding:
+            stop_level.iloc[i] = stop
+            if close.iloc[i] <= stop:
+                exit_cond.iloc[i] = True
+                reasons.iloc[i] = 'stop'
+                holding = False
+                stop = None
+            elif bool(exit_raw.iloc[i]):
+                exit_cond.iloc[i] = True
+                reasons.iloc[i] = exit_reason
+                holding = False
+                stop = None
+        if not holding and bool(entry_raw.iloc[i]) \
+                and pd.notna(atr.iloc[i]) and float(atr.iloc[i]) > 0:
+            entry.iloc[i] = True
+            holding = True
+            stop = float(close.iloc[i]) - stop_atr_mult * float(atr.iloc[i])
+            stop_level.iloc[i] = stop
+    return entry, exit_cond, stop_level, reasons
+
+
+def _a_frame(df, entry_raw, exit_raw, stop_atr_mult, exit_reason):
+    g = df.copy()
+    entry, exit_cond, stop_level, reasons = _a_walk(
+        df, entry_raw, exit_raw, stop_atr_mult, exit_reason)
+    g['entry_condition'] = entry
+    g['exit_condition'] = exit_cond
+    g['stop_level'] = stop_level
+    g['exit_reason'] = reasons
+    return g
+
+
+def _a201_raw(df):
+    """A1 volume-confirmed 55-session breakout (bull)."""
+    c = df['close'].astype(float)
+    prior_high = df['high'].astype(float).shift(1).rolling(55).max()
+    prior_low = df['low'].astype(float).shift(1).rolling(20).min()
+    vol_avg = df['volume'].astype(float).rolling(20).mean()
+    entry = (c > prior_high) & (c > _sma(c, 200)) \
+        & (df['volume'].astype(float) > 1.5 * vol_avg)
+    return entry, (c < prior_low)
+
+
+def _a202_raw(df):
+    """A2 pullback in an uptrend: cross back above SMA20 (pullback)."""
+    c = df['close'].astype(float)
+    sma20, sma50, sma200 = _sma(c, 20), _sma(c, 50), _sma(c, 200)
+    rsi = _rsi_wilder(c, 14)
+    cross_up = (c > sma20) & (c.shift(1) <= sma20.shift(1))
+    entry = cross_up & (c > sma50) & (sma50 > sma200) \
+        & (rsi >= 40) & (rsi <= 65)
+    return entry, (rsi > 70) | (c < sma20)
+
+
+def _a203_raw(df):
+    """A3 oversold bounce in a range: Williams %R(14) crosses up -80
+    while price is within 5% of SMA200 (choppy, not a falling knife)."""
+    c = df['close'].astype(float)
+    hh = df['high'].astype(float).rolling(14).max()
+    ll = df['low'].astype(float).rolling(14).min()
+    with np.errstate(divide='ignore', invalid='ignore'):
+        pct_r = (hh - c) / (hh - ll) * -100.0
+    entry = (pct_r >= -80) & (pct_r.shift(1) < -80) \
+        & ((c / _sma(c, 200) - 1.0).abs() <= 0.05)
+    return entry, (c >= _sma(c, 20))
+
+
+def _a204_raw(df):
+    """A4 63-session strength breakout: new 63d high + >=15% in 63d."""
+    c = df['close'].astype(float)
+    prior_high = df['high'].astype(float).shift(1).rolling(63).max()
+    ret63 = c / c.shift(63) - 1.0
+    sma50, sma200 = _sma(c, 50), _sma(c, 200)
+    entry = (c > prior_high) & (ret63 >= 0.15) & (sma50 > sma200) \
+        & (c > sma50)
+    return entry, (c < sma50)
+
+
+def _a205_raw(df):
+    """A5 NR7 volatility contraction, then 10-session breakout."""
+    c = df['close'].astype(float)
+    bar_range = df['high'].astype(float) - df['low'].astype(float)
+    nr7 = bar_range <= bar_range.rolling(7).min()
+    recent_nr7 = nr7.shift(1).rolling(3).max().fillna(0).astype(bool)
+    prior_high = df['high'].astype(float).shift(1).rolling(10).max()
+    entry = recent_nr7 & (c > prior_high) & (c > _sma(c, 50))
+    return entry, (c < _sma(c, 10))
+
+
+def _a206_raw(df):
+    """A6 defensive low-volatility trend: cross SMA50, vol20 < 25% ann."""
+    c = df['close'].astype(float)
+    sma50, sma200 = _sma(c, 50), _sma(c, 200)
+    logret = np.log(c / c.shift(1))
+    vol20 = logret.rolling(20).std(ddof=0) * np.sqrt(252)
+    cross_up = (c > sma50) & (c.shift(1) <= sma50.shift(1))
+    entry = cross_up & (c > sma200) & (vol20 < 0.25)
+    return entry, (c < sma50)
+
+
+def _a207_raw(df):
+    """A7 gap-and-go: gap up >=2%, close above open, volume expansion."""
+    c = df['close'].astype(float)
+    o = df['open'].astype(float)
+    gap = o / c.shift(1) - 1.0
+    vol_avg = df['volume'].astype(float).rolling(20).mean()
+    entry = (gap >= 0.02) & (c > o) & (c > _sma(c, 50)) \
+        & (df['volume'].astype(float) > 1.5 * vol_avg)
+    return entry, (c < _sma(c, 10))
+
+
+def _a208_raw(df):
+    """A8 balanced multi-factor score (>=4 of 5, transition in)."""
+    c = df['close'].astype(float)
+    sma20, sma50, sma200 = _sma(c, 20), _sma(c, 50), _sma(c, 200)
+    rsi = _rsi_wilder(c, 14)
+    macd = c.ewm(span=12, adjust=False).mean() \
+        - c.ewm(span=26, adjust=False).mean()
+    hist = macd - macd.ewm(span=9, adjust=False).mean()
+    vol_avg = df['volume'].astype(float).rolling(20).mean()
+    score = ((c > sma200).astype(int) + (sma20 > sma50).astype(int)
+             + ((rsi >= 50) & (rsi <= 70)).astype(int)
+             + (hist > 0).astype(int)
+             + (df['volume'].astype(float) > vol_avg).astype(int))
+    entry = (score >= 4) & (score.shift(1) < 4)
+    return entry, (score <= 1)
+
+
+_A_SPECS = {
+    201: (_a201_raw, 2.0, 'prior_20d_low_exit'),
+    202: (_a202_raw, 1.5, 'rsi_or_sma20_exit'),
+    203: (_a203_raw, 1.5, 'sma20_reversion_exit'),
+    204: (_a204_raw, 2.5, 'sma50_exit'),
+    205: (_a205_raw, 1.5, 'sma10_exit'),
+    206: (_a206_raw, 1.5, 'sma50_exit'),
+    207: (_a207_raw, 2.0, 'sma10_exit'),
+    208: (_a208_raw, 2.0, 'score_exit'),
+}
+
+
+def _make_a_entries(strategy):
+    def entries(df):
+        raw, mult, reason = _A_SPECS[strategy]
+        entry_raw, exit_raw = raw(df)
+        return _a_frame(df, entry_raw, exit_raw, mult, reason)
+    return entries
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -907,6 +1088,7 @@ CANDIDATE_STRATEGIES = {
         'id': 101, 'name': 'Minervini Trend Template + breakout',
         'source': 'Minervini, Trade Like a Stock Market Wizard (McGraw-Hill, 2013), Trend Template (8 criteria)',
         'tier': 'trend', 'warm_start_days': 252,
+        'family': 'trend_template_breakout', 'status': 'shadow',
         'params': {'sma_fast': 50, 'sma_mid': 150, 'sma_slow': 200, 'sma200_trend_lookback': 20,
                    'above_52w_low_pct': 30, 'within_52w_high_pct': 25, 'breakout_lookback': 20,
                    'rs_rank_min': 70},
@@ -922,6 +1104,7 @@ CANDIDATE_STRATEGIES = {
         'id': 102, 'name': 'Connors RSI(2) in uptrend',
         'source': 'Connors & Alvarez, Short Term Trading Strategies That Work (2008), 2-period RSI',
         'tier': 'fast_swing', 'warm_start_days': 200,
+        'family': 'oversold_pullback', 'status': 'shadow',
         'params': {'rsi_period': 2, 'rsi_entry': 10.0, 'sma_trend': 200, 'sma_exit': 5},
         'entries': _c102_entries, 'exits': _c102_exits, 'initial_stop': _NO_STOP,
         'notes': 'No stop in the published rule; risk is carried by position size and the fast SMA5 exit.',
@@ -930,6 +1113,7 @@ CANDIDATE_STRATEGIES = {
         'id': 103, 'name': 'Bollinger squeeze breakout (Method I)',
         'source': 'Bollinger, Bollinger on Bollinger Bands (McGraw-Hill, 2001), %b / BandWidth / Squeeze',
         'tier': 'fast_swing', 'warm_start_days': 126,
+        'family': 'volatility_squeeze_breakout', 'status': 'shadow',
         'params': {'bb_period': 20, 'bb_std': 2.0, 'squeeze_lookback': 126, 'squeeze_recent': 5},
         'entries': _c103_entries, 'exits': _c103_exits, 'initial_stop': _NO_STOP,
         'notes': 'Squeeze = BandWidth lowest in 126 sessions within the last 5 sessions; breakout gives direction.',
@@ -938,6 +1122,7 @@ CANDIDATE_STRATEGIES = {
         'id': 104, 'name': 'Wilder ADX/DMI trend',
         'source': "Wilder, New Concepts in Technical Trading Systems (1978), Directional Movement System",
         'tier': 'trend', 'warm_start_days': 200,
+        'family': 'directional_trend', 'status': 'shadow',
         'params': {'adx_period': 14, 'adx_entry': 25.0},
         'entries': _c104_entries, 'exits': _c104_exits, 'initial_stop': _NO_STOP,
         'notes': 'Entry is +DI crossing above -DI with ADX(14) > 25 (plan text). '
@@ -947,6 +1132,7 @@ CANDIDATE_STRATEGIES = {
         'id': 105, 'name': '12-1 cross-sectional momentum (adapted)',
         'source': 'Jegadeesh & Titman, "Returns to Buying Winners and Selling Losers", Journal of Finance 48(1), 65-91 (1993)',
         'tier': 'trend', 'warm_start_days': 252,
+        'family': 'cross_sectional_momentum', 'status': 'shadow',
         'params': {'formation_lookback': 252, 'skip_sessions': 21, 'top_decile': 0.10,
                    'exit_top_share': 0.30, 'hold_sessions': 63},
         'entries': _c105_entries, 'exits': _c105_exits, 'initial_stop': _NO_STOP,
@@ -964,6 +1150,7 @@ CANDIDATE_STRATEGIES = {
                   'Jegadeesh & Titman, "Returns to Buying Winners and Selling Losers", '
                   'Journal of Finance 48(1), 65-91 (1993)',
         'tier': 'trend', 'warm_start_days': 252,
+        'family': 'sector_adjusted_momentum', 'status': 'shadow',
         'params': {'formation_lookback': 252, 'skip_sessions': 21, 'top_n': 30,
                    'rebalance': 'monthly'},
         'entries': _c106_entries, 'exits': _c106_exits, 'initial_stop': _NO_STOP,
@@ -982,6 +1169,7 @@ CANDIDATE_STRATEGIES = {
         'source': 'MUSE-PLAN-adaptive-risk-fixes.md §1 (risk plan, 2026-11-22); '
                   'S4 = frozen strategy_4 (EMA20/50 cross with SMA200)',
         'tier': 'trend', 'warm_start_days': 200,
+        'family': 'trend_with_atr_stop', 'status': 'shadow',
         'params': {'ema_fast': 20, 'ema_slow': 50, 'sma_trend': 200,
                    'atr_period': 14, 'stop_atr_mult': 2.0},
         'entries': _c107_entries, 'exits': _c107_exits,
@@ -1001,6 +1189,7 @@ CANDIDATE_STRATEGIES = {
         'source': 'MUSE-PLAN-adaptive-risk-fixes.md §2 (risk plan, 2026-11-22); '
                   'S4 = frozen strategy_4 (EMA20/50 cross with SMA200)',
         'tier': 'trend', 'warm_start_days': 200,
+        'family': 'trend_with_time_stop', 'status': 'shadow',
         'params': {'ema_fast': 20, 'ema_slow': 50, 'sma_trend': 200,
                    'time_stop_sessions': 20},
         'entries': _c108_entries, 'exits': _c108_exits,
@@ -1020,6 +1209,7 @@ CANDIDATE_STRATEGIES = {
         'source': 'MUSE-PLAN-adaptive-risk-fixes.md §3 (risk plan, 2026-11-22); '
                   'S4 = frozen strategy_4 (EMA20/50 cross with SMA200)',
         'tier': 'trend', 'warm_start_days': 200,
+        'family': 'trend_with_vol_sizing', 'status': 'shadow',
         'params': {'ema_fast': 20, 'ema_slow': 50, 'sma_trend': 200,
                    'atr_period': 14, 'risk_budget_inr': 5000,
                    'max_notional_inr': 50000},
@@ -1035,6 +1225,109 @@ CANDIDATE_STRATEGIES = {
                  'less when the value cap binds (very stable stocks). First '
                  'candidate with ATR-based sizing; the other candidates use '
                  'the frozen Rs 50,000 fixed sizing.',    },
+    201: {
+        'id': 201, 'name': 'A1 Volume-confirmed 55-session breakout',
+        'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
+        'tier': 'trend', 'warm_start_days': 200,
+        'family': 'volume_breakout', 'status': 'replay_only',
+        'params': {'breakout_lookback': 55, 'exit_lookback': 20,
+                   'sma_trend': 200, 'volume_mult': 1.5,
+                   'atr_period': 14, 'stop_atr_mult': 2.0},
+        'entries': _make_a_entries(201), 'exits': _make_a_entries(201),
+        'initial_stop': {'type': 'protective_stop',
+                         'definition': 'Exit at entry close - 2.0 x ATR(14) at entry, or below the prior 20-session low.'},
+        'notes': 'Replay-only. Close above the prior 55-session high, above SMA200, volume above 1.5x its 20-session average.',
+    },
+    202: {
+        'id': 202, 'name': 'A2 Pullback cross above SMA20 in uptrend',
+        'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
+        'tier': 'fast_swing', 'warm_start_days': 200,
+        'family': 'pullback_reclaim', 'status': 'replay_only',
+        'params': {'sma_fast': 20, 'sma_mid': 50, 'sma_trend': 200,
+                   'rsi_period': 14, 'rsi_entry_min': 40, 'rsi_entry_max': 65,
+                   'rsi_exit': 70, 'atr_period': 14, 'stop_atr_mult': 1.5},
+        'entries': _make_a_entries(202), 'exits': _make_a_entries(202),
+        'initial_stop': {'type': 'protective_stop',
+                         'definition': 'Exit at entry close - 1.5 x ATR(14) at entry, RSI14 above 70, or below SMA20.'},
+        'notes': 'Replay-only. Pullback reclaim: cross above SMA20 while above SMA50 above SMA200, RSI14 40-65.',
+    },
+    203: {
+        'id': 203, 'name': 'A3 Williams %R oversold bounce in range',
+        'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
+        'tier': 'fast_swing', 'warm_start_days': 200,
+        'family': 'range_mean_reversion', 'status': 'replay_only',
+        'params': {'williams_period': 14, 'williams_entry': -80,
+                   'sma200_band_pct': 0.05, 'sma_trend': 200,
+                   'sma_exit': 20, 'atr_period': 14, 'stop_atr_mult': 1.5},
+        'entries': _make_a_entries(203), 'exits': _make_a_entries(203),
+        'initial_stop': {'type': 'protective_stop',
+                         'definition': 'Exit at entry close - 1.5 x ATR(14) at entry, or at/above SMA20.'},
+        'notes': 'Replay-only. %R(14) crosses up through -80 while price is within 5% of SMA200.',
+    },
+    204: {
+        'id': 204, 'name': 'A4 63-session strength breakout',
+        'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
+        'tier': 'trend', 'warm_start_days': 200,
+        'family': 'strength_breakout', 'status': 'replay_only',
+        'params': {'lookback': 63, 'min_return_63': 0.15,
+                   'sma_mid': 50, 'sma_trend': 200,
+                   'atr_period': 14, 'stop_atr_mult': 2.5},
+        'entries': _make_a_entries(204), 'exits': _make_a_entries(204),
+        'initial_stop': {'type': 'protective_stop',
+                         'definition': 'Exit at entry close - 2.5 x ATR(14) at entry, or below SMA50.'},
+        'notes': 'Replay-only. New 63-session high with at least +15% over 63 sessions, SMA50 above SMA200.',
+    },
+    205: {
+        'id': 205, 'name': 'A5 NR7 contraction breakout',
+        'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
+        'tier': 'fast_swing', 'warm_start_days': 60,
+        'family': 'volatility_contraction_breakout', 'status': 'replay_only',
+        'params': {'nr_lookback': 7, 'nr_recent_sessions': 3,
+                   'breakout_lookback': 10, 'sma_trend': 50, 'sma_exit': 10,
+                   'atr_period': 14, 'stop_atr_mult': 1.5},
+        'entries': _make_a_entries(205), 'exits': _make_a_entries(205),
+        'initial_stop': {'type': 'protective_stop',
+                         'definition': 'Exit at entry close - 1.5 x ATR(14) at entry, or below SMA10.'},
+        'notes': 'Replay-only. Narrowest range in 7 sessions within the last 3, then close above the prior 10-session high above SMA50.',
+    },
+    206: {
+        'id': 206, 'name': 'A6 Defensive low-volatility trend',
+        'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
+        'tier': 'trend', 'warm_start_days': 200,
+        'family': 'low_volatility_trend', 'status': 'replay_only',
+        'params': {'sma_mid': 50, 'sma_trend': 200, 'vol_lookback': 20,
+                   'vol_max_ann': 0.25, 'atr_period': 14,
+                   'stop_atr_mult': 1.5},
+        'entries': _make_a_entries(206), 'exits': _make_a_entries(206),
+        'initial_stop': {'type': 'protective_stop',
+                         'definition': 'Exit at entry close - 1.5 x ATR(14) at entry, or below SMA50.'},
+        'notes': 'Replay-only. Cross above SMA50, above SMA200, 20-session annualised volatility below 25%.',
+    },
+    207: {
+        'id': 207, 'name': 'A7 Gap-and-go momentum',
+        'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
+        'tier': 'fast_swing', 'warm_start_days': 60,
+        'family': 'gap_momentum', 'status': 'replay_only',
+        'params': {'gap_min': 0.02, 'volume_mult': 1.5, 'sma_trend': 50,
+                   'sma_exit': 10, 'atr_period': 14, 'stop_atr_mult': 2.0},
+        'entries': _make_a_entries(207), 'exits': _make_a_entries(207),
+        'initial_stop': {'type': 'protective_stop',
+                         'definition': 'Exit at entry close - 2.0 x ATR(14) at entry, or below SMA10.'},
+        'notes': 'Replay-only. Gap up at least 2%, close above open and SMA50, volume above 1.5x its 20-session average.',
+    },
+    208: {
+        'id': 208, 'name': 'A8 Balanced multi-factor score',
+        'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
+        'tier': 'trend', 'warm_start_days': 200,
+        'family': 'multi_factor_score', 'status': 'replay_only',
+        'params': {'score_entry': 4, 'score_exit': 1, 'sma_fast': 20,
+                   'sma_mid': 50, 'sma_trend': 200, 'rsi_period': 14,
+                   'atr_period': 14, 'stop_atr_mult': 2.0},
+        'entries': _make_a_entries(208), 'exits': _make_a_entries(208),
+        'initial_stop': {'type': 'protective_stop',
+                         'definition': 'Exit at entry close - 2.0 x ATR(14) at entry, or score at/below 1.'},
+        'notes': 'Replay-only. Score of trend, SMA alignment, RSI14 50-70, MACD histogram and volume; enter on transition to at least 4 of 5.',
+    },
 }
 
 
@@ -1078,10 +1371,55 @@ def candidate_signals(strategy, df, universe=None, entry_dates=None, sector_map=
         out['qty'] = en['qty'].fillna(0).astype(int)
     if 'atr14_at_entry' in en.columns:
         out['atr14_at_entry'] = en['atr14_at_entry']
+    if 'stop_level' in ex.columns:
+        # A1-A8 protective stop in force (NaN when not holding).
+        out['stop_level'] = ex['stop_level']
+    if 'exit_reason' in ex.columns:
+        out['exit_reason'] = ex['exit_reason']
     return out
 
 
+def live_shadow_strategies():
+    """Candidate ids in the live-shadow default: shadow status only.
+    Replay-only A1-A8 (201-208) are excluded; they run only when an
+    operator explicitly lists them."""
+    return sorted(s for s, c in CANDIDATE_STRATEGIES.items()
+                  if c.get('status') != 'replay_only')
+
+
+def replay_only_strategies():
+    return sorted(s for s, c in CANDIDATE_STRATEGIES.items()
+                  if c.get('status') == 'replay_only')
+
+
+def all_strategy_ids():
+    """All 24 strategy ids: frozen seven + C101-C109 + A1-A8."""
+    return list(range(1, 8)) + sorted(CANDIDATE_STRATEGIES)
+
+
+def _regime_fit(strategy):
+    """Regime fit from the J1 strategy_fitness.json matrix (provisional
+    G1). Missing/unreadable matrix -> unclassified, never guessed."""
+    import json
+    from pathlib import Path
+    try:
+        matrix = json.loads(
+            (Path(__file__).resolve().parent
+             / 'strategy_fitness.json').read_text())
+        row = matrix['strategies'][str(int(strategy))]
+        return {regime: row[regime]
+                for regime in ('bull', 'pullback', 'choppy', 'bear')}
+    except Exception:
+        return {regime: 'unclassified'
+                for regime in ('bull', 'pullback', 'choppy', 'bear')}
+
+
 def registry_summary():
-    """JSON-safe summary of the registry (no callables)."""
-    return {s: {k: v for k, v in c.items() if k not in ('entries', 'exits')}
-            for s, c in sorted(CANDIDATE_STRATEGIES.items())}
+    """JSON-safe summary of the registry (no callables). Every row
+    carries id, name, family, regime_fit and status."""
+    out = {}
+    for s, c in sorted(CANDIDATE_STRATEGIES.items()):
+        row = {k: v for k, v in c.items() if k not in ('entries', 'exits')}
+        row['regime_fit'] = _regime_fit(s)
+        out[s] = row
+    return out
