@@ -2,6 +2,43 @@
 import json,math,time
 from pathlib import Path
 SCHEMA="CREATE TABLE IF NOT EXISTS paper_history_gap_checks(namespace TEXT NOT NULL,symbol TEXT NOT NULL,trade_date TEXT NOT NULL,checked_at TEXT NOT NULL,outcome TEXT NOT NULL,retry_after TEXT NOT NULL,details_json TEXT NOT NULL,PRIMARY KEY(namespace,symbol,trade_date))"
+def extreme_sql(n,agg):
+ """Per-symbol MIN/MAX(trade_date) seeks, batched n per statement
+ (WP-52.3). Each scalar subquery is one seek on
+ daily_ohlcv_symbol_trade_date_idx reading a single index entry,
+ replacing the GROUP BY symbol form that scanned the whole index
+ (~1M rows read) to answer the same question. Args: symbol twice
+ per UNION ALL arm."""
+ # Alias keeps the old coverage column names (dmax / first).
+ alias='dmax' if agg=='MAX' else 'first'
+ arm='SELECT ? symbol,(SELECT '+agg+'(trade_date) FROM daily_ohlcv WHERE symbol=?) '+alias
+ return ' UNION ALL '.join([arm]*n)
+def coverage_extremes(db,symbols,agg):
+ """{symbol: MIN/MAX trade_date} for symbols that have bars."""
+ out={}
+ for i in range(0,len(symbols),50):
+  part=symbols[i:i+50];args=[]
+  for s in part:args+=[s,s]
+  alias='dmax' if agg=='MAX' else 'first'
+  for r in db.query(extreme_sql(len(part),agg),args):
+   if r[alias] is not None:out[r['symbol']]=r[alias]
+ return out
+def presence_sql(n):
+ """Coverage window rows for n symbols in one statement: each IN
+ element is a seek on daily_ohlcv_symbol_trade_date_idx. Carries the
+ OHLC columns so invalid bars are judged from the same rows,
+ instead of a second trade_date-range scan over the whole window."""
+ return 'SELECT symbol,trade_date,open,high,low,close,volume,source,loaded_at FROM daily_ohlcv WHERE symbol IN ('+','.join('?'*n)+') AND trade_date>=? AND trade_date<=?'
+def _invalid_bar(r):
+ """The old SQL invalid predicate, in Python, NULL semantics kept:
+ a comparison involving NULL is not true, and scalar MAX/MIN with a
+ NULL argument is NULL, so such a row was not invalid in SQL and is
+ not invalid here."""
+ o,h,l,c=r['open'],r['high'],r['low'],r['close']
+ if any(v is not None and v<=0 for v in (o,h,l,c)):return True
+ if None not in (h,o,c,l) and h<max(o,c,l):return True
+ if None not in (l,o,c,h) and l>min(o,c,h):return True
+ return False
 def ranges(days,e):
  days=sorted(days);out=[]
  while days:
@@ -11,11 +48,12 @@ def ranges(days,e):
 def repair(e,db,api,target,budget=20,deadline_seconds=240,progress=None):
  db.batch([(SCHEMA,())]);t=e.now();start=time.monotonic();bench=e.pf.benchmark(e,db,target);dates=sorted(bench.trade_date.tolist())[-253:] if not bench.empty else []
  if not dates or dates[-1]!=str(target):return {'status':'benchmark_unavailable','requests':0}
- syms=e.universe();presence={s:set() for s in syms};earliest={r['symbol']:r['first'] for r in db.query('SELECT symbol,MIN(trade_date) first FROM daily_ohlcv GROUP BY symbol')}
+ syms=e.universe();presence={s:set() for s in syms};earliest=coverage_extremes(db,syms,'MIN');invalid={}
  for i in range(0,len(syms),50):
   part=syms[i:i+50]
-  for r in db.query('SELECT symbol,trade_date FROM daily_ohlcv WHERE symbol IN ('+','.join('?'*len(part))+') AND trade_date>=? AND trade_date<=?',part+[dates[0],str(target)]):presence[r['symbol']].add(r['trade_date'])
- invalid={(r['symbol'],r['trade_date']):r for r in db.query('SELECT symbol,trade_date,open,high,low,close,volume,source,loaded_at FROM daily_ohlcv WHERE trade_date>=? AND trade_date<=? AND (open<=0 OR high<=0 OR low<=0 OR close<=0 OR high<MAX(open,close,low) OR low>MIN(open,close,high))',(dates[0],str(target))) if r['symbol'] in presence}
+  for r in db.query(presence_sql(len(part)),part+[dates[0],str(target)]):
+   presence[r['symbol']].add(r['trade_date'])
+   if _invalid_bar(r):invalid[(r['symbol'],r['trade_date'])]=r
  for (sym,day) in invalid:presence[sym].discard(day)
  checks={(r['symbol'],r['trade_date']):r for r in db.query('SELECT symbol,trade_date,outcome,retry_after FROM paper_history_gap_checks WHERE namespace=? AND trade_date>=? AND trade_date<=?',(e.NS,dates[0],str(target)))}
  missing={s:sorted(set(dates)-presence[s]) for s in syms};todo={s:[d for d in days if (s,d) not in checks or checks[s,d]['retry_after']<=t.isoformat()] for s,days in missing.items()}

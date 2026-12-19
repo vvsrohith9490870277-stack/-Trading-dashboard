@@ -1061,5 +1061,65 @@ class SingleNode(unittest.TestCase):
         self.assertIsNone(db.helper, 'helper left open after the scan')
 
 
+
+class FetchOnceCounting(unittest.TestCase):
+    """WP-52.3: one bar-read pass per scan. Counting every query
+    statement that reads daily_ohlcv during a golden-fixture scan:
+    the snapshot build (ceil(692/11)=63 statements) plus the
+    1-statement target-date probe, and nothing in pass A/B.
+    Baseline pass A/B alone was 2*ceil(692/10)=140 statements, each
+    spawning a node db.mjs child. Watermarks are read once."""
+
+    def test_one_bar_read_pass_and_watermarks_once(self):
+        import tempfile
+        old_ns, old_now = e.NS, e.now
+        e.NS, e.now = NS, lambda: T
+        path = HERE / ('test_rendermem_fetchonce_%s.sqlite'
+                       % uuid.uuid4().hex)
+        old_env = os.environ.get('PAPER_BAR_SNAPSHOT_DIR')
+        try:
+            build_golden_db(path)
+            with tempfile.TemporaryDirectory() as snap_dir:
+                os.environ['PAPER_BAR_SNAPSHOT_DIR'] = snap_dir
+                db = e.DB(str(path))
+                counts = {'bar': 0, 'watermarks': 0}
+                orig = db._call_per_process
+
+                def counting(a):
+                    sql = a.get('sql') or ''
+                    if a.get('action') == 'query':
+                        if 'FROM daily_ohlcv' in sql:
+                            counts['bar'] += 1
+                        if (sql.startswith('SELECT')
+                                and 'FROM paper_watermarks' in sql):
+                            counts['watermarks'] += 1
+                    return orig(a)
+
+                db._call_per_process = counting
+                try:
+                    report = e.scan(db, DummyApi())
+                finally:
+                    db._call_per_process = orig
+                    db.close_helper()
+                files = list(Path(snap_dir).glob('bar-snapshot-*.sqlite'))
+                self.assertLessEqual(len(files), 2)
+            print('fetch-once bar statements: %d, watermark reads: %d'
+                  % (counts['bar'], counts['watermarks']))
+            self.assertGreater(report['signals_queued'], 0)
+            # 63 build + 1 probe; at least halved vs the 140 baseline.
+            self.assertLessEqual(counts['bar'], 64)
+            self.assertLessEqual(counts['bar'] * 2, 140)
+            self.assertEqual(counts['watermarks'], 1)
+        finally:
+            if old_env is None:
+                os.environ.pop('PAPER_BAR_SNAPSHOT_DIR', None)
+            else:
+                os.environ['PAPER_BAR_SNAPSHOT_DIR'] = old_env
+            e.NS, e.now = old_ns, old_now
+            path.unlink(missing_ok=True)
+            for suffix in ('-wal', '-shm', '-journal'):
+                Path(str(path) + suffix).unlink(missing_ok=True)
+
+
 if __name__ == '__main__':
     unittest.main()

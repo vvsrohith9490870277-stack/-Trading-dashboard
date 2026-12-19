@@ -262,6 +262,46 @@ class DailyOhlcvTests(PlanAssertions, unittest.TestCase):
         self.assertFalse(any(l.startswith('SCAN') for l in pt), pt)
 
 
+    def test_coverage_seeks_use_symbol_index(self):
+        # WP-52.3: sync/repair coverage is per-symbol seeks on
+        # daily_ohlcv_symbol_trade_date_idx, not a GROUP BY symbol
+        # scan of the whole index or a trade_date-range scan.
+        import history_repair as hr
+        c = self._ohlcv_conn()
+        c.execute(self._index_sql())
+        syms = ['SYM%03d-EQ' % s for s in range(50)]
+        for agg in ('MIN', 'MAX'):
+            args = []
+            for sym in syms:
+                args += [sym, sym]
+            lines = plan(c, hr.extreme_sql(len(syms), agg), args)
+            self.assertTrue(any(
+                'SEARCH daily_ohlcv USING COVERING INDEX '
+                'daily_ohlcv_symbol_trade_date_idx' in l
+                for l in lines), lines)
+            self.assertFalse(any(l.startswith('SCAN daily_ohlcv')
+                                 for l in lines), lines)
+        lines = plan(c, hr.presence_sql(len(syms)),
+                     syms + ['2025-06-01', '2025-09-01'])
+        self.assertTrue(any('daily_ohlcv_symbol_trade_date_idx' in l
+                            for l in lines), lines)
+        self.assertFalse(any(l.startswith('SCAN daily_ohlcv')
+                             for l in lines), lines)
+        # Snapshot probe: one PK-prefix seek on the target date.
+        lines = plan(c, 'SELECT COUNT(*) n,SUM(close) sc,'
+                        'SUM(volume) sv FROM daily_ohlcv '
+                        'WHERE trade_date=?', ('2025-09-01',))
+        self.assertTrue(any(l.startswith('SEARCH daily_ohlcv')
+                            for l in lines), lines)
+        self.assertFalse(any(l.startswith('SCAN daily_ohlcv')
+                             for l in lines), lines)
+        # The whole-index GROUP BY form must not come back.
+        for name in ('engine.py', 'history_repair.py'):
+            src = (ROOT / name).read_text()
+            self.assertNotIn('FROM daily_ohlcv GROUP BY symbol', src,
+                             name)
+
+
 # ---------------------------------------------------------------------------
 class HealthTests(PlanAssertions, unittest.TestCase):
     def test_last_quote_query_is_one_index_seek(self):
