@@ -32,7 +32,7 @@ function mockNetwork({compareFails = false, shadow = null} = {}) {
     if (u.startsWith('/api/dashboard')) {
       const view = new URLSearchParams(u.split('?')[1]).get('view');
       if (view === 'overview') return {ok: true, json: async () => overview};
-      if (view === 'analytics') return {ok: true, json: async () => ({adaptive: {shadow_candidates: shadow}})};
+      if (view === 'analytics') return {ok: true, json: async () => ({adaptive: {shadow_candidates: shadow}, book: 'adaptive', evidence: 'live_shadow', available: true, strategies: (shadow?.candidates ?? []).map(c => ({strategy: c.strategy, closed_trades: c.closed_trades, wins: c.wins, gross_paise: c.net_pnl_paise, open_positions: 0, win_rate: c.closed_trades ? c.wins / c.closed_trades * 100 : null}))})};
       return {ok: true, json: async () => ({total: 0, page: 1, limit: 25, rows: []})};
     }
     if (compareFails && u === '/data/adaptive-compare.json') return {ok: false, json: async () => ({})};
@@ -47,13 +47,14 @@ const monthly = (rows) => rows.map(([period, closed, winRate, mean]) => ({period
 describe('adaptive logic', () => {
   it('candidate rows have no live metrics when shadow tables are empty, never synthetic', () => {
     const rows = candidateRows(realCatalogue, emptyShadow);
-    expect(rows.map(r => r.id)).toEqual([101, 102, 103, 104, 105, 106, 107, 108, 109]);
+    expect(rows.map(r => r.id)).toEqual([101, 102, 103, 104, 105, 106, 107, 108, 109, 201, 202, 203, 204, 205, 206, 207, 208]);
     for (const r of rows) {
       expect(r.winRate).toBeNull();
       expect(r.trades).toBeNull();
       expect(r.netPnlPaise).toBeNull();
       expect(r.live).toBeNull();
-      expect(r.missingReason).toMatch(/not available yet/);
+      // C101-C109: not available yet; A1-A8: replay-only explicit N/A.
+      expect(r.missingReason).toMatch(r.id >= 200 ? /replay-only.*N\/A/ : /not available yet/);
       expect(r.synthetic).toBeUndefined();
     }
     expect(rows.find(r => r.id === 107).name).toMatch(/protective stop/);
@@ -166,11 +167,12 @@ describe('adaptive engine screen', () => {
     for (const name of ['Minervini Trend Template', 'Connors RSI(2)', 'Bollinger squeeze', 'Wilder ADX', '12-1 cross-sectional', 'Sector-adjusted 12-1']) {
       expect(screen.getAllByText(name, {exact: false}).length).toBeGreaterThanOrEqual(1);
     }
-    expect(screen.getAllByText('not available yet').length).toBeGreaterThan(10);
+    expect(screen.getAllByText(/not available yet/).length).toBeGreaterThan(2);
+    expect(screen.getAllByText('N/A').length).toBeGreaterThan(10);
     expect(screen.queryByText(/Synthetic fixture/)).toBeNull();
     expect(screen.queryByText('-4.86%', {exact: false})).toBeNull();
-    // 9 candidates: 101-108 and 109, each with no live metrics and
-    // promotion not yet evaluated on live data.
+    // 17 candidates: C101-C109 shadow + A1-A8 replay-only, each with
+    // no live metrics; promotion not yet evaluated on live data.
     expect(screen.getAllByText('not yet evaluated on live data').length).toBeGreaterThanOrEqual(9);
     expect(screen.queryByRole('button', {name: /promote|demote/i})).toBeNull();
   });
@@ -208,7 +210,8 @@ describe('adaptive engine screen', () => {
     mockNetwork({shadow: null});
     render(<AdaptiveEngine/>);
     await screen.findByText('Adaptive candidates', {selector: 'h2'});
-    expect(screen.getAllByText('not available yet').length).toBeGreaterThan(10);
+    expect(screen.getAllByText(/not available yet/).length).toBeGreaterThan(2);
+    expect(screen.getAllByText('N/A').length).toBeGreaterThan(10);
     expect(screen.queryByText(/Synthetic fixture/)).toBeNull();
     expect(screen.getByText('Main 7 strategies — the comparison')).toBeInTheDocument();
   });

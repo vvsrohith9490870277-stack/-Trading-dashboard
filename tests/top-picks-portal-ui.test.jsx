@@ -51,8 +51,8 @@ function mockNetwork(ov = topPicksOverview) {
 const apiCalls = calls => calls.filter(([u]) => u.startsWith('/api/dashboard'));
 
 describe('top_picks book helpers', () => {
-  it('exports the three books and label', () => {
-    expect(BOOKS).toEqual(['paper_v2', 'top_picks', 'paper_v1']);
+  it('exports the four books and label', () => {
+    expect(BOOKS).toEqual(['paper_v2', 'top_picks', 'paper_v1', 'adaptive']); // J6 4th book; Top Picks itself unchanged
     expect(TOP_PICKS_BOOK).toBe('top_picks');
     expect(TOP_PICKS_LABEL).toBe('Top Picks · 1/strategy (filtered paper_v2)');
     expect(ACTIVE_BOOK).toBe('paper_v2');

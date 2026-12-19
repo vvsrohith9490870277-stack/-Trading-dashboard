@@ -1,10 +1,10 @@
 import {useMemo, useState} from 'react';
 import {ArrowLeft, Check, X} from 'lucide-react';
 import {Link, runIdFor, stockHref} from './router';
-import {TOP_PICKS_BOOK, TOP_PICKS_LABEL, bookFromSearch, withBook} from './book';
+import {ADAPTIVE_BOOK, ADAPTIVE_LABEL, TOP_PICKS_BOOK, TOP_PICKS_LABEL, bookFromSearch, withBook} from './book';
 import {symbolCandidates, useAllPages, useDashboard, useStatic} from './data';
 import {closedStats, openStats, withoutDemo} from './paper-vs-research';
-import {fmt, inr, istTime, pct, signedInr, strategyName, STRATEGY_HUES, ticker, tone} from './format';
+import {fmt, inr, istTime, pct, signedInr, strategyCode, strategyHue, strategyName, ticker, tone} from './format';
 import {Blank, Callout, Loading, Section, SortTable, Tabs, Tag, Tile} from './ui';
 import {Columns, Spark} from './charts';
 import {analyzeTrades, descriptions, tradePlan} from '../backtestMath';
@@ -66,7 +66,7 @@ function SavedBacktest({file, strategyId, sym, runId}) {
 export default function StockDetail({route, refreshKey}) {
   const {symbol, runId} = route;
   const book = bookFromSearch(window.location.search);
-  const bookLabel = book === TOP_PICKS_BOOK ? TOP_PICKS_LABEL : book;
+  const bookLabel = book === TOP_PICKS_BOOK ? TOP_PICKS_LABEL : book === ADAPTIVE_BOOK ? ADAPTIVE_LABEL : book;
   const history = useStatic('/data/historical.json');
   const catalog = useStatic('/data/strategy-catalog.json');
   const candidates = symbolCandidates(symbol);
@@ -112,7 +112,8 @@ export default function StockDetail({route, refreshKey}) {
     </div>
     {route.params.get('runId') && !runId && <Callout tone="warn">The runId in the link is not recognised. Showing live data and the saved footprint only.</Callout>}
     <Tabs label="Stock sections" value={tab} onChange={setTab} items={[...(runId ? [['run', runId.kind === 'hist' ? 'Backtest run' : 'Live scan run']] : []), ['live', 'Paper ledger', myPositions.length + myFills.length], ['footprint', 'Across strategies']]}/>
-    {tab === 'run' && runId?.kind === 'hist' && (backtest.loading || history.loading ? <Loading label="Loading saved backtest…"/> : backtest.data ? <SavedBacktest file={backtest.data} strategyId={strategyId} sym={resolved} runId={runId.raw}/>
+    {tab === 'run' && runId?.adaptive && runId?.kind === 'hist' && <Blank title={`N/A — no saved per-stock backtest for ${strategyCode(strategyId)} ${strategyName(strategyId)}`} text="Adaptive run ids are shadow/replay research evidence only, never orders. The saved backtest export covers only the Paper V2 frozen seven; per-stock adaptive evidence is not available here and is never invented."/>}
+    {tab === 'run' && !runId?.adaptive && runId?.kind === 'hist' && (backtest.loading || history.loading ? <Loading label="Loading saved backtest…"/> : backtest.data ? <SavedBacktest file={backtest.data} strategyId={strategyId} sym={resolved} runId={runId.raw}/>
       : (() => { const f = footprint.find(r => r.strategy === strategyId); return <>
         <Callout tone="info">{ticker(resolved)} was not matched by {strategyName(strategyId)} on {runId.asOf}, so no per-trade file was exported. Summary statistics from the same run are shown instead.</Callout>
         {f?.closed ? <div className="ad-tiles"><Tile label="Closed trades" value={fmt(f.closed, 0)}/><Tile label="Win rate" value={pct(f.winRate)}/><Tile label="Mean / trade" value={pct(f.mean, 2, true)} tone={tone(f.mean)}/><Tile label="Best / worst" value={`${pct(f.best, 1, true)} / ${pct(f.worst, 1, true)}`}/></div> : <Blank title="No closed trades for this stock in this run"/>}</>; })())}
@@ -122,7 +123,7 @@ export default function StockDetail({route, refreshKey}) {
     {tab === 'live' && <>
       <Section eyebrow={bookLabel} title="Open positions in this stock">
         {positions.error ? <Callout tone="error">{positions.error}</Callout> : <SortTable caption="positions" rows={myPositions} columns={[
-          {key: 'strategy', title: 'Strategy', render: v => <span className="ad-strat"><i style={{background: STRATEGY_HUES[v - 1]}}/>{strategyName(v)}</span>},
+          {key: 'strategy', title: 'Strategy', render: v => <span className="ad-strat"><i style={{background: strategyHue(v)}}/>{strategyName(v)}</span>},
           {key: 'qty', title: 'Qty', align: 'right'}, {key: 'entry_price', title: 'Entry', align: 'right', render: v => inr(v)},
           {key: 'mark_price', title: 'Mark', align: 'right', render: v => inr(v)}, {key: 'unrealized_pnl', title: 'Unrealized', align: 'right', render: v => <span className={`ad-${tone(v)}`}>{signedInr(v)}</span>},
           {key: 'entry_at', title: 'Opened', render: v => istTime(v)},
@@ -139,7 +140,7 @@ export default function StockDetail({route, refreshKey}) {
     </>}
     {tab === 'footprint' && <Section className="ad-ledger-palette ad-pvr" eyebrow={history.data ? `Saved runs · ${history.data.asOf}` : 'Saved runs'} title="How each strategy traded this stock: research vs paper">
       {history.error ? <Callout tone="error">{history.error}</Callout> : !history.data ? <Loading/> : <SortTable caption="footprint" rows={footprint} rowKey={r => r.strategy} columns={[
-        {key: 'strategy', title: 'Strategy', render: v => <Link className="ad-link" href={withBook(stockHref(resolved, runIdFor(history.data.asOf, v)), book)}><span className="ad-strat"><i style={{background: STRATEGY_HUES[v - 1]}}/>{strategyName(v)}</span></Link>},
+        {key: 'strategy', title: 'Strategy', render: v => <Link className="ad-link" href={withBook(stockHref(resolved, runIdFor(history.data.asOf, v)), book)}><span className="ad-strat"><i style={{background: strategyHue(v)}}/>{strategyName(v)}</span></Link>},
         {key: 'closed', title: 'Closed', align: 'right', render: v => fmt(v, 0)}, {key: 'winRate', title: 'Win', align: 'right', render: v => pct(v)},
         {key: 'mean', title: 'Mean', align: 'right', render: ret}, {key: 'best', title: 'Best', align: 'right', render: ret}, {key: 'worst', title: 'Worst', align: 'right', render: ret},
         {key: 'matched', title: 'Matched', render: (v, r) => (v ? <Tag tone="good">{r.held ? 'held' : 'fresh'}</Tag> : '—')},

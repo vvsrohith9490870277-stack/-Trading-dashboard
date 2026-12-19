@@ -29,12 +29,17 @@ export function parseRoute(pathname, search = '') {
 }
 
 // Runs are addressed as "<kind>-<date>-s<strategy>":
-//   hist-2026-11-06-s3  saved backtest export (public/data), as-of date of the export
-//   scan-2026-11-09-s3  live completed-bar qualifier scan stored in Turso, bar date of the scan
+//   hist-2026-11-06-s3    saved backtest export (public/data), as-of date of the export
+//   scan-2026-11-09-s3    live completed-bar qualifier scan stored in Turso, bar date of the scan
+//   hist-2026-12-17-s101  adaptive shadow candidate (101-109)
+//   hist-2026-12-17-s201  adaptive replay-only A-pack (201-208)
+// Adaptive run ids are research evidence only, never orders.
 export function runIdFor(asOf, strategyId, kind = 'hist') { return `${kind}-${asOf}-s${strategyId}`; }
 export function parseRunId(value) {
-  const m = /^(hist|scan)-(\d{4}-\d{2}-\d{2})-s([1-7])$/.exec(value ?? '');
-  return m ? {raw: value, kind: m[1], asOf: m[2], strategyId: Number(m[3])} : null;
+  const m = /^(hist|scan)-(\d{4}-\d{2}-\d{2})-s([1-7]|10[1-9]|20[1-8])$/.exec(value ?? '');
+  if (!m) return null;
+  const strategyId = Number(m[3]);
+  return {raw: value, kind: m[1], asOf: m[2], strategyId, adaptive: strategyId >= 101};
 }
 
 export function stockHref(symbol, runId) {

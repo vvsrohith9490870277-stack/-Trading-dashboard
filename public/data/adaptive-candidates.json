@@ -1,9 +1,9 @@
 {
   "_provenance": {
-    "generated_from": "automation/paper-trading/adaptive_candidates.py CANDIDATE_STRATEGIES (ids 101-108 and 109)",
-    "generated_by": "python3 -c import of the registry, run 2026-11-24; no metrics are in this file, only registry facts (name, source, tier, warm-up, params, notes)",
-    "status": "shadow_only: candidates never enter BASELINE_PARAMS, adaptive_policy.json tiers, strategy_rules.json or the spawn loop; they are evaluated only in shadow",
-    "note": "S9 PEAD is parked (no free point-in-time EPS feed) and is NOT a candidate; S8 Connors RSI(2) is candidate C102"
+    "generated_from": "J5 branch feat/adaptive-pack-a-w52 (07a039b) automation/paper-trading/adaptive_candidates.py registry_summary()",
+    "generated_by": "git show feat/adaptive-pack-a-w52:automation/paper-trading/adaptive_candidates.py > /tmp/j5reg/adaptive_candidates.py; cp automation/paper-trading/strategy_fitness.json /tmp/j5reg/; python3 -c import registry_summary, dump {candidates: [summary[k] for k in sorted(summary)]} (J6, 2026-12-18); no metrics in this file, only registry facts",
+    "status": "101-109 shadow; 201-208 replay_only (A1-A8, provisional until Gate G1); candidates never place orders and Paper V2 frozen strategies 1-7 are not in this book",
+    "note": "registry_summary() returns the 17 adaptive candidates; all_strategy_ids() is 24 including frozen 1-7, which are deliberately excluded here"
   },
   "candidates": [
     {
@@ -12,6 +12,8 @@
       "source": "Minervini, Trade Like a Stock Market Wizard (McGraw-Hill, 2013), Trend Template (8 criteria)",
       "tier": "trend",
       "warm_start_days": 252,
+      "family": "trend_template_breakout",
+      "status": "shadow",
       "params": {
         "sma_fast": 50,
         "sma_mid": 150,
@@ -22,9 +24,18 @@
         "breakout_lookback": 20,
         "rs_rank_min": 70
       },
-      "adapted": false,
+      "initial_stop": {
+        "type": "none_indicator_exit",
+        "definition": "No fixed stop; exits are indicator-based (see exits). Reporting R uses the 2x ATR(14)-based 1R convention (plan \u00a74.4, Grok Q3)."
+      },
+      "rs_rank_label": "derived_rs_rank (in-universe)",
       "notes": "Full 8-criterion template. Criterion 8 uses derived_rs_rank (in-universe), NOT IBD's rating: percentile (0-100) of the 252-session return within the eligible universe on the same bar; missing history -> criterion 8 not_evaluable (rs_rank_unavailable) for that stock only.",
-      "status": "shadow_only"
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "not",
+        "bear": "not"
+      }
     },
     {
       "id": 102,
@@ -32,15 +43,25 @@
       "source": "Connors & Alvarez, Short Term Trading Strategies That Work (2008), 2-period RSI",
       "tier": "fast_swing",
       "warm_start_days": 200,
+      "family": "oversold_pullback",
+      "status": "shadow",
       "params": {
         "rsi_period": 2,
         "rsi_entry": 10.0,
         "sma_trend": 200,
         "sma_exit": 5
       },
-      "adapted": false,
+      "initial_stop": {
+        "type": "none_indicator_exit",
+        "definition": "No fixed stop; exits are indicator-based (see exits). Reporting R uses the 2x ATR(14)-based 1R convention (plan \u00a74.4, Grok Q3)."
+      },
       "notes": "No stop in the published rule; risk is carried by position size and the fast SMA5 exit.",
-      "status": "shadow_only"
+      "regime_fit": {
+        "bull": "partial",
+        "pullback": "best",
+        "choppy": "partial",
+        "bear": "not"
+      }
     },
     {
       "id": 103,
@@ -48,15 +69,25 @@
       "source": "Bollinger, Bollinger on Bollinger Bands (McGraw-Hill, 2001), %b / BandWidth / Squeeze",
       "tier": "fast_swing",
       "warm_start_days": 126,
+      "family": "volatility_squeeze_breakout",
+      "status": "shadow",
       "params": {
         "bb_period": 20,
         "bb_std": 2.0,
         "squeeze_lookback": 126,
         "squeeze_recent": 5
       },
-      "adapted": false,
+      "initial_stop": {
+        "type": "none_indicator_exit",
+        "definition": "No fixed stop; exits are indicator-based (see exits). Reporting R uses the 2x ATR(14)-based 1R convention (plan \u00a74.4, Grok Q3)."
+      },
       "notes": "Squeeze = BandWidth lowest in 126 sessions within the last 5 sessions; breakout gives direction.",
-      "status": "shadow_only"
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "partial",
+        "bear": "not"
+      }
     },
     {
       "id": 104,
@@ -64,13 +95,23 @@
       "source": "Wilder, New Concepts in Technical Trading Systems (1978), Directional Movement System",
       "tier": "trend",
       "warm_start_days": 200,
+      "family": "directional_trend",
+      "status": "shadow",
       "params": {
         "adx_period": 14,
         "adx_entry": 25.0
       },
-      "adapted": false,
+      "initial_stop": {
+        "type": "none_indicator_exit",
+        "definition": "No fixed stop; exits are indicator-based (see exits). Reporting R uses the 2x ATR(14)-based 1R convention (plan \u00a74.4, Grok Q3)."
+      },
       "notes": "Entry is +DI crossing above -DI with ADX(14) > 25 (plan text). Wilder's extreme-point rule is NOT applied (daily-close harness).",
-      "status": "shadow_only"
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "not",
+        "bear": "not"
+      }
     },
     {
       "id": 105,
@@ -78,6 +119,8 @@
       "source": "Jegadeesh & Titman, \"Returns to Buying Winners and Selling Losers\", Journal of Finance 48(1), 65-91 (1993)",
       "tier": "trend",
       "warm_start_days": 252,
+      "family": "cross_sectional_momentum",
+      "status": "shadow",
       "params": {
         "formation_lookback": 252,
         "skip_sessions": 21,
@@ -85,9 +128,18 @@
         "exit_top_share": 0.3,
         "hold_sessions": 63
       },
+      "initial_stop": {
+        "type": "none_indicator_exit",
+        "definition": "No fixed stop; exits are indicator-based (see exits). Reporting R uses the 2x ATR(14)-based 1R convention (plan \u00a74.4, Grok Q3)."
+      },
       "adapted": true,
       "notes": "ADAPTED, not the paper's exact rule: the paper is cross-sectional (rank all stocks, buy the top decile); this single-name version ranks the Track A universe by 12-1 return. Rank is evaluated at monthly rebalances (first session of each month) in a state-aware walk; the 63-session hold expiry comes from the actual entry only. Needs the full universe panel.",
-      "status": "shadow_only"
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "not",
+        "bear": "not"
+      }
     },
     {
       "id": 106,
@@ -95,22 +147,34 @@
       "source": "Ceta Research, \"Sector-adjusted momentum, India (BSE/NSE, 2000-2025)\"; Jegadeesh & Titman, \"Returns to Buying Winners and Selling Losers\", Journal of Finance 48(1), 65-91 (1993)",
       "tier": "trend",
       "warm_start_days": 252,
+      "family": "sector_adjusted_momentum",
+      "status": "shadow",
       "params": {
         "formation_lookback": 252,
         "skip_sessions": 21,
         "top_n": 30,
         "rebalance": "monthly"
       },
-      "adapted": false,
+      "initial_stop": {
+        "type": "none_indicator_exit",
+        "definition": "No fixed stop; exits are indicator-based (see exits). Reporting R uses the 2x ATR(14)-based 1R convention (plan \u00a74.4, Grok Q3)."
+      },
       "notes": "Sector-adjusted variant of 12-1 momentum: rank by the 12-1 return MINUS the stock's sector average 12-1 return; buy the top 30 at each monthly rebalance, exit at the next rebalance when the stock drops out of the top 30. No 63-session expiry (the published sector-adjusted rule has none). Different ranking from C105 (whole-market rank), so not a duplicate of C105. Needs the full universe panel AND a symbol->sector map (explicit sector_map, or a sector/industry column on the universe frame); with no usable map it enters nothing.",
-      "status": "shadow_only"
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "not",
+        "bear": "not"
+      }
     },
     {
       "id": 107,
       "name": "Dual MA crossover (S4) + 2x ATR(14) protective stop",
-      "source": "MUSE-PLAN-adaptive-risk-fixes.md §1 (risk plan, 2026-11-22); S4 = frozen strategy_4 (EMA20/50 cross with SMA200)",
+      "source": "MUSE-PLAN-adaptive-risk-fixes.md \u00a71 (risk plan, 2026-11-22); S4 = frozen strategy_4 (EMA20/50 cross with SMA200)",
       "tier": "trend",
       "warm_start_days": 200,
+      "family": "trend_with_atr_stop",
+      "status": "shadow",
       "params": {
         "ema_fast": 20,
         "ema_slow": 50,
@@ -118,32 +182,52 @@
         "atr_period": 14,
         "stop_atr_mult": 2.0
       },
-      "adapted": false,
-      "notes": "Mirrors S4 exactly (EMA20/50 cross-up above SMA200 for entry, cross-down for exit) plus a protective stop: entry close − 2 × ATR(14) at the entry bar. The ATR is taken at entry and frozen for the trade (not trailing); the stop is evaluated on the daily close, the same convention as the frozen exits. First candidate with a fixed stop; the other candidates have no fixed stop.",
-      "status": "shadow_only"
+      "initial_stop": {
+        "type": "protective_stop",
+        "definition": "Exit at entry price \u2212 2 \u00d7 ATR(14) at entry, or on the S4 cross-down, whichever comes first. 1R = qty \u00d7 2 \u00d7 ATR(14) at entry."
+      },
+      "notes": "Mirrors S4 exactly (EMA20/50 cross-up above SMA200 for entry, cross-down for exit) plus a protective stop: entry close \u2212 2 \u00d7 ATR(14) at the entry bar. The ATR is taken at entry and frozen for the trade (not trailing); the stop is evaluated on the daily close, the same convention as the frozen exits. First candidate with a fixed stop; the other candidates have no fixed stop.",
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "not",
+        "bear": "partial"
+      }
     },
     {
       "id": 108,
       "name": "Dual MA crossover (S4) + 20-session time stop (not profitable)",
-      "source": "MUSE-PLAN-adaptive-risk-fixes.md §2 (risk plan, 2026-11-22); S4 = frozen strategy_4 (EMA20/50 cross with SMA200)",
+      "source": "MUSE-PLAN-adaptive-risk-fixes.md \u00a72 (risk plan, 2026-11-22); S4 = frozen strategy_4 (EMA20/50 cross with SMA200)",
       "tier": "trend",
       "warm_start_days": 200,
+      "family": "trend_with_time_stop",
+      "status": "shadow",
       "params": {
         "ema_fast": 20,
         "ema_slow": 50,
         "sma_trend": 200,
         "time_stop_sessions": 20
       },
-      "adapted": false,
+      "initial_stop": {
+        "type": "none_indicator_exit",
+        "definition": "No fixed stop; exits are indicator-based (see exits). Reporting R uses the 2x ATR(14)-based 1R convention (plan \u00a74.4, Grok Q3)."
+      },
       "notes": "Mirrors S4 exactly (EMA20/50 cross-up above SMA200 for entry, cross-down for exit) plus a time stop: exit after 20 sessions if the trade is not profitable (close <= entry price), or on the S4 cross-down, whichever comes first. The 20-session value is the plan's suggested value, not a policy value. No protective price stop in C108 (a later candidate may combine the stop and the time stop). \"Not profitable\" is judged on the daily close only; charges/slippage are applied by the simulator at fill, not in this signal-level check.",
-      "status": "shadow_only"
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "not",
+        "bear": "not"
+      }
     },
     {
       "id": 109,
       "name": "Dual MA crossover (S4) + ATR-based position sizing",
-      "source": "MUSE-PLAN-adaptive-risk-fixes.md §3 (risk plan, 2026-11-22); S4 = frozen strategy_4 (EMA20/50 cross with SMA200)",
+      "source": "MUSE-PLAN-adaptive-risk-fixes.md \u00a73 (risk plan, 2026-11-22); S4 = frozen strategy_4 (EMA20/50 cross with SMA200)",
       "tier": "trend",
       "warm_start_days": 200,
+      "family": "trend_with_vol_sizing",
+      "status": "shadow",
       "params": {
         "ema_fast": 20,
         "ema_slow": 50,
@@ -154,10 +238,246 @@
       },
       "initial_stop": {
         "type": "none_indicator_exit",
-        "definition": "No fixed stop; exits are indicator-based (see exits). Reporting R uses the 2x ATR(14)-based 1R convention (plan §4.4, Grok Q3)."
+        "definition": "No fixed stop; exits are indicator-based (see exits). Reporting R uses the 2x ATR(14)-based 1R convention (plan \u00a74.4, Grok Q3)."
       },
-      "notes": "Mirrors S4 exactly (EMA20/50 cross-up above SMA200 for entry, cross-down for exit) plus ATR-based sizing: qty = risk budget / (2 x ATR(14) at entry), capped so qty x entry price never exceeds Rs 50,000 per trade. Risk budget Rs 5,000 = 1% of the Rs 5,00,000 sleeve capital — a CHOICE, not a policy value, flagged for Senior/Grok to confirm. The Rs 50,000 per-trade maximum and the Rs 5 lakh per-strategy cap do not change. Risk per trade is the budget when the ATR formula binds, less when the value cap binds (very stable stocks). First candidate with ATR-based sizing; the other candidates use the frozen Rs 50,000 fixed sizing.",
-      "status": "shadow_only"
+      "notes": "Mirrors S4 exactly (EMA20/50 cross-up above SMA200 for entry, cross-down for exit) plus ATR-based sizing: qty = risk budget / (2 x ATR(14) at entry), capped so qty x entry price never exceeds Rs 50,000 per trade. Risk budget Rs 5,000 = 1% of the Rs 5,00,000 sleeve capital \u2014 a CHOICE, not a policy value, flagged for Senior/Grok to confirm. The Rs 50,000 per-trade maximum and the Rs 5 lakh per-strategy cap do not change. Risk per trade is the budget when the ATR formula binds, less when the value cap binds (very stable stocks). First candidate with ATR-based sizing; the other candidates use the frozen Rs 50,000 fixed sizing.",
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "not",
+        "bear": "partial"
+      }
+    },
+    {
+      "id": 201,
+      "name": "A1 Volume-confirmed 55-session breakout",
+      "source": "WP-52.8 A-pack pre-registered provisional (Gate G1)",
+      "tier": "trend",
+      "warm_start_days": 200,
+      "family": "volume_breakout",
+      "status": "replay_only",
+      "params": {
+        "breakout_lookback": 55,
+        "exit_lookback": 20,
+        "sma_trend": 200,
+        "volume_mult": 1.5,
+        "atr_period": 14,
+        "stop_atr_mult": 2.0
+      },
+      "initial_stop": {
+        "type": "protective_stop",
+        "definition": "Exit at entry close - 2.0 x ATR(14) at entry, or below the prior 20-session low."
+      },
+      "notes": "Replay-only. Close above the prior 55-session high, above SMA200, volume above 1.5x its 20-session average.",
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "not",
+        "bear": "not"
+      }
+    },
+    {
+      "id": 202,
+      "name": "A2 Pullback cross above SMA20 in uptrend",
+      "source": "WP-52.8 A-pack pre-registered provisional (Gate G1)",
+      "tier": "fast_swing",
+      "warm_start_days": 200,
+      "family": "pullback_reclaim",
+      "status": "replay_only",
+      "params": {
+        "sma_fast": 20,
+        "sma_mid": 50,
+        "sma_trend": 200,
+        "rsi_period": 14,
+        "rsi_entry_min": 40,
+        "rsi_entry_max": 65,
+        "rsi_exit": 70,
+        "atr_period": 14,
+        "stop_atr_mult": 1.5
+      },
+      "initial_stop": {
+        "type": "protective_stop",
+        "definition": "Exit at entry close - 1.5 x ATR(14) at entry, RSI14 above 70, or below SMA20."
+      },
+      "notes": "Replay-only. Pullback reclaim: cross above SMA20 while above SMA50 above SMA200, RSI14 40-65.",
+      "regime_fit": {
+        "bull": "partial",
+        "pullback": "best",
+        "choppy": "partial",
+        "bear": "not"
+      }
+    },
+    {
+      "id": 203,
+      "name": "A3 Williams %R oversold bounce in range",
+      "source": "WP-52.8 A-pack pre-registered provisional (Gate G1)",
+      "tier": "fast_swing",
+      "warm_start_days": 200,
+      "family": "range_mean_reversion",
+      "status": "replay_only",
+      "params": {
+        "williams_period": 14,
+        "williams_entry": -80,
+        "sma200_band_pct": 0.05,
+        "sma_trend": 200,
+        "sma_exit": 20,
+        "atr_period": 14,
+        "stop_atr_mult": 1.5
+      },
+      "initial_stop": {
+        "type": "protective_stop",
+        "definition": "Exit at entry close - 1.5 x ATR(14) at entry, or at/above SMA20."
+      },
+      "notes": "Replay-only. %R(14) crosses up through -80 while price is within 5% of SMA200.",
+      "regime_fit": {
+        "bull": "partial",
+        "pullback": "partial",
+        "choppy": "best",
+        "bear": "not"
+      }
+    },
+    {
+      "id": 204,
+      "name": "A4 63-session strength breakout",
+      "source": "WP-52.8 A-pack pre-registered provisional (Gate G1)",
+      "tier": "trend",
+      "warm_start_days": 200,
+      "family": "strength_breakout",
+      "status": "replay_only",
+      "params": {
+        "lookback": 63,
+        "min_return_63": 0.15,
+        "sma_mid": 50,
+        "sma_trend": 200,
+        "atr_period": 14,
+        "stop_atr_mult": 2.5
+      },
+      "initial_stop": {
+        "type": "protective_stop",
+        "definition": "Exit at entry close - 2.5 x ATR(14) at entry, or below SMA50."
+      },
+      "notes": "Replay-only. New 63-session high with at least +15% over 63 sessions, SMA50 above SMA200.",
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "not",
+        "bear": "not"
+      }
+    },
+    {
+      "id": 205,
+      "name": "A5 NR7 contraction breakout",
+      "source": "WP-52.8 A-pack pre-registered provisional (Gate G1)",
+      "tier": "fast_swing",
+      "warm_start_days": 60,
+      "family": "volatility_contraction_breakout",
+      "status": "replay_only",
+      "params": {
+        "nr_lookback": 7,
+        "nr_recent_sessions": 3,
+        "breakout_lookback": 10,
+        "sma_trend": 50,
+        "sma_exit": 10,
+        "atr_period": 14,
+        "stop_atr_mult": 1.5
+      },
+      "initial_stop": {
+        "type": "protective_stop",
+        "definition": "Exit at entry close - 1.5 x ATR(14) at entry, or below SMA10."
+      },
+      "notes": "Replay-only. Narrowest range in 7 sessions within the last 3, then close above the prior 10-session high above SMA50.",
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "partial",
+        "bear": "not"
+      }
+    },
+    {
+      "id": 206,
+      "name": "A6 Defensive low-volatility trend",
+      "source": "WP-52.8 A-pack pre-registered provisional (Gate G1)",
+      "tier": "trend",
+      "warm_start_days": 200,
+      "family": "low_volatility_trend",
+      "status": "replay_only",
+      "params": {
+        "sma_mid": 50,
+        "sma_trend": 200,
+        "vol_lookback": 20,
+        "vol_max_ann": 0.25,
+        "atr_period": 14,
+        "stop_atr_mult": 1.5
+      },
+      "initial_stop": {
+        "type": "protective_stop",
+        "definition": "Exit at entry close - 1.5 x ATR(14) at entry, or below SMA50."
+      },
+      "notes": "Replay-only. Cross above SMA50, above SMA200, 20-session annualised volatility below 25%.",
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "not",
+        "bear": "partial"
+      }
+    },
+    {
+      "id": 207,
+      "name": "A7 Gap-and-go momentum",
+      "source": "WP-52.8 A-pack pre-registered provisional (Gate G1)",
+      "tier": "fast_swing",
+      "warm_start_days": 60,
+      "family": "gap_momentum",
+      "status": "replay_only",
+      "params": {
+        "gap_min": 0.02,
+        "volume_mult": 1.5,
+        "sma_trend": 50,
+        "sma_exit": 10,
+        "atr_period": 14,
+        "stop_atr_mult": 2.0
+      },
+      "initial_stop": {
+        "type": "protective_stop",
+        "definition": "Exit at entry close - 2.0 x ATR(14) at entry, or below SMA10."
+      },
+      "notes": "Replay-only. Gap up at least 2%, close above open and SMA50, volume above 1.5x its 20-session average.",
+      "regime_fit": {
+        "bull": "best",
+        "pullback": "partial",
+        "choppy": "not",
+        "bear": "not"
+      }
+    },
+    {
+      "id": 208,
+      "name": "A8 Balanced multi-factor score",
+      "source": "WP-52.8 A-pack pre-registered provisional (Gate G1)",
+      "tier": "trend",
+      "warm_start_days": 200,
+      "family": "multi_factor_score",
+      "status": "replay_only",
+      "params": {
+        "score_entry": 4,
+        "score_exit": 1,
+        "sma_fast": 20,
+        "sma_mid": 50,
+        "sma_trend": 200,
+        "rsi_period": 14,
+        "atr_period": 14,
+        "stop_atr_mult": 2.0
+      },
+      "initial_stop": {
+        "type": "protective_stop",
+        "definition": "Exit at entry close - 2.0 x ATR(14) at entry, or score at/below 1."
+      },
+      "notes": "Replay-only. Score of trend, SMA alignment, RSI14 50-70, MACD histogram and volume; enter on transition to at least 4 of 5.",
+      "regime_fit": {
+        "bull": "partial",
+        "pullback": "partial",
+        "choppy": "partial",
+        "bear": "partial"
+      }
     }
   ]
 }

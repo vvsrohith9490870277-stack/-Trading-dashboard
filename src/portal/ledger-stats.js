@@ -1,3 +1,5 @@
+import {strategiesFor} from './book';
+
 // Pure, testable summaries of the complete paper record. Inputs are rows exactly as returned by
 // /api/dashboard (trades, fills). Nothing is estimated: a figure whose inputs are missing is null.
 const IST_DAY = new Intl.DateTimeFormat('en-CA', {timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit'});
@@ -258,4 +260,16 @@ export function openRisk(positions) {
   return {positions: positions.length, priced, unpriced,
     riskToStop: positions.length ? risk : 0,
     unpricedValue, deployed: deployedKnown ? deployed : null};
+}
+
+// Per-strategy breakdown for a book (J6): every strategy in
+// strategiesFor(book) gets a row, even with no closed trades, so an
+// adaptive strategy with no evidence renders explicit zeros/N/A in
+// the table instead of disappearing. Paper books: exactly seven.
+export function strategyBreakdown(trades, book) {
+  const grouped = new Map(groupBy(trades, r => Number(r.strategy)).map(g => [g.key, g]));
+  return strategiesFor(book, trades).map(id => grouped.get(id) ?? {
+    key: id, trades: 0, wins: 0, losses: 0, pnl: 0, valued: 0,
+    winRate: null, avgHoldHours: null, allocation: 0, profit: 0, loss: 0,
+  });
 }

@@ -1,0 +1,90 @@
+{
+  "readAt": "2026-12-17T11:00:00.000Z",
+  "namespace": "paper_v2",
+  "book": "top_picks",
+  "isArchive": false,
+  "day": "2026-12-17",
+  "market": {
+    "open": false,
+    "label": "NSE session closed"
+  },
+  "cappedLedger": null,
+  "totals": {
+    "filledOrders": 7,
+    "closedTrades": 0,
+    "todayFills": 0,
+    "openPositions": 7,
+    "realized": 0,
+    "unrealized": 0,
+    "total": 0,
+    "daily": null,
+    "staleMarks": 0,
+    "missingMarks": 0,
+    "pendingSignals": 0
+  },
+  "closedStats": {
+    "count": 0,
+    "winRate": null,
+    "averageHoldDays": null,
+    "matchedClosures": 0
+  },
+  "signalsToday": 0,
+  "performance": [
+    {
+      "strategy": 1,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    },
+    {
+      "strategy": 2,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    },
+    {
+      "strategy": 3,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    },
+    {
+      "strategy": 4,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    },
+    {
+      "strategy": 5,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    },
+    {
+      "strategy": 6,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    },
+    {
+      "strategy": 7,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    }
+  ],
+  "positions": [],
+  "dailyHistory": [],
+  "recentFills": [],
+  "recentSignals": [],
+  "lastRuns": [],
+  "quoteAudit": [],
+  "demoTrades": []
+}

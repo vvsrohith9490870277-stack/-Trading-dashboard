@@ -5,11 +5,24 @@
 // tables are empty or unavailable the screen shows "not available yet" —
 // never the synthetic 21 Nov 2026 fixture numbers that used to be loaded
 // from public/data/adaptive-compare.json (JM-9). A missing value is null.
+import {ADAPTIVE_BOOK, strategiesFor} from './book';
+
 export const NOT_AVAILABLE = 'not available';
 export const NOT_AVAILABLE_YET = 'not available yet';
 export const PROMOTION_NOT_EVALUATED = 'not yet evaluated on live data';
-export const MAIN_IDS = [1, 2, 3, 4, 5, 6, 7];
-export const CANDIDATE_IDS = [101, 102, 103, 104, 105, 106, 107, 108, 109];
+export const MAIN_IDS = strategiesFor('paper_v2');
+// Registry-driven (J6): 101-109 shadow + 201-208 replay-only = 17.
+// Never a hard-coded LIMIT 9; a loaded catalogue can extend this set.
+export const CANDIDATE_IDS = strategiesFor(ADAPTIVE_BOOK);
+export const SHADOW_IDS = CANDIDATE_IDS.filter(id => id < 200);
+export const REPLAY_ONLY_IDS = CANDIDATE_IDS.filter(id => id >= 200);
+// Evidence kinds are always shown one at a time and never summed:
+// live-shadow (forward, observed) vs replay (historical simulation).
+export const EVIDENCE_KINDS = [
+  {id: 'live_shadow', label: 'Live shadow'},
+  {id: 'replay', label: 'Replay'},
+];
+export const evidenceLabel = kind => EVIDENCE_KINDS.find(k => k.id === kind)?.label ?? 'Live shadow';
 // The compare's own floor: below this a sample is labelled insufficient_sample.
 export const MIN_TRADES_FOR_SAMPLE = 30;
 
@@ -28,7 +41,7 @@ export function candidateRows(catalogue, shadow) {
   const list = catalogue?.candidates ?? [];
   const live = new Map((shadow?.candidates ?? []).map(c => [Number(c.strategy), c]));
   const state = shadowState(shadow);
-  return CANDIDATE_IDS.map(id => {
+  return strategiesFor(ADAPTIVE_BOOK, catalogue).map(id => {
     const meta = list.find(c => Number(c.id) === id) ?? null;
     const row = live.get(id) ?? null;
     const closed = row ? Number(row.closed_trades ?? 0) : null;
@@ -37,7 +50,7 @@ export function candidateRows(catalogue, shadow) {
       name: meta?.name ?? `Candidate ${id}`,
       source: meta?.source ?? null, tier: meta?.tier ?? null,
       warmStartDays: meta?.warm_start_days ?? null,
-      status: meta?.status ?? 'shadow_only',
+      status: meta?.status ?? (id >= 200 ? 'replay_only' : 'shadow'),
       live: row,
       tradeDate: row?.trade_date ?? null,
       equityPaise: row?.equity_paise ?? null,
@@ -47,9 +60,56 @@ export function candidateRows(catalogue, shadow) {
       meanReturn: null, avgHoldDays: null,
       sampleLabel: row ? (closed >= MIN_TRADES_FOR_SAMPLE ? 'sufficient' : 'insufficient_sample') : null,
       missingReason: row ? null
+        : id >= 200 ? 'replay-only — no live shadow row (N/A)'
         : state === 'live' ? 'no live shadow row for this candidate yet'
         : state === 'empty' ? 'live shadow tables are empty — not available yet'
         : 'live shadow read unavailable — not available yet',
+    };
+  });
+}
+
+// Evidence rows for ONE kind at a time (live_shadow or replay), aligned
+// with Senior Muse server/adaptive-analytics.mjs (86b68a40): the payload
+// carries evidence as a STRING ('live_shadow'|'replay', selected by the
+// evidence= query param) and per-strategy metrics in performance[]
+// (overview: closedTrades/winRate/realized rupees/openPositions) or
+// strategies[] (analytics: closed_trades/wins/gross_paise=net shadow
+// paise/open_positions/win_rate). A payload for the other kind, a missing
+// payload, or a zero-activity row is explicit N/A — kinds never summed.
+export function evidenceRows(catalogue, payload, kind = 'live_shadow') {
+  const label = evidenceLabel(kind);
+  const list = catalogue?.candidates ?? [];
+  const matches = payload && typeof payload.evidence === 'string' && payload.evidence === kind;
+  const raw = matches ? (payload.performance ?? payload.strategies ?? []) : [];
+  const rowsById = new Map(raw.map(c => [Number(c.strategy ?? c.id), c]));
+  return strategiesFor(ADAPTIVE_BOOK, catalogue).map(id => {
+    const meta = list.find(c => Number(c.id) === id) ?? null;
+    const r = rowsById.get(id) ?? null;
+    const closed = r ? Number(r.closedTrades ?? r.closed_trades ?? 0) : null;
+    const open = r ? Number(r.openPositions ?? r.open_positions ?? 0) : null;
+    const active = r && (closed > 0 || open > 0);
+    const row = active ? r : null;
+    return {
+      id, kind: 'candidate', evidence: kind,
+      name: meta?.name ?? `Candidate ${id}`,
+      source: meta?.source ?? null, tier: meta?.tier ?? null,
+      family: meta?.family ?? null, regimeFit: meta?.regime_fit ?? null,
+      warmStartDays: meta?.warm_start_days ?? null,
+      status: meta?.status ?? (id >= 200 ? 'replay_only' : 'shadow'),
+      live: kind === 'live_shadow' ? row : null,
+      row,
+      tradeDate: null,
+      equityPaise: null,
+      trades: row ? closed : null,
+      openPositions: row ? open : null,
+      winRate: row && closed > 0 ? (r.winRate ?? r.win_rate ?? (r.wins !== undefined ? Number(r.wins) / closed * 100 : null)) : null,
+      netPnlPaise: row ? (r.realized !== undefined && r.realized !== null ? Math.round(Number(r.realized) * 100) : (r.gross_paise ?? r.net_pnl_paise ?? null)) : null,
+      meanReturn: null, avgHoldDays: null,
+      sampleLabel: row ? (closed >= MIN_TRADES_FOR_SAMPLE ? 'sufficient' : 'insufficient_sample') : null,
+      missingReason: row ? null
+        : kind === 'live_shadow' && id >= 200 ? 'replay-only — no live shadow evidence (N/A)'
+        : !matches ? `${label} evidence not available — N/A`
+        : `no ${label.toLowerCase()} activity for this strategy yet — N/A`,
     };
   });
 }
@@ -60,7 +120,7 @@ export function candidateRows(catalogue, shadow) {
 // top/bottom trades, which would not be an average over all trades.
 export function mainRows(history) {
   const list = history?.strategies ?? [];
-  return MAIN_IDS.map(id => {
+  return strategiesFor('paper_v2', history).map(id => {
     const s = list.find(x => Number(x.id) === id) ?? null;
     const m = s?.metrics ?? null;
     return {
@@ -79,11 +139,12 @@ export function mainRows(history) {
 }
 
 // Filter health: is live shadow data present and complete enough to judge?
-export function adaptiveHealth(shadow) {
+export function adaptiveHealth(shadow, catalogue) {
   const state = shadowState(shadow);
   if (state === 'unavailable') return {available: false, state, checks: [{label: 'Live shadow tables', value: NOT_AVAILABLE_YET, ok: false}]};
   const present = new Set((shadow.candidates ?? []).map(c => Number(c.strategy)));
-  const missing = CANDIDATE_IDS.filter(id => !present.has(id));
+  const eligible = strategiesFor(ADAPTIVE_BOOK, catalogue).filter(id => id < 200);
+  const missing = eligible.filter(id => !present.has(id));
   const insufficient = (shadow.candidates ?? [])
     .filter(c => Number(c.closed_trades ?? 0) < MIN_TRADES_FOR_SAMPLE)
     .map(c => Number(c.strategy));
@@ -97,8 +158,8 @@ export function adaptiveHealth(shadow) {
       {label: 'Live shadow tables', value: state === 'live' ? 'rows present' : 'empty', ok: state === 'live'},
       {label: 'Latest live shadow date', value: shadow.latest_trade_date ?? NOT_AVAILABLE_YET, ok: Boolean(shadow.latest_trade_date)},
       {label: 'Forward shadow days observed', value: String(shadow.days_observed ?? 0), ok: Number(shadow.days_observed) > 0},
-      {label: 'Candidates with a live shadow row', value: `${CANDIDATE_IDS.length - missing.length} of ${CANDIDATE_IDS.length}`, ok: missing.length === 0},
-      {label: 'Candidates with a sufficient sample', value: `${present.size - insufficient.length} of ${CANDIDATE_IDS.length}`, ok: present.size > 0 && insufficient.length === 0},
+      {label: 'Shadow candidates with a live shadow row', value: `${eligible.length - missing.length} of ${eligible.length} (A1-A8 are replay-only, N/A live)`, ok: missing.length === 0},
+      {label: 'Shadow candidates with a sufficient sample', value: `${present.size - insufficient.length} of ${eligible.length}`, ok: present.size > 0 && insufficient.length === 0},
     ],
   };
 }
@@ -116,7 +177,7 @@ export function mainHealth(history) {
     checks: [
       {label: 'Research export', value: history.asOf ? `as of ${history.asOf}` : 'loaded', ok: Boolean(history.asOf)},
       {label: 'Universe coverage', value: `${c.current ?? '?'} current of ${c.universe ?? '?'} (missing ${c.missing ?? '?'}, stale ${c.stale ?? '?'})`, ok: Number(c.missing) === 0 && Number(c.stale) === 0},
-      {label: 'Strategies verified', value: `${verification.length} of 7`, ok: verification.length === 7},
+      {label: 'Strategies verified', value: `${verification.length} of ${MAIN_IDS.length}`, ok: verification.length === MAIN_IDS.length},
       {label: 'Caveats recorded', value: String((history.caveats ?? []).length), ok: true},
     ],
   };

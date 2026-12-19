@@ -1,0 +1,159 @@
+{
+  "readAt": "2026-12-17T11:00:00.000Z",
+  "namespace": "paper_v2",
+  "book": "paper_v2",
+  "isArchive": false,
+  "day": "2026-12-17",
+  "market": {
+    "open": false,
+    "label": "NSE session closed"
+  },
+  "cappedLedger": {
+    "available": true,
+    "master_capital_paise": 350000000,
+    "sleeve_capital_paise": 50000000,
+    "cash_paise": 343000000,
+    "market_value_paise": 7000000,
+    "equity_paise": 350000000,
+    "headline_net_pnl_paise": 0,
+    "capital_return_pct": 0,
+    "max_positions_per_sleeve": 9,
+    "sleeve_count": 7,
+    "sleeves": {
+      "1": {
+        "cash_paise": 49000000,
+        "market_value_paise": 1000000,
+        "equity_paise": 50000000,
+        "net_pnl_paise": 0,
+        "open_positions": 1,
+        "slots_max": 9
+      },
+      "2": {
+        "cash_paise": 49000000,
+        "market_value_paise": 1000000,
+        "equity_paise": 50000000,
+        "net_pnl_paise": 0,
+        "open_positions": 1,
+        "slots_max": 9
+      },
+      "3": {
+        "cash_paise": 49000000,
+        "market_value_paise": 1000000,
+        "equity_paise": 50000000,
+        "net_pnl_paise": 0,
+        "open_positions": 1,
+        "slots_max": 9
+      },
+      "4": {
+        "cash_paise": 49000000,
+        "market_value_paise": 1000000,
+        "equity_paise": 50000000,
+        "net_pnl_paise": 0,
+        "open_positions": 1,
+        "slots_max": 9
+      },
+      "5": {
+        "cash_paise": 49000000,
+        "market_value_paise": 1000000,
+        "equity_paise": 50000000,
+        "net_pnl_paise": 0,
+        "open_positions": 1,
+        "slots_max": 9
+      },
+      "6": {
+        "cash_paise": 49000000,
+        "market_value_paise": 1000000,
+        "equity_paise": 50000000,
+        "net_pnl_paise": 0,
+        "open_positions": 1,
+        "slots_max": 9
+      },
+      "7": {
+        "cash_paise": 49000000,
+        "market_value_paise": 1000000,
+        "equity_paise": 50000000,
+        "net_pnl_paise": 0,
+        "open_positions": 1,
+        "slots_max": 9
+      }
+    }
+  },
+  "totals": {
+    "filledOrders": 7,
+    "closedTrades": 0,
+    "todayFills": 0,
+    "openPositions": 7,
+    "realized": 0,
+    "unrealized": 0,
+    "total": 0,
+    "daily": null,
+    "staleMarks": 0,
+    "missingMarks": 0,
+    "pendingSignals": 0
+  },
+  "closedStats": {
+    "count": 0,
+    "winRate": null,
+    "averageHoldDays": null,
+    "matchedClosures": 0
+  },
+  "signalsToday": 0,
+  "performance": [
+    {
+      "strategy": 1,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    },
+    {
+      "strategy": 2,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    },
+    {
+      "strategy": 3,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    },
+    {
+      "strategy": 4,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    },
+    {
+      "strategy": 5,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    },
+    {
+      "strategy": 6,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    },
+    {
+      "strategy": 7,
+      "closedTrades": 0,
+      "winRate": null,
+      "realized": 0,
+      "openPositions": 1
+    }
+  ],
+  "positions": [],
+  "dailyHistory": [],
+  "recentFills": [],
+  "recentSignals": [],
+  "lastRuns": [],
+  "quoteAudit": [],
+  "demoTrades": []
+}

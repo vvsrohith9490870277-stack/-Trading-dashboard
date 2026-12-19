@@ -5,11 +5,12 @@
 import {useState} from 'react';
 import {Link, stockHref} from './router';
 import {paiseToInr, useAllPages, useDashboard} from './data';
-import {fmt, inr, istTime, istTimeSec, pct, signedInr, strategyName, STRATEGY_HUES, ticker, tone} from './format';
+import {fmt, inr, istTime, istTimeSec, pct, signedInr, strategyHue, strategyName, ticker, tone} from './format';
+import {ADAPTIVE_BOOK, bookFromSearch, strategiesFor} from './book';
 import {exitRule, NO_TARGET, RR_UNAVAILABLE, TRAIL_FRACTION, TRAIL_PCT_BELOW} from '../exitRules.js';
 import {Blank, Callout, KeyValues, Loading, Section, SortTable, Tabs, Tag, Tile} from './ui';
 import {Columns} from './charts';
-import {allocation, exitSource, fillStats, groupBy, inRange, istDate, monthlyPnl, RANGES, rangeBounds, returnDistribution, sessionSlots, signalKind, stopRisk, tradeFrequency, tradeStats} from './ledger-stats';
+import {allocation, exitSource, fillStats, groupBy, inRange, istDate, monthlyPnl, RANGES, rangeBounds, returnDistribution, sessionSlots, signalKind, stopRisk, strategyBreakdown, tradeFrequency, tradeStats} from './ledger-stats';
 
 export const LEDGER_TABS = [
   ['positions', 'Positions'], ['orders', 'Orders'], ['history', 'History'], ['fills', 'Fills'], ['analytics', 'Analytics'], ['daily', 'Daily'],
@@ -23,7 +24,7 @@ const FEE_LABELS = [['brokerage', 'Brokerage'], ['stt', 'STT'], ['exchange', 'Ex
 const NA = ({why, children = 'n/a'}) => <span className="ad-muted-cell" title={why}>{children}</span>;
 const atSec = v => istTimeSec(v);
 const sym = v => <Link className="ad-sym" href={stockHref(v)}>{ticker(v)}</Link>;
-const strat = v => (v ? <span className="ad-strat"><i style={{background: STRATEGY_HUES[Number(v) - 1]}}/>{strategyName(v)}</span> : '—');
+const strat = v => (v ? <span className="ad-strat"><i style={{background: strategyHue(v)}}/>{strategyName(v)}</span> : '—');
 const money = v => inr(v);
 const paise = v => inr(paiseToInr(v));
 const pnl = v => (v === null || v === undefined ? '—' : <span className={`ad-${tone(v)}`}>{signedInr(v)}</span>);
@@ -360,14 +361,21 @@ function ExposureSection({positions, title}) {
       <Tile label="Capital deployed" value={inr(bySector.total)} hint="Market value at last marks"/>
       <Tile label="Largest position" value={largest[0] ? <>{sym(largest[0].symbol)} {share(largest[0].market_value, bySector.total)}</> : '—'} hint={largest[0] ? inr(largest[0].market_value) : undefined}/>
       <Tile label="Smallest position" value={largest.length ? <>{sym(largest.at(-1).symbol)} {share(largest.at(-1).market_value, bySector.total)}</> : '—'} hint={largest.length ? inr(largest.at(-1).market_value) : undefined}/>
-      <Tile label="S07 open risk to trail stops" value={signedInr(risk.openRisk === null ? null : -risk.openRisk)} tone={risk.openRisk ? 'down' : 'flat'} hint={`${risk.withMark} of ${risk.positions} Strategy 07 positions with a mark · Σ (mark − stop) × qty`}/>
-      <Tile label="S07 risk from entry to stop" value={risk.entryRisk === null ? '—' : inr(risk.entryRisk)} hint="Σ (avg entry − stop) × qty; negative = stops above entry"/>
+      {bookFromSearch(window.location.search) === ADAPTIVE_BOOK ? <>
+        <Tile label="Trail-stop risk (adaptive)" value="N/A" hint="Paper V2 Strategy 07 trail does not apply to the adaptive book"/>
+        <Tile label="Entry-to-stop risk (adaptive)" value="N/A" hint="Shadow/replay stops are per-strategy evidence, not a book total"/>
+      </> : <>
+        <Tile label="S07 open risk to trail stops" value={signedInr(risk.openRisk === null ? null : -risk.openRisk)} tone={risk.openRisk ? 'down' : 'flat'} hint={`${risk.withMark} of ${risk.positions} Strategy 07 positions with a mark · Σ (mark − stop) × qty`}/>
+        <Tile label="S07 risk from entry to stop" value={risk.entryRisk === null ? '—' : inr(risk.entryRisk)} hint="Σ (avg entry − stop) × qty; negative = stops above entry"/>
+      </>}
       <Tile label="Nearest to stop" value={risk.nearest ? <>{sym(risk.nearest.symbol)} {pct(risk.nearest.exit_plan.stop.distance_pct, 1)}</> : '—'} hint={risk.nearest ? `stop ${inr(risk.nearest.exit_plan.stop.level)}` : 'No priced Strategy 07 stop'}/>
-      <Tile label="Strategies 01–06 stops" value="Rule-based" hint="No fixed rupee stop; see each position’s exit rule"/>
+      {bookFromSearch(window.location.search) === ADAPTIVE_BOOK
+        ? <Tile label="Adaptive stops" value="N/A" hint="Per-strategy shadow/replay exit rules; no book-level stop total"/>
+        : <Tile label="Strategies 01–06 stops" value="Rule-based" hint="No fixed rupee stop; see each position’s exit rule"/>}
     </div>
     <div className="ad-split">
       <SortTable rows={bySector.rows} rowKey={r => r.key} pageSize={10} caption="Allocation by sector" empty={{title: 'No marked positions'}} columns={allocCols('Sector (NSE industry)')}/>
-      <SortTable rows={byStrategy.rows} rowKey={r => r.key} pageSize={7} caption="Allocation by strategy" empty={{title: 'No marked positions'}} columns={allocCols('Strategy')}/>
+      <SortTable rows={byStrategy.rows} rowKey={r => r.key} pageSize={strategiesFor(bookFromSearch(window.location.search)).length} caption="Allocation by strategy" empty={{title: 'No marked positions'}} columns={allocCols('Strategy')}/>
     </div>
   </Section>;
 }
@@ -459,7 +467,7 @@ function AnalyticsTab({overview, strategy, refreshKey}) {
       <Section eyebrow="Per sector" title="Sector-wise performance"><SortTable rows={groupBy(t, r => r.industry)} rowKey={r => r.key} pageSize={12} caption="Sector-wise performance" empty={{title: 'No closed trades in range'}}
         columns={[{key: 'key', title: 'Sector (NSE industry)'}, {key: 'trades', title: 'Trades', align: 'right'}, {key: 'allocation', title: 'Allocation', align: 'right', render: money}, {key: 'profit', title: 'Profit', align: 'right', render: pnl}, {key: 'loss', title: 'Loss', align: 'right', render: pnl}]}/></Section>
     </div>
-    <Section eyebrow="Per strategy" title="Strategy breakdown"><SortTable rows={groupBy(t, r => r.strategy)} rowKey={r => r.key} pageSize={7} caption="Strategy breakdown" empty={{title: 'No closed trades in range'}}
+    <Section eyebrow="Per strategy" title="Strategy breakdown"><SortTable rows={strategyBreakdown(t, bookFromSearch(window.location.search))} rowKey={r => r.key} pageSize={strategiesFor(bookFromSearch(window.location.search)).length} caption="Strategy breakdown" empty={{title: 'No closed trades in range'}}
       columns={[{key: 'key', title: 'Strategy', render: strat}, {key: 'trades', title: 'Trades', align: 'right'}, {key: 'wins', title: 'Wins', align: 'right'}, {key: 'losses', title: 'Losses', align: 'right'}, {key: 'winRate', title: 'Win rate', align: 'right', render: v => pct(v)}, {key: 'pnl', title: 'P&L (gross)', align: 'right', render: pnl}]}/></Section>
     <Section eyebrow="Not shown" title="Unavailable in the paper record">
       <Unavailable items={[
@@ -557,12 +565,13 @@ function DailyTab({overview, strategy, refreshKey}) {
 
 function CapitalTab({overview, strategy, scope, refreshKey}) {
   const c = overview.cappedLedger, t = overview.totals;
-  const sleeves = [1, 2, 3, 4, 5, 6, 7].map(id => ({id, ...(c?.sleeves?.[id] ?? {})}));
+  const book = bookFromSearch(window.location.search);
+  const sleeves = strategiesFor(book, overview).map(id => ({id, ...(c?.sleeves?.[id] ?? {})}));
   const net = paiseToInr(c?.headline_net_pnl_paise);
   return <div className="ad-ledger-tab">
     <Section eyebrow="Account summary" title="Summary">
       <div className="ad-tiles">
-        <Tile label="Starting capital" value={inr(paiseToInr(c?.master_capital_paise), 0)} hint={`${c?.sleeve_count ?? 7} sleeves × ${inr(paiseToInr(c?.sleeve_capital_paise), 0)}`}/>
+        <Tile label="Starting capital" value={inr(paiseToInr(c?.master_capital_paise), 0)} hint={`${c?.sleeve_count ?? sleeves.length} sleeves × ${inr(paiseToInr(c?.sleeve_capital_paise), 0)}`}/>
         <Tile label="Current total capital" value={inr(paiseToInr(c?.equity_paise), 2)} hint="Capped book equity"/>
         <Tile label="Available funds" value={inr(paiseToInr(c?.cash_paise), 2)} hint="Cash across sleeves"/>
         <Tile label="Invested (market value)" value={inr(paiseToInr(c?.market_value_paise), 2)} hint={c?.marks_missing ? 'Unavailable: marks or fee rows missing' : 'At last marks'}/>
@@ -580,7 +589,7 @@ function CapitalTab({overview, strategy, scope, refreshKey}) {
         ['Set starting capital / reset account', 'Not available here: capital is fixed by the policy file and Atlas Desk never writes to the ledger.']]}/>
     </Section>
     <Section eyebrow="Sleeves" title="Cash by strategy sleeve">
-      <SortTable rows={sleeves} rowKey={r => r.id} pageSize={7} caption="Cash by sleeve" columns={[
+      <SortTable rows={sleeves} rowKey={r => r.id} pageSize={sleeves.length} caption="Cash by sleeve" columns={[
         {key: 'id', title: 'Sleeve', render: strat}, {key: 'cash_paise', title: 'Cash', align: 'right', render: paise}, {key: 'market_value_paise', title: 'Market value', align: 'right', render: paise},
         {key: 'equity_paise', title: 'Equity', align: 'right', render: paise}, {key: 'net_pnl_paise', title: 'Net P&L', align: 'right', render: pnlPaise},
         {key: 'open_positions', title: 'Open', align: 'right'}, {key: 'slots_max', title: 'Slots', align: 'right'}]}/>
@@ -639,7 +648,7 @@ export default function LedgerBrowser({overview, refreshKey, view, onView}) {
   return <Section eyebrow="Ledger" title="Browse the paper ledger" id="ad-ledger" className="ad-ledger-palette" actions={<div className="ad-ledger-filters">
     {scopeTabs.includes(view) && <select className="ad-input" aria-label="Date scope" value={scope} onChange={e => setScope(e.target.value)}><option value="all">All dates</option><option value="today">Today (IST)</option></select>}
     {strategyTabs.includes(view) && <select className="ad-input" aria-label="Strategy filter" value={strategy} onChange={e => setStrategy(Number(e.target.value))}>
-      <option value={0}>All strategies</option>{[1, 2, 3, 4, 5, 6, 7].map(i => <option key={i} value={i}>{strategyName(i)}</option>)}</select>}
+      <option value={0}>All strategies</option>{strategiesFor(bookFromSearch(window.location.search), overview).map(i => <option key={i} value={i}>{strategyName(i)}</option>)}</select>}
     {view === 'signals' && <select className="ad-input" aria-label="Signal status" value={signalStatus} onChange={e => setSignalStatus(e.target.value)}>
       <option value="">All statuses</option>{SIGNAL_STATUSES.map(s => <option key={s} value={s}>{s.replace(/_/g, ' ')}</option>)}</select>}
     {view === 'runs' && <select className="ad-input" aria-label="Run kind" value={runKind} onChange={e => setRunKind(e.target.value)}>
