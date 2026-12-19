@@ -59,9 +59,12 @@ class ConfigTradingDayTests(unittest.TestCase):
         # Special session 2026-11-08 (Sunday) still counts.
         self.assertTrue(rfs.is_trading_day_config(
             datetime(2026, 11, 8).date(), cfg))
-        # Outside the calendar range.
-        self.assertFalse(rfs.is_trading_day_config(
+        # WP-2: 2027-01-04 is inside the renewed calendar range.
+        self.assertTrue(rfs.is_trading_day_config(
             datetime(2027, 1, 4).date(), cfg))
+        # Outside the calendar range still fails closed.
+        self.assertFalse(rfs.is_trading_day_config(
+            datetime(2028, 1, 4).date(), cfg))
 
     def test_next_slot(self):
         cfg = _config()

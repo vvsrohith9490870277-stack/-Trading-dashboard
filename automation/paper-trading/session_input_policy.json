@@ -1,8 +1,8 @@
 {
-  "version": "verified_live_inputs_v1",
+  "version": "verified_live_inputs_v2",
   "retrieved_date_IST": "2026-11-07",
   "coverage_from": "2025-10-30",
-  "coverage_through": "2026-12-31",
+  "coverage_through": "2027-12-31",
   "method": "Explicit evidenced closures only, never a generic weekday or benchmark-absence filter. Raw rows and all indicator formulas unchanged; full older warmup retained.",
   "closed_dates": {
     "2025-11-05": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",

@@ -32,6 +32,7 @@ Record the golden (base code only, never after an engine change):
 """
 import json
 import os
+import re
 import resource
 import sqlite3
 import subprocess
@@ -133,6 +134,35 @@ def _dump_audit_multiset(db, ns, session_day):
 # self-consistent either way. The keys themselves are covered by
 # tests/test_sector_cap.py, so no coverage is lost.
 SECTOR_CAP_REPORT_KEYS = ('sector_cap_skipped', 'sector_cap_policy')
+
+# I13 year-end 2027 follow-up: session_input_policy version
+# verified_live_inputs_v1 -> v2 and coverage_through
+# 2026-12-31 -> 2027-12-31 (date-only renewal, zero rule changes).
+# The golden fixture embeds the old version/coverage in the report,
+# state rows and audit payloads; like the sector-cap keys above, the
+# ~6 MB fixture is not re-recorded for this, so both sides are
+# normalised to the fixture's values before comparison. The renewal
+# itself is covered by tests/test_year_end_2027_followup.py.
+_COVERAGE_THROUGH_2027 = re.compile(
+    r'(coverage_through\\?":\s*\\?")2027-12-31')
+
+
+def _normalize_session_policy_renewal(value):
+    """Copy of a golden structure with the session-policy renewal
+    (version v2, coverage through 2027-12-31) mapped back to the
+    fixture's v1 / 2026-12-31. Idempotent."""
+    if isinstance(value, str):
+        value = value.replace('verified_live_inputs_v2',
+                              'verified_live_inputs_v1')
+        return _COVERAGE_THROUGH_2027.sub(r'\g<1>2026-12-31', value)
+    if isinstance(value, list):
+        return [_normalize_session_policy_renewal(v) for v in value]
+    if isinstance(value, dict):
+        return {k: ('2026-12-31' if k == 'coverage_through'
+                    and v == '2027-12-31'
+                    else _normalize_session_policy_renewal(v))
+                for k, v in value.items()}
+    return value
 # paper_scan_batches columns: (namespace, bar_date, scanned_at, status,
 # report_json) — see schema.sql.
 _SCAN_BATCHES_REPORT_JSON_IDX = 4
@@ -179,7 +209,7 @@ def _strip_sector_cap_keys_from_tables(tables):
                 rj, default=str, allow_nan=False)
             new_rows.append(row)
         out[name] = new_rows
-    return out
+    return _normalize_session_policy_renewal(out)
 
 
 def _strip_sector_cap_keys_from_multiset(multi):
@@ -210,13 +240,13 @@ def _strip_sector_cap_keys_from_golden(golden):
     audit_events_stm_order list is returned unchanged: scope events
     (including scan_completed) are spooled, not batched, so they
     never appear in it."""
-    return {
+    return _normalize_session_policy_renewal({
         'report': _strip_sector_cap_report_keys(golden['report']),
         'tables': _strip_sector_cap_keys_from_tables(golden['tables']),
         'audit_events_stm_order': golden['audit_events_stm_order'],
         'audit_events_all': _strip_sector_cap_keys_from_multiset(
             golden['audit_events_all']),
-    }
+    })
 
 
 class _BatchSpy:
@@ -986,12 +1016,14 @@ class RerunIdempotent(unittest.TestCase):
         batch_report = json.loads(batches[0][4])
         self.assertEqual(batch_report['signals_queued'], 0)
         self.assertEqual(
-            _strip_sector_cap_report_keys(
-                {k: v for k, v in batch_report.items()
-                 if k != 'signals_queued'}),
-            _strip_sector_cap_report_keys(
-                {k: v for k, v in want['report'].items()
-                 if k != 'signals_queued'}),
+            _normalize_session_policy_renewal(
+                _strip_sector_cap_report_keys(
+                    {k: v for k, v in batch_report.items()
+                     if k != 'signals_queued'})),
+            _normalize_session_policy_renewal(
+                _strip_sector_cap_report_keys(
+                    {k: v for k, v in want['report'].items()
+                     if k != 'signals_queued'})),
             'batch report differs beyond signals_queued')
         # The audit sequence differs by exactly the one
         # paper_order_queued event the re-run does not emit (the
@@ -1015,10 +1047,12 @@ class RerunIdempotent(unittest.TestCase):
             return out
 
         self.assertEqual(
-            _renumber([row for row in audit_seq
-                       if row[6] != 'paper_order_queued']),
-            _renumber([row for row in want['audit_events_stm_order']
-                       if row[6] != 'paper_order_queued']),
+            _normalize_session_policy_renewal(
+                _renumber([row for row in audit_seq
+                           if row[6] != 'paper_order_queued'])),
+            _normalize_session_policy_renewal(
+                _renumber([row for row in want['audit_events_stm_order']
+                           if row[6] != 'paper_order_queued'])),
             'audit event order differs')
 
 

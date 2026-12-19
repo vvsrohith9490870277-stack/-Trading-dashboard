@@ -8,12 +8,27 @@
   "holidays": [
     "2026-11-10",
     "2026-11-24",
-    "2026-12-25"
+    "2026-12-25",
+    "2027-01-26",
+    "2027-03-10",
+    "2027-03-22",
+    "2027-03-26",
+    "2027-04-14",
+    "2027-04-15",
+    "2027-04-19",
+    "2027-05-17",
+    "2027-06-16",
+    "2027-10-29",
+    "2027-11-01"
   ],
   "calendar_valid_from": "2026-11-01",
-  "calendar_valid_through": "2026-12-31",
+  "calendar_valid_through": "2027-12-31",
   "special_sessions": {
     "2026-11-08": [
+      "14:20",
+      "15:15"
+    ],
+    "2027-10-29": [
       "14:20",
       "15:15"
     ]
@@ -22,7 +37,7 @@
     "https://www.nseindia.com/resources/exchange-communication-holidays",
     "https://nsearchives.nseindia.com/content/circulars/CMTR76941.pdf"
   ],
-  "special_session_note": "Conservative stop at15:15 before CAS; no CAS/postclose fills. Explicit validity window; unverified future calendars fail closed.",
+  "special_session_note": "Conservative stop at15:15 before CAS; no CAS/postclose fills. Explicit validity window; unverified future calendars fail closed. 2027 holidays PROVISIONAL (VVS approved 2026-12-16): official NSE 2027 circular unpublished then; disputed Holi 2027-03-22 (alt 03-23), Muharram 2027-06-16 (alt 06-15), Balipratipada 2027-11-01 (alt 2027-10-30 Sat) and Muhurat 2027-10-29 timings to be corrected when the circular publishes. 2026 entries kept so one deploy before 2026-12-31 covers both years.",
   "guardian_seconds": 60,
   "worker_stale_seconds": 90,
   "worker_polling_stale_seconds": 90,
@@ -53,7 +68,8 @@
   "completed_bar_cutoff": "16:00",
   "completed_bar_cutoff_note": "A session's daily bar counts as completed (for scans, EOD and weekly expected sessions) only at or after this IST time.",
   "indicator_excluded_sessions": {
-    "2026-11-08": "Muhurat special session: explicit calendar entry (freeze plan A9); excluded from Stage 1 (prefilter), indicators, entry/exit conditions and the ADV window. Still listed in special_sessions for live trading hours."
+    "2026-11-08": "Muhurat special session: explicit calendar entry (freeze plan A9); excluded from Stage 1 (prefilter), indicators, entry/exit conditions and the ADV window. Still listed in special_sessions for live trading hours.",
+    "2027-10-29": "Muhurat special session (provisional date/timings, VVS approved 2026-12-16; correct when NSE circular publishes): excluded from Stage 1 (prefilter), indicators, entry/exit conditions and the ADV window. Still listed in special_sessions for live trading hours."
   },
   "strategy_07_trail_fraction": 0.9,
   "strategy_07_trail_source": "Copied from strategy_rules.json 7.trailing_update ('next-session stop=.9*H'); engine refuses to start if the two disagree.",

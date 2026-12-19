@@ -11,7 +11,7 @@ describe('read-only parameter boundary',()=>{
 });
 describe('time, marks and honest empty ledger',()=>{
  it('converts UTC day into IST correctly at midnight',()=>expect(istDay('2026-11-06T20:00:00Z')).toBe('2026-11-07'));
- it('fails closed on Saturday and unreviewed dates',()=>{expect(marketState(now).open).toBe(false);expect(marketState(new Date('2027-01-04T05:00:00Z')).open).toBe(false);});
+ it('fails closed on Saturday and unreviewed dates',()=>{expect(marketState(now).open).toBe(false);expect(marketState(new Date('2028-01-03T05:00:00Z')).open).toBe(false);});
  it('recognizes reviewed special session and holiday',()=>{expect(marketState(new Date('2026-11-08T09:00:00Z')).open).toBe(true);expect(marketState(new Date('2026-11-10T05:00:00Z')).open).toBe(false);});
  it('preserves null and invalid marks instead of zero P&L',()=>{for(const mark of [null,0,-1]){const r=positionView({qty:1,entry_price:100,mark_price:mark,mark_at:null},now.getTime());expect(r.unrealized_pnl).toBeNull();expect(r.mark_stale).toBe(true);}expect(numeric(null)).toBeNull();expect(numeric('NaN')).toBeNull();});
  it('computes fresh and stale mark P&L with explicit age',()=>{const r=positionView({qty:2,entry_price:100,mark_price:110,mark_at:'2026-11-07T04:29:30Z'},now.getTime());expect(r.unrealized_pnl).toBe(20);expect(r.mark_stale).toBe(false);expect(positionView({...r,mark_at:'2026-11-06T04:29:30Z'},now.getTime()).mark_stale).toBe(true);});

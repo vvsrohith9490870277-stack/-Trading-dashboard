@@ -3,6 +3,7 @@
 // bound, never interpolated. Raw JSON payloads (details_json, data_json, components_json)
 // are parsed server-side and only whitelisted numeric/enum fields are returned.
 import capital from '../automation/paper-trading/capital_policy.json' with {type:'json'};
+import calendar from '../automation/paper-trading/config.json' with {type:'json'};
 import instruments from './instruments.json' with {type:'json'};
 import {engineExitRule,exitRule,NO_TARGET,RR_UNAVAILABLE,STOP_STRATEGIES} from '../src/exitRules.js';
 import {closedBreakEven} from './exit-plan.mjs';
@@ -51,16 +52,17 @@ export const topPickTradeClause=alias=>`(SELECT b2.signal_id FROM paper_fills b2
 // WP-4 pick card: D5 late cutoff is still VVS's decision; one named
 // constant, proposed 10:30 IST, labelled "late, paper only".
 export const LATE_CUTOFF_IST='10:30';
-const HOLIDAYS_2026=new Set(['2026-11-10','2026-11-24','2026-12-25']);
+const HOLIDAYS=new Set(calendar.holidays);
 // Expected pick bar date: latest completed session before today IST
 // (the 08:45 scan ranks the previous completed bar). Null outside
-// the known 2026 calendar: stale is then unknown, never guessed.
+// the known calendar (config.json, incl. provisional 2027): stale
+// is then unknown, never guessed.
 export function expectedBarDate(now=new Date()){
  const ist=new Date(now.getTime()+5.5*3600*1000);
  let d=new Date(Date.UTC(ist.getUTCFullYear(),ist.getUTCMonth(),ist.getUTCDate()));
  for(let i=0;i<14;i++){d=new Date(d.getTime()-86400000);const day=d.toISOString().slice(0,10);const wd=d.getUTCDay();
-  if(day<'2026-11-01'||day>'2026-12-31')return null;
-  if(wd!==0&&wd!==6&&!HOLIDAYS_2026.has(day))return day;}
+  if(day<calendar.calendar_valid_from||day>calendar.calendar_valid_through)return null;
+  if(wd!==0&&wd!==6&&!HOLIDAYS.has(day))return day;}
  return null;
 }
 export function isLateFinal(finalizedAt){
