@@ -19,6 +19,35 @@ const rows=r=>r.rows.map(x=>Object.fromEntries(Object.entries(x).map(([k,v])=>[k
 // plus one array per row, so the Python side never builds a per-row
 // dict list for the scan's history reads. Same bigint conversion.
 const rowArrays=r=>r.rows.map(x=>r.columns.map(c=>{const v=x[c];return typeof v==='bigint'?Number(v):v}));
+// Rows-read telemetry (WP-52.4): @libsql/client ResultSet does NOT
+// expose the Turso-billed rows_read (raw Hrana HTTP results carry it
+// and render_state.py sums those; the JS client drops it), so for
+// db.mjs child processes rows read is "not exposed" today. Capture
+// it if a future client surfaces rowsRead/rows_read on the query /
+// batch action results (the evening db_sync reads go through the
+// query action); with TURSO_ROWS_READ_TELEMETRY=1 one JSON line
+// {rows_read, rows_read_source, statements} goes to STDERR on
+// success only (stdout shape and error stderr unchanged; default
+// off = zero behaviour change). Other actions (fill/decision/...)
+// run many tx.execute calls and are not captured here. Until the
+// client exposes it, measure a job by the dashboard-delta method:
+// Turso dashboard rows-read total for DB2 immediately before vs
+// after one isolated job run; never estimate from rows returned.
+function rowsReadOf(result){
+ if(!result||typeof result!=='object')return null;
+ for(const key of['rowsRead','rows_read']){
+  const v=result[key];
+  if(typeof v==='number'&&Number.isFinite(v)&&v>=0)return v;
+  if(typeof v==='bigint'&&v>=0n)return Number(v);
+ }
+ return null;
+}
+function emitRowsReadTelemetry(results,statements){
+ if(process.env.TURSO_ROWS_READ_TELEMETRY!=='1')return;
+ let total=null;
+ for(const r of results){const n=rowsReadOf(r);if(n!==null)total=(total||0)+n;}
+ process.stderr.write(JSON.stringify({rows_read:total,rows_read_source:total===null?'not_exposed':'libsql_result',statements})+'\n');
+}
 const GENESIS='0'.repeat(64);
 // Policy numbers are read only from the locked JSON files; refuse to run if any differs from freeze_lock.json.
 {const lockDigest=v=>crypto.createHash('sha256').update(stable(v)).digest('hex');const locked={'capital_policy.json':capitalPolicy,'charge_policy.json':policy,'charge_rates.json':rates};for(const [name,value] of Object.entries(locked))if(lockDigest(value)!==freezeLock.files?.[name])throw Error('freeze_policy_lock_mismatch');if(capitalPolicy.version!==freezeLock.capital_policy_version)throw Error('freeze_policy_lock_mismatch')}
@@ -83,8 +112,8 @@ async function laggedAdv(tx,symbol,day){
 }
 try{
 if(a.action==='register_policy'){const val=JSON.stringify(policy);await db.execute({sql:'INSERT OR IGNORE INTO paper_charge_policies(version,policy_json) VALUES(?,?)',args:[policy.version,val]});const r=rows(await db.execute({sql:'SELECT policy_json FROM paper_charge_policies WHERE version=?',args:[policy.version]}))[0];if(r.policy_json!==val)throw Error('immutable_policy_changed');console.log(JSON.stringify({policy_version:policy.version}));}
-else if(a.action==='query'){const r=await db.execute({sql:a.sql,args:a.args||[]});console.log(JSON.stringify(a.tuples?{columns:r.columns,rows:rowArrays(r)}:rows(r)))}
-else if(a.action==='batch'){await db.batch(a.statements,'write');console.log('{}')}
+else if(a.action==='query'){const r=await db.execute({sql:a.sql,args:a.args||[]});emitRowsReadTelemetry([r],1);console.log(JSON.stringify(a.tuples?{columns:r.columns,rows:rowArrays(r)}:rows(r)))}
+else if(a.action==='batch'){const rs=await db.batch(a.statements,'write');emitRowsReadTelemetry(Array.isArray(rs)?rs:[rs],(a.statements||[]).length);console.log('{}')}
 else if(a.action==='decision'){
  tx=await db.transaction('write');
  if(!['ENTRY','EXIT','SKIP','HOLD'].includes(a.decision_type)||!a.correlation_id||!a.namespace||!a.source_at)throw Error('decision_input_invalid');

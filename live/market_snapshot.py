@@ -24,7 +24,27 @@ def refresh(ro=None, log=print):
     have = c.execute('SELECT MAX(trade_date) FROM daily_ohlcv').fetchone()[0]
     start = (date.fromisoformat(have) - timedelta(days=CFG['snapshot_overlap_calendar_days'])).isoformat() if have else \
         (date.today() - timedelta(days=CFG['snapshot_history_calendar_days'])).isoformat()
-    report = {'from': start}
+    # Cold-start counter (WP-52.4 telemetry): a refresh with no local
+    # daily rows re-reads the full history window from Turso, so cold
+    # starts are the evening read-waste driver worth counting. The
+    # cumulative count lives in the LOCAL snapshot DB only (never
+    # Turso); it resets when the container filesystem does, which is
+    # exactly the cold-start event being measured.
+    c.execute('CREATE TABLE IF NOT EXISTS _market_snapshot_meta'
+              '(key TEXT PRIMARY KEY, value INTEGER NOT NULL)')
+    row = c.execute("SELECT value FROM _market_snapshot_meta"
+                    " WHERE key='cold_start_count'").fetchone()
+    cold_start_count = row[0] if row else 0
+    cold_start = have is None
+    if cold_start:
+        cold_start_count += 1
+        c.execute("INSERT INTO _market_snapshot_meta(key, value)"
+                  " VALUES('cold_start_count', ?)"
+                  " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                  (cold_start_count,))
+        c.commit()
+    report = {'from': start, 'cold_start': cold_start,
+              'cold_start_count': cold_start_count}
     # daily_ohlcv in monthly slices to keep each response bounded
     cur = date.fromisoformat(start); end = date.today(); total = 0
     while cur <= end:

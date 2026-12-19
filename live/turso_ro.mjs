@@ -2,6 +2,21 @@
 // - Accepts ONLY single SELECT / WITH statements (no ';', no write/DDL/PRAGMA/ATTACH keywords).
 // - Executes inside a libsql 'read' transaction, so the server rejects any write even if validation missed one.
 // - Prints rows as JSON on stdout. Never prints credentials; errors are reduced to a short code.
+//
+// Rows-read telemetry (WP-52.4): @libsql/client ResultSet does NOT
+// expose the Turso-billed rows_read (that field exists on the raw
+// Hrana HTTP pipeline result, which render_state.py's TursoHttpStore
+// sums; the JS client drops it). So rows read here is "not exposed"
+// today: rowsReadOf() captures it if a future client surfaces
+// rowsRead/rows_read, and with TURSO_ROWS_READ_TELEMETRY=1 one JSON
+// line {rows_read, rows_read_source, statements} goes to STDERR
+// (stdout shape unchanged; default off = zero behaviour change).
+// Until then measure a job's rows read by the dashboard-delta
+// method: note the Turso dashboard rows-read total for DB2
+// immediately before and after a single isolated job run (no other
+// reader active), the delta is that job's billed rows read; repeat
+// per job. Never estimate it from returned row counts -- a scan
+// bills every row examined, not every row returned.
 import fs from 'fs';
 import path from 'path';
 import {createRequire} from 'module';
@@ -29,6 +44,16 @@ function loadLibsql() {
 }
 const {createClient} = loadLibsql();
 
+export function rowsReadOf(result) {
+  // Billed rows read if the client ever exposes it; null = not exposed.
+  if (!result || typeof result !== 'object') return null;
+  for (const key of ['rowsRead', 'rows_read']) {
+    const v = result[key];
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
+    if (typeof v === 'bigint' && v >= 0n) return Number(v);
+  }
+  return null;
+}
 const FORBIDDEN = /\b(INSERT|UPDATE|DELETE|REPLACE|UPSERT|CREATE|DROP|ALTER|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|ANALYZE|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
 export function assertReadOnly(sql) {
   const s = String(sql || '').trim();
@@ -54,12 +79,22 @@ async function main() {
   const db = createClient({url: env.TURSO_DATABASE_URL, authToken: env.TURSO_AUTH_TOKEN});
   const tx = await db.transaction('read');
   const out = [];
+  let rowsRead = null;
   try {
     for (const q of queries) {
       const r = await tx.execute(q);
+      const n = rowsReadOf(r);
+      if (n !== null) rowsRead = (rowsRead || 0) + n;
       out.push(r.rows.map(row => Object.fromEntries(r.columns.map((c, i) => [c, typeof row[i] === 'bigint' ? Number(row[i]) : row[i]]))));
     }
   } finally { tx.close(); }
+  if (process.env.TURSO_ROWS_READ_TELEMETRY === '1') {
+    process.stderr.write(JSON.stringify({
+      rows_read: rowsRead,
+      rows_read_source: rowsRead === null ? 'not_exposed' : 'libsql_result',
+      statements: queries.length,
+    }) + '\n');
+  }
   process.stdout.write(JSON.stringify(out));
 }
 if (process.argv[1] && process.argv[1].endsWith('turso_ro.mjs')) {
