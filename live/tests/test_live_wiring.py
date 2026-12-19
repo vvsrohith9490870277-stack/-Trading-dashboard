@@ -383,6 +383,14 @@ def _safe_mtime(path):
         return None
 
 
+def _non_regime_calls(calls):
+    # Cleanup W52: once Junior J1 merges, live/regime_daily.py exists and
+    # eod() spawns it as an extra child. These tests assert on the
+    # daily/shadow children only, so regime calls are filtered out;
+    # the assertions then hold with or without regime_daily.py present.
+    return [c for c in calls if 'regime_daily.py' not in c[1]]
+
+
 class EodReportDirPassthrough(unittest.TestCase):
     """R6: eod() must launch adaptive_daily.py with --report-dir <override>,
     so the child writes to ADAPTIVE_REPORT_DIR, not to /workspace."""
@@ -446,6 +454,7 @@ class EodReportDirPassthrough(unittest.TestCase):
                 else:
                     os.environ['ADAPTIVE_REPORT_DIR'] = old_env
             self.assertEqual(out['status'], 'OK')
+            calls = _non_regime_calls(calls)
             self.assertEqual(len(calls), 1)
             argv = calls[0]
             self.assertIn('--report-dir', argv)
@@ -479,6 +488,8 @@ class ShadowStepInEod(unittest.TestCase):
             calls.append(list(argv))
             if 'adaptive_daily.py' in argv[1]:
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(daily_report) + '\n', stderr='')
+            if 'regime_daily.py' in argv[1]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({'regime': 'bull', 'regime_raw': 'bull'}) + '\n', stderr='')
             if 'candidate_shadow.py' in argv[1]:
                 if shadow is None:
                     raise AssertionError('shadow step must not run')
@@ -535,6 +546,7 @@ class ShadowStepInEod(unittest.TestCase):
         out, calls = self._run_eod({'session_day': '2026-11-11', 'simulation_status': 'SIMULATED'},
                                    shadow={'stdout': json.dumps(shadow_summary) + '\n'})
         self.assertEqual(out['status'], 'OK')
+        calls = _non_regime_calls(calls)
         self.assertEqual(len(calls), 2)
         shadow_argv = calls[1]
         self.assertIn('candidate_shadow.py', shadow_argv[1])
@@ -552,7 +564,7 @@ class ShadowStepInEod(unittest.TestCase):
         out, calls = self._run_eod({'session_day': '2026-11-11', 'simulation_status': 'BLOCKED_STALE_INPUT'},
                                    shadow=None)
         self.assertEqual(out['status'], 'OK')
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(_non_regime_calls(calls)), 1)
         self.assertEqual(out['shadow']['status'], 'SKIPPED')
         self.assertEqual(out['shadow']['reason'], 'daily_not_simulated')
         # JM-8: hoisted top-level so the supervisor tail parse sees it.
@@ -563,7 +575,7 @@ class ShadowStepInEod(unittest.TestCase):
         out, calls = self._run_eod({'session_day': '2026-11-11', 'simulation_status': 'SIMULATED'},
                                    shadow={'returncode': 1, 'stdout': '', 'stderr': 'boom\nline2\n'})
         self.assertEqual(out['status'], 'FAILED')
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(_non_regime_calls(calls)), 2)
         self.assertEqual(out['shadow']['status'], 'FAILED')
         self.assertEqual(out['shadow']['exit_code'], 1)
         self.assertIn('boom', ' '.join(out['shadow']['stderr_tail']))
