@@ -72,7 +72,7 @@ describe('Beginner top picks two sections', () => {
     expect(a8.getByText('stale')).toBeInTheDocument();
     expect(a8.getByText('paused')).toBeInTheDocument();
     expect(a8.getByText('Regime unclassified')).toBeInTheDocument();
-    expect(calls.some(u => u.includes('view=adaptive-toppicks'))).toBe(true);
+    expect(calls).toContain('/api/dashboard?view=adaptive-toppicks&book=adaptive');
     expect(document.body.textContent).not.toMatch(/NaN|undefined/);
   });
 
@@ -121,7 +121,7 @@ describe('Beginner top picks two sections', () => {
 describe('LedgerBrowser toppicks tab', () => {
   it('tab exists and renders both sections with red cash gate on every adaptive card', async () => {
     expect(LEDGER_TABS.map(t => t[0])).toContain('toppicks');
-    mockFetch({adaptive: {...fixture, cash_gate: 'red'}});
+    const calls = mockFetch({adaptive: {...fixture, cash_gate: 'red'}});
     render(<LedgerBrowser overview={overview} refreshKey={0} view="toppicks" onView={vi.fn()}/>);
     await screen.findByText('Paper V2 · Track A (frozen)');
     await screen.findByText('Adaptive Engine · research picks');
@@ -131,6 +131,7 @@ describe('LedgerBrowser toppicks tab', () => {
     expect(screen.getByText(/12 shares ≈ ₹12,000/)).toBeInTheDocument();
     expect(screen.getByText(/1 share > ₹15,000 — not fillable/)).toBeInTheDocument();
     expect(screen.getAllByText(/From EOD 2026-12-17 · Adaptive Engine · research/).length).toBe(4);
+    expect(calls).toContain('/api/dashboard?view=adaptive-toppicks&book=adaptive');
   });
 
   it('failed adaptive read in the tab is Unavailable while Track A shows', async () => {

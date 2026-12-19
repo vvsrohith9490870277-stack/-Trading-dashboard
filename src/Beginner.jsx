@@ -251,7 +251,7 @@ export function TopPicksPanel({refreshKey}) {
       .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
     setAdaptive(null);
     setAdaptiveError('');
-    fetch('/api/dashboard?view=adaptive-toppicks' + manualRefreshQuery(manual), manualFetchOptions(manual, {signal: c.signal}))
+    fetch('/api/dashboard?view=adaptive-toppicks&book=adaptive' + manualRefreshQuery(manual), manualFetchOptions(manual, {signal: c.signal}))
       .then(async r => { if (!r.ok) throw new Error('Adaptive picks could not be loaded.'); return r.json(); })
       .then(d => { setAdaptive(d); setAdaptiveError(''); })
       .catch(e => { if (e.name !== 'AbortError') setAdaptiveError(e.message); });

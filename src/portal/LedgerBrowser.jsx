@@ -696,7 +696,7 @@ function AdaptivePickCards({data}) {
 }
 function TopPicksTab({refreshKey}) {
   const track = useDashboard({view: 'toppicks'}, refreshKey);
-  const adaptive = useDashboard({view: 'adaptive-toppicks'}, refreshKey);
+  const adaptive = useDashboard({view: 'adaptive-toppicks', book: 'adaptive'}, refreshKey);
   const trackRows = Array.isArray(track.data?.rows) ? track.data.rows : [];
   return <div className="ad-ledger-tab" data-view="toppicks">
     <Section eyebrow="Top picks" title="Paper V2 · Track A (frozen)">
