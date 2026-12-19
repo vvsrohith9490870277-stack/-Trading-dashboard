@@ -378,13 +378,28 @@ def _adv_floor():
         return 0
 
 
+# Sessions of history _top_pick_inputs loads (Task 2A). Derivation:
+# the longest finite lookback in ac.candidate_signals is 253 bars
+# (close.shift(252) for C101 RS rank and C105/C106 12-1 rank; 252-bar
+# rolling high/low, SMA200 shifted 20). State walks converge inside
+# the window: C105 holds at most 63 sessions, and C105/C106 monthly
+# rebalances re-sync holding state at the first valid-rank rebalance,
+# so 253 + 63 + one month (~23) covers every state decision. The
+# remainder is warmup for the recursive indicators (EMA50 residual
+# (49/51)**504 < 2e-9 relative; Wilder RSI/ADX/ATR (13/14)**504 is
+# below float noise), so entry signals match the unbounded history.
+_TOP_PICK_LOOKBACK_SESSIONS = 504
+
+
 def _top_pick_inputs(day):
     """New entry signals per live-shadow strategy from market.sqlite.
 
-    Bounded: symbols with a bar on `day`, frames capped at `day`.
-    Candidate entry conditions come from adaptive_candidates (the
-    same evaluator the shadow child uses); strength is left to the
-    signal dict when the evaluator provides none."""
+    Bounded: only the last _TOP_PICK_LOOKBACK_SESSIONS sessions up to
+    `day` are loaded (never the whole archive into one frame), and
+    frames keep only symbols with a bar on `day`. Candidate entry
+    conditions come from adaptive_candidates (the same evaluator the
+    shadow child uses); strength is left to the signal dict when the
+    evaluator provides none."""
     import sqlite3
     import pandas as pd
     import adaptive_candidates as ac
@@ -392,10 +407,18 @@ def _top_pick_inputs(day):
     path = STATE / 'market.sqlite'
     conn = sqlite3.connect(str(path))
     try:
+        row = conn.execute(
+            'SELECT MIN(trade_date) FROM (SELECT DISTINCT trade_date '
+            'FROM daily_ohlcv WHERE trade_date<=? '
+            'ORDER BY trade_date DESC LIMIT ?)',
+            (day, _TOP_PICK_LOOKBACK_SESSIONS)).fetchone()
+        cutoff = row[0] if row else None
+        if cutoff is None:
+            return {}, {}
         bars = pd.read_sql(
             'SELECT symbol,trade_date,open,high,low,close,volume '
-            'FROM daily_ohlcv WHERE trade_date<=? ORDER BY symbol,'
-            'trade_date', conn, params=(day,))
+            'FROM daily_ohlcv WHERE trade_date>=? AND trade_date<=? '
+            'ORDER BY symbol,trade_date', conn, params=(cutoff, day))
     finally:
         conn.close()
     frames, signals = {}, {}
@@ -405,7 +428,7 @@ def _top_pick_inputs(day):
         if str(frame['trade_date'].iloc[-1]) != str(day):
             continue
         frames[symbol] = frame
-    for sid in range(101, 110):
+    for sid in sorted(atp.REGISTRY):
         if atp.REGISTRY[sid]['status'] != 'live_shadow':
             continue
         picked = []

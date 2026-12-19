@@ -1,6 +1,10 @@
 """WP-52.9a Adaptive Top Picks backend (contracts C5/C6), local only."""
+import math
+import os
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -149,6 +153,152 @@ class RunnerStepsTest(unittest.TestCase):
                              'SKIPPED')
             self.assertEqual(ar.summary_step('2026-12-17')['status'],
                              'SKIPPED')
+
+
+def make_market_db(state_dir, symbols, days, end='2026-12-17'):
+    """Synthetic market.sqlite: `symbols` x `days` business-day bars."""
+    import pandas as pd
+    dates = pd.bdate_range(end=end, periods=days).strftime('%Y-%m-%d')
+    dates = list(dates)
+    conn = sqlite3.connect(str(Path(state_dir) / 'market.sqlite'))
+    conn.execute('CREATE TABLE daily_ohlcv (symbol TEXT, trade_date TEXT,'
+                 ' open REAL, high REAL, low REAL, close REAL,'
+                 ' volume REAL)')
+    rows = []
+    for si, symbol in enumerate(symbols):
+        base = 50.0 + si * 7.0
+        for di, day in enumerate(dates):
+            close = base * (1.0 + 0.0004 * di
+                            + 0.02 * math.sin(di / 9.0 + si))
+            rows.append((symbol, day, close, close * 1.01,
+                         close * 0.99, close, 100000.0 + di))
+    conn.executemany('INSERT INTO daily_ohlcv VALUES (?,?,?,?,?,?,?)',
+                     rows)
+    conn.commit()
+    conn.close()
+    return dates
+
+
+class TopPickInputsTest(unittest.TestCase):
+    """Task 2A: registry-driven loop + bounded lookback/memory."""
+
+    def _inputs(self, state_dir, day):
+        import adaptive_runner as ar
+        with mock.patch.object(ar, 'STATE', Path(state_dir)):
+            return ar._top_pick_inputs(day)
+
+    def test_replay_only_skipped_patched_live_shadow_included(self):
+        import pandas as pd
+        import adaptive_candidates as ac
+        called = []
+
+        def stub(sid, frame, universe=None):
+            called.append(sid)
+            return {'entry_condition': pd.Series([True] * len(frame))}
+
+        with tempfile.TemporaryDirectory() as td:
+            dates = make_market_db(td, ['AAA-EQ', 'BBB-EQ'], 40)
+            with mock.patch.object(ac, 'candidate_signals', stub):
+                signals, _ = self._inputs(td, dates[-1])
+                # 201-208 replay_only in W52: never evaluated.
+                self.assertFalse(any(201 <= s <= 208 for s in called))
+                self.assertNotIn(205, signals)
+                self.assertEqual(sorted(signals), list(range(101, 110)))
+                # Promoted survivor works with no range() edit.
+                called.clear()
+                with mock.patch.dict(atp.REGISTRY[205],
+                                     {'status': 'live_shadow'}):
+                    signals, _ = self._inputs(td, dates[-1])
+                self.assertIn(205, called)
+                self.assertIn(205, signals)
+
+    def test_lookback_window_drops_old_bars(self):
+        import adaptive_candidates as ac
+        import adaptive_runner as ar
+        with tempfile.TemporaryDirectory() as td:
+            dates = make_market_db(td, [f'S{i}-EQ' for i in range(5)], 900)
+            with mock.patch.object(
+                    ac, 'candidate_signals',
+                    lambda sid, frame, universe=None:
+                    {'entry_condition': frame['close'] > 0}):
+                _, frames = self._inputs(td, dates[-1])
+            self.assertEqual(len(frames), 5)
+            for frame in frames.values():
+                self.assertLessEqual(
+                    len(frame), ar._TOP_PICK_LOOKBACK_SESSIONS)
+                self.assertEqual(str(frame['trade_date'].iloc[0]),
+                                 dates[-ar._TOP_PICK_LOOKBACK_SESSIONS])
+                self.assertEqual(str(frame['trade_date'].iloc[-1]),
+                                 dates[-1])
+
+    def test_signal_parity_with_full_history(self):
+        # Entry on `day` from the bounded window == entry computed on
+        # the full unbounded history, for every live-shadow candidate.
+        import pandas as pd
+        import adaptive_candidates as ac
+        symbols = ['AAA-EQ', 'BBB-EQ', 'CCC-EQ']
+        with tempfile.TemporaryDirectory() as td:
+            dates = make_market_db(td, symbols, 620, end='2026-12-01')
+            day = dates[-1]
+            signals, _ = self._inputs(td, day)
+            conn = sqlite3.connect(str(Path(td) / 'market.sqlite'))
+            bars = pd.read_sql(
+                'SELECT symbol,trade_date,open,high,low,close,volume '
+                'FROM daily_ohlcv WHERE trade_date<=? ORDER BY symbol,'
+                'trade_date', conn, params=(day,))
+            conn.close()
+            expected = {}
+            for sid in range(101, 110):
+                picked = []
+                for symbol, frame in bars.groupby('symbol'):
+                    frame = frame.reset_index(drop=True)
+                    out = ac.candidate_signals(sid, frame, universe=bars)
+                    if bool(out['entry_condition'].iloc[-1]):
+                        picked.append(symbol)
+                if picked:
+                    expected[sid] = picked
+            got = {sid: [p['symbol'] for p in picked]
+                   for sid, picked in signals.items()}
+            self.assertEqual(got, expected)
+
+    def test_memory_bound_692_symbol_archive(self):
+        # Child process so ru_maxrss is the loader's own peak. The
+        # evaluator is stubbed: this bounds input loading (window
+        # query + frames + universe), the unbounded part before 2A.
+        symbols = [f'S{i:03d}-EQ' for i in range(692)]
+        with tempfile.TemporaryDirectory() as td:
+            dates = make_market_db(td, symbols, 900)
+            here = Path(__file__).resolve().parent.parent
+            lib = here.parent / 'automation' / 'paper-trading'
+            child = (
+                'import resource, sys\n'
+                'from pathlib import Path\n'
+                'import adaptive_candidates as ac\n'
+                'ac.candidate_signals = lambda sid, frame, universe=None:'
+                " {'entry_condition': frame['close'] > 0}\n"
+                'import adaptive_runner as ar\n'
+                f'ar.STATE = Path({td!r})\n'
+                f'signals, frames = ar._top_pick_inputs({dates[-1]!r})\n'
+                'print(resource.getrusage(resource.RUSAGE_SELF)'
+                '.ru_maxrss)\n'
+                'print(len(frames), max(len(f) for f in frames.values()),'
+                ' sum(len(f) for f in frames.values()))\n')
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+                [str(here), str(lib)]))
+            out = subprocess.run([sys.executable, '-c', child],
+                                 capture_output=True, text=True,
+                                 env=env, timeout=300)
+            self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+            rss_kb, shape = out.stdout.strip().splitlines()[-2:]
+            rss_mb = int(rss_kb) / 1024.0
+            n_frames, max_len, total = (int(x) for x in shape.split())
+            print(f'\n[top-pick-inputs] 692x900 fixture peak RSS '
+                  f'{rss_mb:.1f} MB, frames={n_frames} '
+                  f'max_len={max_len} rows={total}')
+            self.assertEqual(n_frames, 692)
+            self.assertLessEqual(max_len, 504)
+            # Render cap is 407 MB; keep a wide margin under it.
+            self.assertLess(rss_mb, 320.0)
 
 
 if __name__ == '__main__':
