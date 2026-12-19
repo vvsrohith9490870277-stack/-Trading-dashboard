@@ -8,13 +8,14 @@ import {paiseToInr, useAllPages, useDashboard} from './data';
 import {fmt, inr, istTime, istTimeSec, pct, signedInr, strategyHue, strategyName, ticker, tone} from './format';
 import {ADAPTIVE_BOOK, bookFromSearch, strategiesFor} from './book';
 import {exitRule, NO_TARGET, RR_UNAVAILABLE, TRAIL_FRACTION, TRAIL_PCT_BELOW} from '../exitRules.js';
-import {Blank, Callout, KeyValues, Loading, Section, SortTable, Tabs, Tag, Tile} from './ui';
+import {Blank, Callout, FitnessBadge, KeyValues, Loading, Section, SortTable, Tabs, Tag, Tile} from './ui';
+import {FITNESS_MATRIX, builtForRegime} from './fitness';
 import {Columns} from './charts';
 import {allocation, exitSource, fillStats, groupBy, inRange, istDate, monthlyPnl, RANGES, rangeBounds, returnDistribution, sessionSlots, signalKind, stopRisk, strategyBreakdown, tradeFrequency, tradeStats} from './ledger-stats';
 
 export const LEDGER_TABS = [
   ['positions', 'Positions'], ['orders', 'Orders'], ['history', 'History'], ['fills', 'Fills'], ['analytics', 'Analytics'], ['daily', 'Daily'],
-  ['alerts', 'Alerts'], ['capital', 'Capital'], ['signals', 'Signals'], ['runs', 'Engine runs'], ['quotes', 'Quote audit'], ['dataaudit', 'Data audit'], ['watchlist', 'Watchlist'],
+  ['alerts', 'Alerts'], ['capital', 'Capital'], ['toppicks', 'Top picks'], ['signals', 'Signals'], ['runs', 'Engine runs'], ['quotes', 'Quote audit'], ['dataaudit', 'Data audit'], ['watchlist', 'Watchlist'],
 ];
 const LIMIT = 25;
 export const SIGNAL_STATUSES = ['pending', 'filled', 'expired', 'blocked_prefilter', 'ignored_state', 'ignored_stale_position', 'ignored_same_bar', 'shadow_closed'];
@@ -633,6 +634,95 @@ function RunHealth({data}) {
   </div>;
 }
 
+
+// J7 WP-52.9b Top picks tab: frozen Paper V2 Track A (view=toppicks) and
+// Adaptive Engine research picks (view=adaptive-toppicks, Senior-owned
+// server view; envelope like view=toppicks plus cash_gate
+// green|red|unknown) as two separate sections. Research picks are never
+// orders and never mixed into Track A. Failed/empty reads show
+// Loading…/Unavailable, never empty-as-zero.
+const CASH_GATE_RED_TEXT = 'Cash gate: no new Adaptive buys';
+const adaptiveName = id => FITNESS_MATRIX[Number(id)]?.name ?? strategyName(id);
+function adaptiveFillText(row) {
+  const shares = Number(row.shares_at_limit), ref = Number(row.ref_close);
+  if (row.fillable && Number.isFinite(shares) && shares > 0 && Number.isFinite(ref) && ref > 0)
+    return `${shares} share${shares === 1 ? '' : 's'} ≈ ${inr(shares * ref, 0)}`;
+  if (!row.fillable && ((Number.isFinite(ref) && ref > 15000) || shares === 0))
+    return '1 share > ₹15,000 — not fillable';
+  if (!row.fillable) return row.fill_note ? `Not fillable within ₹15,000 — ${row.fill_note}` : 'Not fillable within ₹15,000';
+  return 'Fillability unavailable';
+}
+function adaptiveFlags(row, envelopeStale = false) {
+  const note = String(row.fill_note ?? '').toLowerCase();
+  const flags = [];
+  if (envelopeStale || row.stale) flags.push('stale');
+  if (row.late || /\blate\b/.test(note)) flags.push('late');
+  const sector = row.sector_cap_sector ?? row.sector_cap ?? row.sector;
+  if (sector) flags.push(`sector cap: ${sector}`);
+  else if (/sector/.test(note)) flags.push('sector cap');
+  if (row.paused || row.entry_pause?.paused || /paused/.test(note)) flags.push('paused');
+  return flags;
+}
+function AdaptiveFitnessTag({row}) {
+  if (row.fitness === 'best') return <Tag tone="good">Best fit for current market</Tag>;
+  if (row.fitness === 'partial') return <Tag tone="warn">Partial fit</Tag>;
+  if (row.fitness === 'not') { const built = builtForRegime(row.strategy); return <Tag tone="bad">{built ? `Not for current market — built for ${built}` : 'Regime unclassified'}</Tag>; }
+  if (row.fitness === 'unclassified' || row.regime === 'unclassified') return <Tag tone="neutral">Regime unclassified</Tag>;
+  return <FitnessBadge strategyId={row.strategy} regime={row.regime}/>;
+}
+function AdaptivePickCards({data}) {
+  const rows = Array.isArray(data?.rows) ? data.rows.filter(r => r && typeof r === 'object') : [];
+  const byStrategy = {};
+  for (const r of rows) (byStrategy[r.strategy] ??= []).push(r);
+  const strategies = Object.keys(byStrategy).map(Number).sort((a, b) => a - b);
+  if (!strategies.length) return <Blank title="No Adaptive Engine research picks recorded" text="No research picks were recorded for this bar date. Nothing is shown as zero."/>;
+  return <div className="ad-sleeves">{strategies.map(id => {
+    const sorted = [...byStrategy[id]].sort((a, b) => (a.rank ?? 99) - (b.rank ?? 99));
+    const top = sorted.find(r => r.rank === 1) ?? sorted[0];
+    const backups = sorted.filter(r => r !== top);
+    return <article key={id} className="adaptive-pick-card ad-sleeve">
+      <header><span className="ad-sleeve-id">{id >= 200 ? `A${id - 200}` : `C${id}`}</span><h3>{adaptiveName(id)}</h3></header>
+      <p className="ad-tags"><Tag tone="warn">Adaptive Engine · research</Tag><AdaptiveFitnessTag row={top}/>{adaptiveFlags(top, Boolean(data.stale)).map(f => <Tag key={f} tone="bad">{f}</Tag>)}</p>
+      <div className="ad-sleeve-row"><span>Pick</span><strong>{sym(top.symbol)} · rank {top.rank ?? '—'}</strong></div>
+      <div className="ad-sleeve-row"><span>Reference close (EOD)</span><strong>{inr(top.ref_close)}</strong></div>
+      <div className="ad-sleeve-row"><span>Within ₹15,000</span><strong>{adaptiveFillText(top)}</strong></div>
+      {top.fill_note && <p className="ad-ledger-note">{top.fill_note}</p>}
+      <p className="ad-ledger-note">From EOD {top.bar_date ?? 'date unavailable'} · Adaptive Engine · research</p>
+      {data.cash_gate === 'red' && <p><Tag tone="bad">{CASH_GATE_RED_TEXT}</Tag></p>}
+      {backups.map(b => <p key={`${b.rank}-${b.symbol}`} className="ad-ledger-note">Backup {sym(b.symbol)} · {inr(b.ref_close)} · {adaptiveFillText(b)}{adaptiveFlags(b, Boolean(data.stale)).map(f => <Tag key={f} tone="bad">{f}</Tag>)}</p>)}
+      <p className="ad-muted ad-fine">Research pick only: shadow/replay evidence, never an order and not part of Paper V2 Track A.</p>
+    </article>;
+  })}</div>;
+}
+function TopPicksTab({refreshKey}) {
+  const track = useDashboard({view: 'toppicks'}, refreshKey);
+  const adaptive = useDashboard({view: 'adaptive-toppicks', book: 'adaptive'}, refreshKey);
+  const trackRows = Array.isArray(track.data?.rows) ? track.data.rows : [];
+  return <div className="ad-ledger-tab" data-view="toppicks">
+    <Section eyebrow="Top picks" title="Paper V2 · Track A (frozen)">
+      <p className="ad-ledger-note">One top pick per frozen strategy, plus backups, from view=toppicks. Rank 1 is a pick you can buy by hand within ₹15,000.</p>
+      {track.error ? <Blank title="Top picks are not available right now" text={track.error}/>
+        : !track.data ? <Loading label="Loading… Paper V2 Track A top picks"/>
+        : !trackRows.length ? <Blank title="No Paper V2 Track A top picks recorded" text="No frozen-strategy picks were recorded for this bar date. Nothing is shown as zero."/>
+        : <SortTable caption="Paper V2 Track A top picks" rows={trackRows} rowKey={(r, i) => `${r.strategy}-${r.rank}-${i}`} pageSize={trackRows.length} columns={[
+          {key: 'strategy', title: 'Strategy', render: strat}, {key: 'rank', title: 'Rank', align: 'right'},
+          {key: 'symbol', title: 'Stock', render: v => (v ? sym(v) : 'No signal')},
+          {key: 'ref_close', title: 'Reference close', align: 'right', render: money},
+          {key: 'shares_at_limit', title: 'Shares within limit', align: 'right', render: v => fmt(v, 0)},
+          {key: 'bar_date', title: 'Bar date'},
+        ]}/>}
+    </Section>
+    <Section eyebrow="Adaptive Engine" title="Adaptive Engine · research picks">
+      <p className="ad-ledger-note">Shadow and replay research picks from the last EOD run (view=adaptive-toppicks). Research only — never orders, and separate from the frozen Paper V2 Track A picks.</p>
+      {adaptive.data?.cash_gate === 'red' && <Callout tone="error">{CASH_GATE_RED_TEXT}</Callout>}
+      {adaptive.data?.cash_gate === 'unknown' && <Callout tone="warn">Cash gate unknown — check before any Adaptive buy.</Callout>}
+      {adaptive.error ? <Blank title="Adaptive Engine research picks Unavailable" text="The adaptive picks read failed, so no Adaptive picks are shown. This is unavailable, not zero picks."/>
+        : !adaptive.data ? <Loading label="Loading… Adaptive Engine research picks"/>
+        : <AdaptivePickCards data={adaptive.data}/>}
+    </Section>
+  </div>;
+}
+
 export default function LedgerBrowser({overview, refreshKey, view, onView}) {
   const [scope, setScope] = useState('all');
   const [strategy, setStrategy] = useState(0);
@@ -680,6 +770,7 @@ export default function LedgerBrowser({overview, refreshKey, view, onView}) {
     {view === 'quotes' && <PagedTab view="quotes" apiView="quotes" params={accepted ? {accepted} : {}} columns={QUOTE_COLUMNS} {...common} empty={empty('quote checks')}/>}
     {view === 'dataaudit' && <PagedTab view="data audit" apiView="dataaudit" columns={DATA_AUDIT_COLUMNS} {...common} empty={{title: 'No excluded bars', text: 'No candle has been excluded by the input checks.'}}
       notes={() => <p className="ad-ledger-note">Daily bars the engine refused to use (unverified session, invalid OHLC). Excluded bars never generate signals.</p>}/>}
+    {view === 'toppicks' && <TopPicksTab refreshKey={refreshKey}/>}
     {view === 'watchlist' && <Blank title="Watchlist unavailable" text="The paper engine has no watchlist store and this desk cannot save favourites. The latest qualifier list for each strategy is on the Strategy tester screen."/>}
   </Section>;
 }

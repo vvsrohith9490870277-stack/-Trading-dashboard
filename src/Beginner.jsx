@@ -5,7 +5,7 @@ import {ResponsiveContainer,LineChart,Line,XAxis,YAxis,Tooltip,CartesianGrid} fr
 import {Badge,Empty,Panel} from './components';import {dateIST,money,names,number} from './utils';
 import {POLICY} from './policyText.js';
 import {FitnessBadge} from './portal/ui';
-import {useRegime} from './portal/fitness';
+import {FITNESS_MATRIX, builtForRegime, useRegime} from './portal/fitness';
 import {TOP_PICKS_BOOK, strategiesFor} from './portal/book';
 export const strategyWhy=[
  'The completed close broke above the previous 20-session high. The exit watches the previous 10-session low.',
@@ -158,6 +158,79 @@ function TopPicksPerformance({data, error}) {
     </div>)}</div>
   </div>;
 }
+
+// J7 WP-52.9b Adaptive Engine research picks (view=adaptive-toppicks,
+// Senior-owned server view; envelope like view=toppicks plus top-level
+// cash_gate green|red|unknown). Research only, never orders, and never
+// mixed into the frozen Track A cards above. A failed/empty read is
+// Loading…/Unavailable, never empty-as-zero.
+export const CASH_GATE_RED_TEXT = 'Cash gate: no new Adaptive buys';
+const adaptiveName = id => FITNESS_MATRIX[Number(id)]?.name ?? `Strategy ${id}`;
+export function adaptiveFillText(row) {
+  const shares = Number(row.shares_at_limit), ref = Number(row.ref_close);
+  if (row.fillable && Number.isFinite(shares) && shares > 0 && Number.isFinite(ref) && ref > 0)
+    return `${shares} share${shares === 1 ? '' : 's'} ≈ ${inr(shares * ref)}`;
+  if (!row.fillable && ((Number.isFinite(ref) && ref > 15000) || shares === 0))
+    return '1 share > ₹15,000 — not fillable';
+  if (!row.fillable) return row.fill_note ? `Not fillable within ₹15,000 — ${row.fill_note}` : 'Not fillable within ₹15,000';
+  return 'Fillability unavailable';
+}
+export function adaptiveFlags(row, envelopeStale = false) {
+  const note = String(row.fill_note ?? '').toLowerCase();
+  const flags = [];
+  if (envelopeStale || row.stale) flags.push('stale');
+  if (row.late || /\blate\b/.test(note)) flags.push('late');
+  const sector = row.sector_cap_sector ?? row.sector_cap ?? row.sector;
+  if (sector) flags.push(`sector cap: ${sector}`);
+  else if (/sector/.test(note)) flags.push('sector cap');
+  if (row.paused || row.entry_pause?.paused || /paused/.test(note)) flags.push('paused');
+  return flags;
+}
+function AdaptiveFitnessBadge({row}) {
+  const f = row.fitness;
+  if (f === 'best') return <Badge tone="green">Best fit for current market</Badge>;
+  if (f === 'partial') return <Badge tone="amber">Partial fit</Badge>;
+  if (f === 'not') { const built = builtForRegime(row.strategy); return <Badge tone="rose">{built ? `Not for current market — built for ${built}` : 'Regime unclassified'}</Badge>; }
+  if (f === 'unclassified' || row.regime === 'unclassified') return <Badge tone="muted">Regime unclassified</Badge>;
+  return <FitnessBadge strategyId={row.strategy} regime={row.regime}/>;
+}
+export function AdaptivePickCard({strategy, rows, cashGate, stale = false}) {
+  const sorted = [...rows].sort((a, b) => (a.rank ?? 99) - (b.rank ?? 99));
+  const top = sorted.find(r => r.rank === 1) ?? sorted[0];
+  const backups = sorted.filter(r => r !== top);
+  if (!top) return null;
+  return <article className="adaptive-pick-card top-pick-card">
+    <div className="top-pick-head"><h3>{adaptiveName(strategy)}</h3><Badge tone="amber">Adaptive Engine · research</Badge><AdaptiveFitnessBadge row={top}/>{adaptiveFlags(top, stale).map(f => <Badge key={f} tone="rose">{f}</Badge>)}</div>
+    <div className="top-pick-symbol"><h4>{String(top.symbol ?? '').replace(/-EQ$/, '') || 'Symbol unavailable'}</h4><span>Rank {top.rank ?? '—'}</span></div>
+    <div className="top-pick-price"><div><small>Entry reference (EOD close) — recheck live price</small><strong>{money(top.ref_close)}</strong></div><div><small>Within ₹15,000</small><strong>{adaptiveFillText(top)}</strong></div></div>
+    {top.fill_note && <p className="top-pick-note">{top.fill_note}</p>}
+    <p className="top-pick-note">From EOD {top.bar_date ?? 'date unavailable'} · Adaptive Engine · research</p>
+    {cashGate === 'red' && <p className="top-pick-note"><Badge tone="rose">{CASH_GATE_RED_TEXT}</Badge></p>}
+    {backups.length > 0 && <div className="top-pick-backups">{backups.map(b => <div className="top-pick-backup" key={`${b.rank}-${b.symbol}`}>
+      <div><strong>{String(b.symbol ?? '').replace(/-EQ$/, '')}</strong><small>Backup — not the pick</small></div>
+      <span>{money(b.ref_close)}</span><span>{adaptiveFillText(b)}</span>
+      {adaptiveFlags(b, stale).map(f => <Badge key={f} tone="rose">{f}</Badge>)}
+    </div>)}</div>}
+    <p className="top-pick-honest">Research pick only: shadow/replay evidence, never an order and not part of Paper V2 Track A.</p>
+  </article>;
+}
+export function AdaptiveTopPicksSection({data, error}) {
+  const rows = Array.isArray(data?.rows) ? data.rows.filter(r => r && typeof r === 'object') : [];
+  const byStrategy = {};
+  for (const r of rows) (byStrategy[r.strategy] ??= []).push(r);
+  const strategies = Object.keys(byStrategy).map(Number).sort((a, b) => a - b);
+  return <div className="adaptive-top-picks" role="region" aria-label="Adaptive Engine research picks">
+    <div className="calm-heading"><div><span className="eyebrow">ADAPTIVE ENGINE</span><h3>Adaptive Engine · research picks</h3><p>Shadow and replay research picks from the last EOD run. Research only — never orders, and separate from the frozen Paper V2 Track A picks.</p></div>{data?.bar_date && <Badge>{data.bar_date}</Badge>}</div>
+    {data?.cash_gate === 'red' && <div className="notice amber" role="alert">{CASH_GATE_RED_TEXT}</div>}
+    {data?.cash_gate === 'unknown' && <div className="notice amber" role="alert">Cash gate unknown — check before any Adaptive buy.</div>}
+    {error ? <Empty title="Adaptive Engine research picks Unavailable" text="The adaptive picks read failed, so no Adaptive picks are shown. This is unavailable, not zero picks."/>
+      : !data ? <p className="top-pick-empty">Loading… Adaptive Engine research picks</p>
+      : data.available === false ? <Empty title="Adaptive Engine research picks Unavailable" text="The adaptive picks view is not available yet. This is unavailable, not zero picks."/>
+      : !strategies.length ? <Empty title="No Adaptive Engine research picks recorded" text="No research picks were recorded for this bar date. Nothing is shown as zero."/>
+      : <div className="top-picks-grid">{strategies.map(s => <AdaptivePickCard key={s} strategy={s} rows={byStrategy[s]} cashGate={data.cash_gate} stale={Boolean(data.stale)}/>)}</div>}
+  </div>;
+}
+
 export function TopPicksPanel({refreshKey}) {
   const regime = useRegime(refreshKey);
   const seenToken = useRef(null);
@@ -165,6 +238,8 @@ export function TopPicksPanel({refreshKey}) {
   const [error, setError] = useState('');
   const [perf, setPerf] = useState(null);
   const [perfError, setPerfError] = useState('');
+  const [adaptive, setAdaptive] = useState(null);
+  const [adaptiveError, setAdaptiveError] = useState('');
   useEffect(() => {
     const manual = takeManualRefresh(seenToken, refreshKey);
     const c = new AbortController();
@@ -174,6 +249,12 @@ export function TopPicksPanel({refreshKey}) {
       .then(async r => { if (!r.ok) throw new Error('Top picks could not be loaded.'); return r.json(); })
       .then(d => { setData(d); setError(''); })
       .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
+    setAdaptive(null);
+    setAdaptiveError('');
+    fetch('/api/dashboard?view=adaptive-toppicks&book=adaptive' + manualRefreshQuery(manual), manualFetchOptions(manual, {signal: c.signal}))
+      .then(async r => { if (!r.ok) throw new Error('Adaptive picks could not be loaded.'); return r.json(); })
+      .then(d => { setAdaptive(d); setAdaptiveError(''); })
+      .catch(e => { if (e.name !== 'AbortError') setAdaptiveError(e.message); });
     return () => c.abort();
   }, [refreshKey]);
   // Tracking is fetched once per panel mount, not on every dashboard
@@ -189,16 +270,21 @@ export function TopPicksPanel({refreshKey}) {
       .catch(e => { if (e.name !== 'AbortError') setPerfError(e.message); });
     return () => c.abort();
   }, []);
-  if (error) return <div className="top-picks"><Empty title="Top picks are not available right now" text={error} /></div>;
-  if (!data) return <div className="top-picks"><Empty title="Reading top picks…" text="One pick per strategy, from today’s new paper signals." /></div>;
-  if (data.available === false) return <div className="top-picks"><Empty title="Top picks are not available yet" text="The scan has not recorded any top picks for this bar date." /></div>;
   const byStrategy = {};
-  for (const r of data.rows ?? []) (byStrategy[r.strategy] ??= []).push(r);
+  for (const r of data?.rows ?? []) (byStrategy[r.strategy] ??= []).push(r);
   return <div className="top-picks">
-    <div className="calm-heading"><div><span className="eyebrow">TOP PICKS</span><h2>One top pick per strategy</h2><p>{data.stale ? `These picks are from ${data.bar_date}, not the latest session${data.expected_bar_date ? ` (${data.expected_bar_date})` : ''}. Do not treat them as new picks.` : 'Each strategy’s best new paper signal, plus two backups. Rank 1 is a pick you can buy by hand within ₹15,000.'}</p></div>{data.bar_date && <Badge>{data.bar_date}</Badge>}</div>
-    {data.stale && <div className="notice amber" role="alert">Stale picks: newest bar date {data.bar_date} is not the expected session{data.expected_bar_date ? ` ${data.expected_bar_date}` : ''}. The scan may have failed or not run yet.</div>}
-    <div className="top-picks-grid">{strategiesFor(TOP_PICKS_BOOK).map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} stale={Boolean(data.stale)} regime={regime} />)}</div>
-    <TopPicksPerformance data={perf} error={perfError} />
+    <div className="track-a-top-picks" role="region" aria-label="Paper V2 Track A frozen top picks">
+      <div className="calm-heading"><div><span className="eyebrow">TOP PICKS</span><h2>One top pick per strategy</h2><h3>Paper V2 · Track A (frozen)</h3><p>{data?.stale ? `These picks are from ${data.bar_date}, not the latest session${data.expected_bar_date ? ` (${data.expected_bar_date})` : ''}. Do not treat them as new picks.` : 'Each frozen strategy’s best new paper signal, plus two backups. Rank 1 is a pick you can buy by hand within ₹15,000.'}</p></div>{data?.bar_date && <Badge>{data.bar_date}</Badge>}</div>
+      {error ? <Empty title="Top picks are not available right now" text={error} />
+        : !data ? <Empty title="Reading top picks…" text="One pick per strategy, from today’s new paper signals." />
+        : data.available === false ? <Empty title="Top picks are not available yet" text="The scan has not recorded any top picks for this bar date." />
+        : <>
+          {data.stale && <div className="notice amber" role="alert">Stale picks: newest bar date {data.bar_date} is not the expected session{data.expected_bar_date ? ` ${data.expected_bar_date}` : ''}. The scan may have failed or not run yet.</div>}
+          <div className="top-picks-grid">{strategiesFor(TOP_PICKS_BOOK).map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} stale={Boolean(data.stale)} regime={regime} />)}</div>
+        </>}
+      <TopPicksPerformance data={perf} error={perfError} />
+    </div>
+    <AdaptiveTopPicksSection data={adaptive} error={adaptiveError} />
   </div>;
 }
 function signedMoney(v){

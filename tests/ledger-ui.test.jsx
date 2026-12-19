@@ -398,6 +398,7 @@ describe('top picks panel', () => {
     const src = readFileSync('src/Beginner.jsx', 'utf8');
     expect(src).not.toMatch(/go\/no-go/i);
     expect(src).not.toMatch(/pass\/fail/i);
-    expect(src).not.toMatch(/\bgate\b/i);
+    // J7: the exact required cash-gate line is allowed; other gate wording is not.
+    expect(src.replaceAll('Cash gate: no new Adaptive buys', '').replaceAll('Cash gate unknown', '')).not.toMatch(/\bgate\b/i);
   });
 });
