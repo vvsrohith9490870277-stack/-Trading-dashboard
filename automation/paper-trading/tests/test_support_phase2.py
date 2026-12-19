@@ -583,6 +583,35 @@ class PostSyncTests(unittest.TestCase):
         self.assertEqual(findings[0]['details']['reason'], 'bars_partial')
         self.assertEqual(findings[0]['details']['bars'], 500)
         self.assertEqual(findings[0]['details']['expected'], 692)
+        # W53 bounded diagnostics from the counts already read (no
+        # extra statement): actual/shortfall/coverage, plus the
+        # other checked date so a one-day hole (other date full)
+        # is told apart from universe-size drift.
+        details = findings[0]['details']
+        self.assertEqual(details['actual'], 500)
+        self.assertEqual(details['shortfall'], 192)
+        self.assertEqual(details['coverage_pct'], 72.25)
+        self.assertEqual(details['checked_bars'],
+                         {'2026-11-23': 500, '2026-11-20': 692})
+        self.assertFalse(details['universe_drift_suspected'])
+
+    def test_bars_partial_both_dates_equal_suspects_universe_drift(self):
+        # Same partial count on both checked dates: a stable
+        # shortfall points at universe-size drift from the frozen
+        # 692 expectation, not a one-day sync hole.
+        self._fill_bars('2026-11-23', 690)
+        self._fill_bars('2026-11-20', 690)
+        budget = read_budget.PostSyncBudget()
+        findings = sa._detect_daily_bars_present(
+            self.db, CONFIG, DAY, MONDAY_1755, budget)
+        self.assertEqual(len(findings), 2)
+        for finding in findings:
+            self.assertEqual(finding['details']['shortfall'], 2)
+            self.assertTrue(
+                finding['details']['universe_drift_suspected'])
+        # Diagnostics cost no extra reads: still 2 COUNT statements.
+        self.assertEqual(budget.statements, 2)
+        self.assertEqual(budget.rows, 1380)
 
     def test_run_post_sync_pass_records_findings_and_run_row(self):
         self._fill_archive(self._all_dates())
@@ -594,9 +623,13 @@ class PostSyncTests(unittest.TestCase):
         self.assertEqual(result['evaluated'], 1)
         self.assertEqual(result['created'], 1)
         self.assertIsNone(result['error'])
-        self.assertEqual(result['budget']['rows'], 697)  # 5 + 692 + 0
+        # 5 + 692 + 0 detector rows, +1 resolver row (the finding
+        # just created, re-read by the auto-resolve SELECT, W53).
+        self.assertEqual(result['budget']['rows'], 698)
         # 5 archive + 2 bars + 1 adaptive-blocked probe (JM-8)
-        self.assertEqual(result['budget']['statements'], 8)
+        # + 1 auto-resolve SELECT (W53), inside the 10 cap.
+        self.assertEqual(result['budget']['statements'], 9)
+        self.assertEqual(result['resolved'], 0)
         rows = self.db.query(
             'SELECT detector, severity FROM support_findings'
             ' WHERE session_day=?', (DAY,))
@@ -681,6 +714,181 @@ class PostSyncTests(unittest.TestCase):
             sa._write_support_only(self.db, [(
                 'INSERT INTO bhavcopy_series_archive(trade_date,symbol)'
                 ' VALUES(?,?)', ('2026-11-23', 'X-EQ'))])
+
+    # -- Post-sync auto-resolve (W53): superseded OPEN findings from
+    # a detector that ran cleanly but did not re-emit them resolve
+    # append-only within the 7-session-day lookback.
+
+    def _seed_finding(self, detector, correlation_id, day,
+                      severity='SEV1'):
+        return sa.append_finding(
+            self.db, NS, detector, correlation_id,
+            f'{day}T18:10:00+05:30', day, severity=severity,
+            status='OPEN', details={'reason': 'seeded'},
+            observation_only=True, notified=False,
+            recorded_at=f'{day}T18:10:00+05:30')
+
+    def _latest(self, correlation_id):
+        rows = self.db.query(
+            'SELECT status, status_seq, severity FROM support_findings'
+            ' WHERE namespace=? AND correlation_id=?'
+            ' ORDER BY status_seq DESC LIMIT 1', (NS, correlation_id))
+        return rows[0] if rows else None
+
+    @staticmethod
+    def _archive_backfill_detector(db, config, day, now, budget):
+        return [sa._ops_finding(
+            'archive_coverage', 'archive_coverage:backfill_incomplete',
+            'SEV2', {'reason': 'archive_backfill_incomplete',
+                     'known_blocked': True})]
+
+    def test_post_sync_resolves_superseded_archive_sev1(self):
+        # Dec 15-18 SEV1 archive_coverage:<day> rows; the Dec 21
+        # pass emits only the stable SEV2 backfill_incomplete
+        # finding, so all four superseded SEV1 rows resolve
+        # (append-only) while backfill_incomplete stays OPEN.
+        for d in ('2026-12-15', '2026-12-16', '2026-12-17',
+                  '2026-12-18'):
+            self._seed_finding('archive_coverage',
+                               f'archive_coverage:{d}', d)
+        result = sa.run_post_sync_pass(
+            self.db, NS, CONFIG,
+            now=datetime(2026, 12, 21, 18, 15, tzinfo=IST),
+            detectors=[self._archive_backfill_detector])
+        self.assertIsNone(result['error'])
+        self.assertEqual(result['resolved'], 4)
+        for d in ('2026-12-15', '2026-12-16', '2026-12-17',
+                  '2026-12-18'):
+            latest = self._latest(f'archive_coverage:{d}')
+            self.assertEqual(latest['status'], 'RESOLVED', d)
+            self.assertEqual(latest['status_seq'], 2, d)
+        latest = self._latest('archive_coverage:backfill_incomplete')
+        self.assertEqual(latest['status'], 'OPEN')
+        self.assertEqual(latest['status_seq'], 1)
+        # Append-only: original OPEN rows are still there.
+        rows = self.db.query(
+            'SELECT COUNT(*) AS n FROM support_findings'
+            ' WHERE namespace=?', (NS,))
+        self.assertEqual(rows[0]['n'], 4 * 2 + 1)
+        # Run row details carry the resolved count.
+        run_rows = self.db.query(
+            'SELECT details_json FROM support_detector_runs'
+            " WHERE run_id LIKE 'postsync:%'")
+        self.assertEqual(len(run_rows), 1)
+        self.assertEqual(
+            json.loads(run_rows[0]['details_json'])['resolved'], 4)
+
+    def test_post_sync_detector_error_never_resolves(self):
+        self._seed_finding('archive_coverage',
+                           'archive_coverage:2026-12-18', '2026-12-18')
+
+        def boom(db, config, day, now, budget):
+            raise RuntimeError('detector blew up')
+
+        result = sa.run_post_sync_pass(
+            self.db, NS, CONFIG,
+            now=datetime(2026, 12, 21, 18, 15, tzinfo=IST),
+            detectors=[boom])
+        self.assertEqual(result['resolved'], 0)
+        self.assertIn('detector_error', result['error'] or '')
+        latest = self._latest('archive_coverage:2026-12-18')
+        self.assertEqual(latest['status'], 'OPEN')
+        self.assertEqual(latest['status_seq'], 1)
+
+    def test_post_sync_budget_exceeded_never_resolves_that_detector(self):
+        self._seed_finding('archive_coverage',
+                           'archive_coverage:2026-12-18', '2026-12-18')
+        self._seed_finding(
+            'daily_bars_present',
+            'daily_bars_present:2026-12-18:2026-12-18', '2026-12-18',
+            severity='SEV2')
+
+        def over_budget(db, config, day, now, budget):
+            raise read_budget.PostSyncBudgetExceeded(
+                'post_sync_read_budget_exceeded:rows=3001>max=3000')
+
+        result = sa.run_post_sync_pass(
+            self.db, NS, CONFIG,
+            now=datetime(2026, 12, 21, 18, 15, tzinfo=IST),
+            detectors=[self._archive_backfill_detector, over_budget])
+        self.assertIn('post_sync_read_budget_exceeded',
+                      result['error'] or '')
+        # archive_coverage ran cleanly: its superseded row resolves.
+        self.assertEqual(
+            self._latest('archive_coverage:2026-12-18')['status'],
+            'RESOLVED')
+        # daily_bars_present never ran: its row stays OPEN.
+        latest = self._latest(
+            'daily_bars_present:2026-12-18:2026-12-18')
+        self.assertEqual(latest['status'], 'OPEN')
+        self.assertEqual(latest['status_seq'], 1)
+        self.assertEqual(result['resolved'], 1)
+
+    def test_post_sync_resolve_lookback_boundary(self):
+        # Pass on Mon 2026-12-21: the 7 previous session days are
+        # 18, 17, 16, 15, 14, 11, 10 Dec. Dec 10 is inside the
+        # window, Dec 9 is outside and must be left untouched.
+        self._seed_finding('archive_coverage',
+                           'archive_coverage:2026-12-10', '2026-12-10')
+        self._seed_finding('archive_coverage',
+                           'archive_coverage:2026-12-09', '2026-12-09')
+        result = sa.run_post_sync_pass(
+            self.db, NS, CONFIG,
+            now=datetime(2026, 12, 21, 18, 15, tzinfo=IST),
+            detectors=[self._archive_backfill_detector])
+        self.assertEqual(result['resolved'], 1)
+        self.assertEqual(
+            self._latest('archive_coverage:2026-12-10')['status'],
+            'RESOLVED')
+        latest = self._latest('archive_coverage:2026-12-09')
+        self.assertEqual(latest['status'], 'OPEN')
+        self.assertEqual(latest['status_seq'], 1)
+
+    def test_post_sync_resolver_untouched_ops_and_uncovered(self):
+        # calendar_expiry is an ops-pass detector; daily_bars_present
+        # did not run in this pass. Neither may be resolved by the
+        # post-sync resolver.
+        self._seed_finding('calendar_expiry',
+                           'calendar_expiry:2026-12-18', '2026-12-18',
+                           severity='SEV2')
+        self._seed_finding(
+            'daily_bars_present',
+            'daily_bars_present:2026-12-18:2026-12-18', '2026-12-18',
+            severity='SEV2')
+        result = sa.run_post_sync_pass(
+            self.db, NS, CONFIG,
+            now=datetime(2026, 12, 21, 18, 15, tzinfo=IST),
+            detectors=[self._archive_backfill_detector])
+        self.assertEqual(result['resolved'], 0)
+        self.assertEqual(
+            self._latest('calendar_expiry:2026-12-18')['status'],
+            'OPEN')
+        self.assertEqual(
+            self._latest(
+                'daily_bars_present:2026-12-18:2026-12-18')['status'],
+            'OPEN')
+
+    def test_post_sync_yesterday_unnotified_sev1_not_resolved_yet(self):
+        # Mirror the ops resolver: delivery scans today+yesterday,
+        # so yesterday's never-notified SEV1/SEV2 must stay OPEN for
+        # its first alert; an older unnotified row resolves (a
+        # RESOLVED message is only sent for previously alerted
+        # findings, so resolving yesterday's would silence it).
+        self._seed_finding('archive_coverage',
+                           'archive_coverage:2026-12-17', '2026-12-17')
+        self._seed_finding('archive_coverage',
+                           'archive_coverage:2026-12-16', '2026-12-16')
+        result = sa.run_post_sync_pass(
+            self.db, NS, CONFIG,
+            now=datetime(2026, 12, 18, 18, 15, tzinfo=IST),
+            detectors=[self._archive_backfill_detector])
+        self.assertEqual(result['resolved'], 1)
+        self.assertEqual(
+            self._latest('archive_coverage:2026-12-17')['status'],
+            'OPEN')
+        self.assertEqual(
+            self._latest('archive_coverage:2026-12-16')['status'],
+            'RESOLVED')
 
     def test_severity_rules_exist(self):
         for detector in ('archive_coverage', 'daily_bars_present'):

@@ -3163,29 +3163,57 @@ def _detect_daily_bars_present(db, config, day, now, budget):
     never GROUP BY trade_date over the table. Each COUNT charges the
     date's row count (the rows the statement scans), so two full
     dates charge ~1,384 of the 3,000-row cap.
+
+    W53 diagnostics ride on those same counts (zero extra reads):
+    actual/shortfall/coverage_pct, the checked dates' counts, and
+    universe_drift_suspected when every checked date is partial by
+    the same count (a stable shortfall points at universe-size
+    drift from DAILY_BARS_EXPECTED; the other date full means a
+    one-day hole). Naming the missing symbols would need a symbol
+    list read per date (~692 rows + 1 statement), which would push
+    the pass past its 10-statement cap and starve the auto-resolve
+    SELECT, so it is deliberately not done here.
     """
     today = (now.astimezone(IST).date()
              if getattr(now, 'tzinfo', None) else now.date())
     dates = _recent_session_days(config, today, POST_SYNC_BARS_DATES)
     if not dates:
         return []
-    findings = []
+    counts = {}
     for d in dates:
         rows = db.query(
             'SELECT COUNT(*) AS n FROM daily_ohlcv WHERE trade_date=?',
             (d,))
         n = int(rows[0].get('n') or 0) if rows else 0
         budget.charge(n)
+        counts[d] = n
+    drift = (len(counts) > 1
+             and len(set(counts.values())) == 1
+             and 0 < next(iter(counts.values())) < DAILY_BARS_EXPECTED)
+    findings = []
+    for d in dates:
+        n = counts[d]
         if n == 0:
             findings.append(_ops_finding(
                 'daily_bars_present', f'daily_bars_present:{day}:{d}',
                 'SEV1', {'reason': 'bars_missing', 'trade_date': d,
-                         'bars': 0}))
+                         'bars': 0, 'actual': 0,
+                         'expected': DAILY_BARS_EXPECTED,
+                         'shortfall': DAILY_BARS_EXPECTED,
+                         'coverage_pct': 0.0,
+                         'checked_bars': dict(counts),
+                         'universe_drift_suspected': False}))
         elif n < DAILY_BARS_EXPECTED:
             findings.append(_ops_finding(
                 'daily_bars_present', f'daily_bars_present:{day}:{d}',
                 'SEV2', {'reason': 'bars_partial', 'trade_date': d,
-                         'bars': n, 'expected': DAILY_BARS_EXPECTED}))
+                         'bars': n, 'actual': n,
+                         'expected': DAILY_BARS_EXPECTED,
+                         'shortfall': DAILY_BARS_EXPECTED - n,
+                         'coverage_pct': round(
+                             100.0 * n / DAILY_BARS_EXPECTED, 2),
+                         'checked_bars': dict(counts),
+                         'universe_drift_suspected': drift}))
     return findings
 
 
@@ -3246,6 +3274,124 @@ POST_SYNC_DETECTORS = (
     _post_sync_detector_adaptive_blocked,
 )
 
+# Post-sync findings auto-resolve like ops findings (W53): an OPEN
+# finding from today or the previous OPS_RESOLVE_LOOKBACK_SESSION_DAYS
+# session days, from a detector that ran successfully this pass but
+# did not re-emit it, is superseded/cleared and transitions to
+# RESOLVED instead of staying OPEN forever (e.g. the Dec 15-18
+# archive_coverage:<day> SEV1 rows once the detector switched to the
+# stable archive_coverage:backfill_incomplete SEV2). A detector that
+# raised, or never ran because the read budget stopped the pass,
+# never resolves its prior findings.
+POST_SYNC_DETECTOR_NAMES = (
+    'archive_coverage', 'daily_bars_present', 'adaptive_blocked',
+)
+_POST_SYNC_WRAPPER_DETECTOR = {
+    '_post_sync_detector_archive_coverage': 'archive_coverage',
+    '_post_sync_detector_daily_bars_present': 'daily_bars_present',
+    '_post_sync_detector_adaptive_blocked': 'adaptive_blocked',
+}
+
+
+def _resolve_cleared_post_sync_findings(db, namespace, day, covered,
+                                        detected, stamp, budget=None,
+                                        config=None):
+    """Resolve OPEN post-sync findings not re-detected this pass.
+
+    Mirrors _resolve_cleared_ops_findings for the post-sync
+    detectors: covers today plus the previous
+    OPS_RESOLVE_LOOKBACK_SESSION_DAYS session days; older findings
+    are left alone. Only detectors in `covered` (ran without error
+    this pass) are considered, so a failing or budget-skipped
+    detector never resolves its findings, and ops-pass detectors
+    (calendar_expiry etc.) are never touched here. As in the ops
+    resolver, yesterday's never-notified SEV1/SEV2 is left OPEN:
+    delivery scans today+yesterday and a RESOLVED message is only
+    sent for previously alerted findings, so resolving it here
+    would suppress its first alert; a later clean pass resolves
+    it. Transitions go through transition_finding (append-only,
+    support tables only).
+
+    The one SELECT is charged against the post-sync read budget
+    (3,000 rows / 10 statements) when `budget` is given: its LIMIT
+    is the rows the budget has left, newest session_day first, so
+    whatever does not fit stays OPEN for the next pass. Worst-case
+    detector reads are 9 statements (5 archive probes + 1 archive
+    MAX + 2 bars counts + 1 adaptive probe), so this SELECT is the
+    10th and fits the cap without raising it; when the budget is
+    already exhausted the resolver reads nothing. With no budget
+    the LIMIT is 300 rows and nothing is charged. Finding
+    recording (transition_finding) is not charged, matching the
+    ops pass. Returns (resolved_count, errors)."""
+    covered = [d for d in POST_SYNC_DETECTOR_NAMES if d in covered]
+    if not covered:
+        return 0, []
+    if budget is not None:
+        limit = budget.max_rows - budget.rows
+        if budget.max_statements - budget.statements < 1 or limit < 1:
+            # No read budget left this pass: leave every finding
+            # for the next pass rather than break the cap.
+            return 0, []
+    else:
+        limit = 300
+    placeholders = ','.join('?' * len(covered))
+    earliest = _ops_resolve_earliest_day(day, config=config)
+    try:
+        rows = db.query(
+            'SELECT finding_id,detector,correlation_id,status,'
+            'status_seq,session_day,severity,details_json'
+            ' FROM support_findings f'
+            ' WHERE namespace=? AND session_day>=? AND session_day<=?'
+            f' AND detector IN ({placeholders})'
+            ' AND status_seq=(SELECT MAX(status_seq)'
+            ' FROM support_findings'
+            ' WHERE namespace=f.namespace'
+            ' AND finding_id=f.finding_id)'
+            ' ORDER BY session_day DESC, finding_id LIMIT ?',
+            (namespace, earliest, day, *covered, limit))
+    except Exception as ex:  # noqa: BLE001 - resolve is best effort
+        return 0, [f'resolve_error:{type(ex).__name__}']
+    if budget is not None:
+        # len(rows) <= limit = rows the budget had left, and one
+        # statement was reserved above, so this cannot raise.
+        budget.charge(rows=len(rows))
+    try:
+        yesterday = (date.fromisoformat(str(day)[:10])
+                     - timedelta(days=1)).isoformat()
+    except ValueError:
+        yesterday = None
+    resolved = 0
+    errors = []
+    for row in rows:
+        try:
+            details = json.loads(row.get('details_json') or '{}')
+        except Exception:
+            details = {}
+        chain = details.get('_chain', {})
+        status = chain.get('status', row.get('status'))
+        if status != 'OPEN':
+            continue
+        if (row.get('detector'), row.get('correlation_id')) in detected:
+            continue
+        if (yesterday is not None
+                and row.get('session_day') == yesterday
+                and chain.get('severity', row.get('severity'))
+                in ('SEV1', 'SEV2')
+                and not details.get('i22_notified_at')):
+            # Yesterday's never-notified alert: delivery still
+            # scans yesterday, so leave it OPEN for its first
+            # alert instead of resolving it away.
+            continue
+        try:
+            transition_finding(
+                db, namespace, row['finding_id'], 'RESOLVED',
+                note='cleared_on_post_sync_pass', recorded_at=stamp,
+                extra_details={'resolved_by': 'post_sync_pass'})
+            resolved += 1
+        except Exception as ex:  # noqa: BLE001
+            errors.append(f'resolve_error:{type(ex).__name__}')
+    return resolved, errors
+
 
 def run_post_sync_pass(db, namespace, config, now=None, detectors=None,
                        budget=None):
@@ -3260,9 +3406,16 @@ def run_post_sync_pass(db, namespace, config, now=None, detectors=None,
     and stops the pass. Findings already recorded stand, and the
     pass's support_detector_runs row records the error.
 
-    Returns {'ran', 'session_day', 'evaluated', 'created', 'error',
-    'budget'}. Never raises for a detector error: a failing detector
-    is recorded in the run row and the others still run.
+    At the end of the pass, OPEN post-sync findings from today and
+    the previous 7 session days, from detectors that ran
+    successfully but were not re-detected, are transitioned to
+    RESOLVED (append-only), so superseded findings do not stay OPEN
+    forever holding the dashboard banner red.
+
+    Returns {'ran', 'session_day', 'evaluated', 'created',
+    'resolved', 'error', 'budget'}. Never raises for a detector
+    error: a failing detector is recorded in the run row and the
+    others still run.
     """
     import uuid
 
@@ -3278,6 +3431,8 @@ def run_post_sync_pass(db, namespace, config, now=None, detectors=None,
     created = 0
     errors = []
     ran_detectors = []
+    covered = set()
+    detected = set()
     for detector in detectors:
         name = getattr(detector, '__name__', str(detector))
         ran_detectors.append(name)
@@ -3289,12 +3444,19 @@ def run_post_sync_pass(db, namespace, config, now=None, detectors=None,
         except Exception as ex:  # noqa: BLE001 - one bad detector must not stop the pass
             errors.append(f'detector_error:{name}:{type(ex).__name__}')
             continue
+        covered_name = _POST_SYNC_WRAPPER_DETECTOR.get(name)
+        if covered_name:
+            covered.add(covered_name)
         for finding in findings:
             evaluated += 1
+            det_name = finding.get('detector') or name
+            corr_id = finding.get('correlation_id') or f'{name}:{day}'
+            detected.add((det_name, corr_id))
+            if det_name in POST_SYNC_DETECTOR_NAMES:
+                covered.add(det_name)
             try:
                 result = append_finding(
-                    db, namespace, finding.get('detector') or name,
-                    finding.get('correlation_id') or f'{name}:{day}',
+                    db, namespace, det_name, corr_id,
                     stamp, day, severity=finding.get('severity') or 'SEV3',
                     status='OPEN', details=finding.get('details') or {},
                     observation_only=True, notified=False,
@@ -3304,6 +3466,10 @@ def run_post_sync_pass(db, namespace, config, now=None, detectors=None,
             except Exception as ex:  # noqa: BLE001 - recording must not stop the pass
                 errors.append(
                     f'record_error:{name}:{type(ex).__name__}')
+    resolved, resolve_errors = _resolve_cleared_post_sync_findings(
+        db, namespace, day, covered, detected, stamp,
+        budget=budget, config=config)
+    errors.extend(resolve_errors)
     error = '; '.join(errors) if errors else None
     run_id = f'postsync:{day}:{uuid.uuid4().hex[:12]}'
     try:
@@ -3313,7 +3479,8 @@ def run_post_sync_pass(db, namespace, config, now=None, detectors=None,
             ' VALUES(?,?,?,?,?,?,?)',
             (run_id, namespace, day, stamp, evaluated, created,
              json.dumps({'detectors': ran_detectors,
-                         'budget': budget.summary(), 'error': error},
+                         'budget': budget.summary(), 'error': error,
+                         'resolved': resolved},
                         sort_keys=True, separators=(',', ':'))),
         )])
     except Exception as ex:  # noqa: BLE001 - the run row is bookkeeping, not the pass
@@ -3322,7 +3489,7 @@ def run_post_sync_pass(db, namespace, config, now=None, detectors=None,
         else:
             error = f'{error}; run_row_error:{type(ex).__name__}'
     return {'ran': True, 'session_day': day, 'evaluated': evaluated,
-            'created': created, 'error': error,
+            'created': created, 'resolved': resolved, 'error': error,
             'budget': budget.summary()}
 
 
