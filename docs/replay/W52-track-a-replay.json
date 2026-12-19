@@ -1,0 +1,24 @@
+{
+  "archive": {
+    "path_name": "market.sqlite"
+  },
+  "full_run_pending": true,
+  "gaps": [
+    "archive: full run pending a local market archive export; this harness is proven on a synthetic fixture only until then",
+    "slippage: no ADV participation / tiered slippage model; entry and exit at the raw session open, charges only (fill_charges_paise)",
+    "corporate actions: not applied (archive has no actions table); raw prices, so a split/bonus can cause a false indicator exit and the prefilter fails closed on >50% raw jumps",
+    "circuit / surveillance / ASM-GSM / BE-BZ series / ISIN cap / sector cap / pauses: not modelled; every rank-1 pick is assumed fillable at the open if a bar exists",
+    "S7 trail: daily-close high-water approximation; live exit is an intraday cross of the prior-close trail level",
+    "session inputs: closed_dates are removed via session_inputs.filter_history, but the live unverified-session gate and Muhurat special-session handling are not replayed; archive index sessions define D and D+1",
+    "universe: symbols present in the archive (point-in-time membership / survivorship of the archive itself is not checked)",
+    "ranking population: live top picks rank only new BUY signals of symbols not already held; replay ranks all gate-PASS entry signals, then skips held symbols when choosing the pick",
+    "capital: per-trade notionals only; no sleeve cash, overlap capital or compounding constraint beyond 9 open per strategy",
+    "regime inputs mirror live/regime_daily.py formulas and are checked against it in tests; thresholds are J1 provisional"
+  ],
+  "result_sha256": "d52a923218397d023ad25d91bd69e8d8ab57a550336e13ff59d7235f3156da88",
+  "status": "archive_missing",
+  "survival": {
+    "propose_only": true,
+    "status": "provisional until VVS approves Gate G1"
+  }
+}
