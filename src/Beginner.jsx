@@ -4,6 +4,8 @@ import {Activity,ArrowUpRight,Clock3,Leaf,ShieldCheck,TrendingUp,Wallet} from 'l
 import {ResponsiveContainer,LineChart,Line,XAxis,YAxis,Tooltip,CartesianGrid} from 'recharts';
 import {Badge,Empty,Panel} from './components';import {dateIST,money,names,number} from './utils';
 import {POLICY} from './policyText.js';
+import {FitnessBadge} from './portal/ui';
+import {useRegime} from './portal/fitness';
 export const strategyWhy=[
  'The completed close broke above the previous 20-session high. The exit watches the previous 10-session low.',
  'Supertrend turned from red to green and price closed above its line. A reverse flip is the exit.',
@@ -84,7 +86,7 @@ function Outcome({row}) {
   if (row.outcome === 'EXPIRED') return <p className="top-pick-outcome">Expired — the fill session is over</p>;
   return null;
 }
-export function TopPickCard({strategy, rows, stale=false}) {
+export function TopPickCard({strategy, rows, stale=false, regime}) {
   const top = rows.find(r => r.rank === 1);
   const backups = rows.filter(r => r.rank > 1);
   const state = top?.state;
@@ -93,7 +95,7 @@ export function TopPickCard({strategy, rows, stale=false}) {
   const vol = top && top.volume_ratio !== null && top.volume_ratio !== undefined ? `volume ${number(top.volume_ratio, 1)}x its 20-day average` : null;
   const sharesText = top ? (top.shares_at_limit === null ? '—' : `${top.shares_at_limit} share${top.shares_at_limit === 1 ? '' : 's'} fit in ${inr(top.limit_inr_used)}`) : '';
   return <article className="top-pick-card">
-    <div className="top-pick-head"><h3>{names[strategy - 1]}</h3>{state && <Badge tone={state === 'FINAL' ? 'green' : 'muted'}>{state === 'FINAL' ? `FINAL${top.finalized_at ? ' · ' + dateIST(top.finalized_at) : ''}` : 'PROVISIONAL until 09:10'}</Badge>}{top?.late && <Badge tone="rose">late, paper only</Badge>}{stale && <Badge tone="rose">stale</Badge>}</div>
+    <div className="top-pick-head"><h3>{names[strategy - 1]}</h3>{state && <Badge tone={state === 'FINAL' ? 'green' : 'muted'}>{state === 'FINAL' ? `FINAL${top.finalized_at ? ' · ' + dateIST(top.finalized_at) : ''}` : 'PROVISIONAL until 09:10'}</Badge>}{top?.late && <Badge tone="rose">late, paper only</Badge>}{stale && <Badge tone="rose">stale</Badge>}<FitnessBadge strategyId={strategy} regime={regime}/></div>
     {!top && <p className="top-pick-empty">No pick recorded yet for this bar date.</p>}
     {top && top.label === 'NO_SIGNAL' && <><p className="top-pick-empty">No signal{top.no_signal_reason === 'no_fillable_candidate' ? ' — no candidate you can buy by hand' : ''}</p>{(top.skipped_manual_buy ?? []).map(x => <p className="top-pick-note" key={x.symbol}>{String(x.symbol).replace(/-EQ$/, '')}: {x.flag ?? x.reason}</p>)}</>}
     {top && top.label !== 'NO_SIGNAL' && <>
@@ -156,6 +158,7 @@ function TopPicksPerformance({data, error}) {
   </div>;
 }
 export function TopPicksPanel({refreshKey}) {
+  const regime = useRegime(refreshKey);
   const seenToken = useRef(null);
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -193,7 +196,7 @@ export function TopPicksPanel({refreshKey}) {
   return <div className="top-picks">
     <div className="calm-heading"><div><span className="eyebrow">TOP PICKS</span><h2>One top pick per strategy</h2><p>{data.stale ? `These picks are from ${data.bar_date}, not the latest session${data.expected_bar_date ? ` (${data.expected_bar_date})` : ''}. Do not treat them as new picks.` : 'Each strategy’s best new paper signal, plus two backups. Rank 1 is a pick you can buy by hand within ₹15,000.'}</p></div>{data.bar_date && <Badge>{data.bar_date}</Badge>}</div>
     {data.stale && <div className="notice amber" role="alert">Stale picks: newest bar date {data.bar_date} is not the expected session{data.expected_bar_date ? ` ${data.expected_bar_date}` : ''}. The scan may have failed or not run yet.</div>}
-    <div className="top-picks-grid">{[1, 2, 3, 4, 5, 6, 7].map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} stale={Boolean(data.stale)} />)}</div>
+    <div className="top-picks-grid">{[1, 2, 3, 4, 5, 6, 7].map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} stale={Boolean(data.stale)} regime={regime} />)}</div>
     <TopPicksPerformance data={perf} error={perfError} />
   </div>;
 }

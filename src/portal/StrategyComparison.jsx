@@ -3,7 +3,7 @@ import {Link, runIdFor, stockHref} from './router';
 import {TOP_PICKS_BOOK, TOP_PICKS_LABEL, bookFromSearch, withBook} from './book';
 import {useAllPages, useStatic} from './data';
 import {fmt, pct, strategyName, STRATEGY_HUES, ticker} from './format';
-import {Blank, Callout, Loading, Section} from './ui';
+import {Blank, Callout, FitnessBadge, Loading, Section} from './ui';
 import {Lines} from './charts';
 import {PaperAgeNote, PaperOverlap, ResearchVsPaper} from './PaperVsResearch';
 
@@ -33,7 +33,7 @@ export function overlapStats(sets) {
   return {union, intersection, jaccard: union.length ? intersection.length / union.length : null};
 }
 
-export default function StrategyComparison({overview, refreshKey = 0}) {
+export default function StrategyComparison({overview, refreshKey = 0, regime}) {
   const book = bookFromSearch(window.location.search);
   const [ids, setIds] = useState(readIds);
   const [scope, setScopeState] = useState(readScope);
@@ -60,7 +60,7 @@ export default function StrategyComparison({overview, refreshKey = 0}) {
     <div className="ad-hero compact"><div><span className="ad-eyebrow">Strategy comparison</span><h1>Side by side</h1>
       <p>Choose two to four strategies. Saved-run figures are gross closed-trade statistics from the {asOf} export; live paper figures come from the {book === TOP_PICKS_BOOK ? TOP_PICKS_LABEL : `${book} ledger`}. Research figures are survivorship-biased (present-day universe). They sit side by side and are never blended or ranked together.</p></div></div>
     <div className="ad-chooser" role="group" aria-label="Strategies to compare">{[1, 2, 3, 4, 5, 6, 7].map(id => <button key={id} aria-pressed={ids.includes(id)} className={ids.includes(id) ? 'on' : ''} style={{'--ad-accent': STRATEGY_HUES[id - 1]}} onClick={() => toggle(id)}>
-      <i/>{strategyName(id)}</button>)}</div>
+      <i/>{strategyName(id)} <FitnessBadge strategyId={id} regime={regime}/></button>)}</div>
     <div className="ad-ranges" role="group" aria-label="Strategies in the paper comparison">
       <button className={`ad-chip ${scope === 'selected' ? 'on' : ''}`} aria-pressed={scope === 'selected'} onClick={() => setScope('selected')}>Paper views: selected ({ids.length})</button>
       <button className={`ad-chip ${scope === 'all' ? 'on' : ''}`} aria-pressed={scope === 'all'} onClick={() => setScope('all')}>Paper views: all seven</button>
@@ -76,6 +76,7 @@ export default function StrategyComparison({overview, refreshKey = 0}) {
           const best = better === null ? null : Math.max(...vals.filter(Number.isFinite));
           return <tr key={label}><th scope="row">{label}</th>{vals.map((v, i) => <td key={chosen[i].id} className={`r num ${best !== null && v === best ? 'ad-best' : ''}`}>{format(v)}</td>)}</tr>;
         })}
+          <tr><th scope="row">Market fit</th>{chosen.map(s => <td key={s.id} className="r"><FitnessBadge strategyId={s.id} regime={regime}/></td>)}</tr>
           <tr><th scope="row">Run</th>{chosen.map(s => <td key={s.id} className="r"><Link className="ad-link" href={withBook(`/strategy-tester?strategy=${s.id}&source=hist`, book)}>{runIdFor(asOf, s.id)}</Link></td>)}</tr>
         </tbody>
       </table></div>
