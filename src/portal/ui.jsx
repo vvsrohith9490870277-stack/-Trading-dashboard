@@ -1,5 +1,6 @@
 import {Fragment, useMemo, useState} from 'react';
 import {ArrowDown, ArrowUp, ChevronLeft, ChevronRight, CircleAlert, Inbox} from 'lucide-react';
+import {badgeFor} from './fitness';
 
 export function Section({eyebrow, title, actions, children, className = '', id}) {
   return <section className={`ad-section ${className}`} id={id}>
@@ -20,6 +21,16 @@ export function Tile({label, value, hint, tone = 'flat', accent}) {
 }
 
 export function Tag({children, tone = 'neutral', title}) { return <span className={`ad-tag ad-tag-${tone}`} title={title}>{children}</span>; }
+
+// WP-52.6b fitness badge: display only, never reorders or hides anything.
+// Carries both portal (ad-tag) and classic dashboard (badge) classes so the
+// same component renders on Atlas Desk and the Beginner Top Picks card.
+const FITNESS_TONES = {best: 'good green', partial: 'warn amber', not: 'bad rose', unclassified: 'neutral muted', unavailable: 'neutral muted'};
+export function FitnessBadge({strategyId, regime}) {
+  const {fitness, text} = badgeFor(strategyId, regime);
+  const [portalTone, classicTone] = FITNESS_TONES[fitness].split(' ');
+  return <span className={`ad-tag ad-tag-${portalTone} badge ${classicTone} fitness-badge`} data-fitness={fitness}>{text}</span>;
+}
 
 export function Callout({tone = 'info', title, children}) {
   return <div className={`ad-callout ad-callout-${tone}`} role={tone === 'error' ? 'alert' : 'note'}>

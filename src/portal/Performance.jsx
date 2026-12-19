@@ -3,7 +3,7 @@ import {fetchEodBreakdown, paiseToInr, useAllPages, useDashboard} from './data';
 import {grossNetSummary, maxDrawdown, openRisk} from './ledger-stats';
 import {ACTIVE_BOOK, TOP_PICKS_BOOK, bookFromSearch} from './book';
 import {fmt, inr, istTime, pct, signedInr, strategyName, STRATEGY_HUES, tone} from './format';
-import {Blank, Callout, Loading, Section, SortTable, Tabs, Tag, Tile} from './ui';
+import {Blank, Callout, FitnessBadge, Loading, Section, SortTable, Tabs, Tag, Tile} from './ui';
 import {Columns, Lines} from './charts';
 
 const money = v => <span className={`ad-${tone(v)}`}>{signedInr(v)}</span>;
@@ -121,7 +121,7 @@ function TopPicksEodBook() {
   </Section>;
 }
 
-function CostBook({refreshKey, book}) {
+function CostBook({refreshKey, book, regime}) {
   const top = book === TOP_PICKS_BOOK;
   const a = useDashboard({view: 'analytics'}, refreshKey); // top_picks: server answers unavailable (0 reads); UI shows N/A below, never the error
   const [tab, setTab] = useState('strategies');
@@ -149,7 +149,9 @@ function CostBook({refreshKey, book}) {
     {!d.weekly?.complete && d.weekly?.reason && <p className="ad-muted ad-fine">Week: {d.weekly.reason}</p>}
     <Tabs label="Breakdown" value={tab} onChange={setTab} items={[['strategies', 'By strategy'], ['cohorts', 'By overlap cohort'], ['eod', 'End-of-day book', d.eods?.length ?? 0], ['charges', 'Charges']]}/>
     {tab === 'strategies' && <SortTable caption="net by strategy" rows={d.strategies ?? []} columns={[
-      {key: 'strategy', title: 'Strategy', render: strat}, {key: 'fills', title: 'Fills', align: 'right'}, {key: 'open_positions', title: 'Open', align: 'right'},
+      {key: 'strategy', title: 'Strategy', render: strat},
+      {key: 'fitness', title: 'Market fit', render: (v, r) => <FitnessBadge strategyId={r.strategy} regime={regime}/>},
+      {key: 'fills', title: 'Fills', align: 'right'}, {key: 'open_positions', title: 'Open', align: 'right'},
       {key: 'closed_trades', title: 'Closed', align: 'right'}, {key: 'win_rate', title: 'Win (gross)', align: 'right', render: v => pct(v)},
       {key: 'gross_total_paise', title: 'Gross', align: 'right', render: v => money(paiseToInr(v))},
       {key: 'accrued_cost_paise', title: 'Costs', align: 'right', render: v => inr(paiseToInr(v))},
@@ -208,7 +210,7 @@ function CostBook({refreshKey, book}) {
   </>;
 }
 
-export default function Performance({overview, refreshKey}) {
+export default function Performance({overview, refreshKey, regime}) {
   const tradesRead = useAllPages({view: 'trades'}, refreshKey);
   const positionsRead = useAllPages({view: 'positions'}, refreshKey);
   const live = overview.data;
@@ -258,6 +260,7 @@ export default function Performance({overview, refreshKey}) {
     <Section eyebrow="Gross ledger" title="By strategy">
       <SortTable caption="performance by strategy" rows={(live.performance ?? []).map(p => ({...p, slots: c?.sleeves?.[p.strategy]?.slots_max ?? null, equity: paiseToInr(c?.sleeves?.[p.strategy]?.equity_paise), net: paiseToInr(c?.sleeves?.[p.strategy]?.net_pnl_paise)}))} rowKey={r => r.strategy} columns={[
         {key: 'strategy', title: 'Strategy', render: strat},
+        {key: 'fitness', title: 'Market fit', render: (v, r) => <FitnessBadge strategyId={r.strategy} regime={regime}/>},
         {key: 'openPositions', title: 'Open / slots', align: 'right', render: (v, r) => <span className={r.slots && v > r.slots ? 'ad-down' : ''}>{v} / {r.slots ?? '—'}</span>},
         {key: 'closedTrades', title: 'Closed', align: 'right'}, {key: 'winRate', title: 'Win (gross)', align: 'right', render: v => pct(v)},
         {key: 'realized', title: 'Realized (gross)', align: 'right', render: money}, {key: 'equity', title: 'Sleeve equity', align: 'right', render: v => inr(v, 0)},
@@ -265,7 +268,7 @@ export default function Performance({overview, refreshKey}) {
       ]}/>
       {subsetNa && <p className="ad-muted ad-fine">Sleeve equity and sleeve net: not applicable to filtered subset.</p>}
     </Section>
-    <Section eyebrow="After charges" title="Net-of-cost book"><CostBook refreshKey={refreshKey} book={book}/></Section>
+    <Section eyebrow="After charges" title="Net-of-cost book"><CostBook refreshKey={refreshKey} book={book} regime={regime}/></Section>
     {book === TOP_PICKS_BOOK && <TopPicksEodBook/>}
     <p className="ad-muted ad-fine">Not shown on purpose: CAGR, Sharpe and other risk ratios. The paper record is too short for them to mean anything, so they are not computed. Max drawdown above is the closed-trade equity-curve drawdown only.</p>
   </div>;
