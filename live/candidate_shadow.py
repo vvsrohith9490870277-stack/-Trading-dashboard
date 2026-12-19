@@ -1,5 +1,7 @@
-"""Candidate shadow runner (B3): evaluate registry challengers 101-108 and 109 in
-shadow / observation mode only.
+"""Candidate shadow runner (B3 + WP-52.8): evaluate registry challengers
+101-109 in shadow / observation mode only. Replay-only A1-A8 (201-208)
+are excluded from the default and run only when explicitly listed
+(--strategies 201,202); the live schedule never runs them.
 
 - Uses adaptive_engine.simulate_track_window with the signal_evaluator hook,
   so candidates get the SAME frozen sizing and costs as Track A (sleeve
@@ -89,6 +91,76 @@ def with_sector_column(stock_df, sector_map):
 PROTECTED_NAMESPACES = frozenset({'paper_v1', 'paper_demo_v1', 'paper_v2'})
 MODE = 'shadow'
 
+# WP-52.8 schema additions, CODE ONLY: these are not applied by init(),
+# run_shadow() or the CLI, so no DDL runs against a real database from
+# the live path. Applying them needs Grok review + VVS approval first;
+# tests exercise them on in-memory SQLite only.
+TRADE_EXTRA_COLUMNS = {
+    'exit_reason': 'TEXT',
+    'gross_pnl_paise': 'INTEGER',
+    'charges_paise': 'INTEGER',
+    'regime_at_entry': 'TEXT',
+    'source': 'TEXT',
+}
+POSITIONS_DDL = (
+    'CREATE TABLE IF NOT EXISTS adaptive_candidate_positions'
+    '(namespace TEXT NOT NULL, strategy INTEGER NOT NULL, symbol TEXT NOT NULL,'
+    ' sector TEXT, entry_date TEXT NOT NULL, entry_price REAL NOT NULL,'
+    ' qty INTEGER NOT NULL, stop_level REAL, regime_at_entry TEXT,'
+    ' source TEXT, mode TEXT NOT NULL, simulated INTEGER NOT NULL,'
+    ' recorded_at TEXT NOT NULL,'
+    ' PRIMARY KEY(namespace, strategy, symbol, entry_date))')
+
+
+def default_strategies():
+    """Live-shadow default: shadow-status candidates only (101-109).
+    Replay-only A1-A8 are absent unless explicitly listed."""
+    return ac.live_shadow_strategies()
+
+
+def parse_strategies(text):
+    """Parse --strategies '201,202' to a sorted unique id list.
+    Unknown or malformed ids raise ValueError (fail closed)."""
+    out = set()
+    for part in str(text).split(','):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            sid = int(part)
+        except ValueError:
+            raise ValueError(f'unknown_strategy:{part}')
+        if sid not in ac.CANDIDATE_STRATEGIES:
+            raise ValueError(f'unknown_strategy:{sid}')
+        out.add(sid)
+    if not out:
+        raise ValueError('no_strategies_listed')
+    return sorted(out)
+
+
+def candidate_trade_column_migrations(db):
+    """Guarded ALTER statements for the WP-52.8 trade columns that are
+    missing on this db (PRAGMA table_info check). Code only: callers in
+    the live path do not invoke this."""
+    have = {r['name'] for r in db.query(
+        'PRAGMA table_info(adaptive_candidate_trades)')}
+    return [(f'ALTER TABLE adaptive_candidate_trades ADD COLUMN {name} {kind}', ())
+            for name, kind in TRADE_EXTRA_COLUMNS.items() if name not in have]
+
+
+def apply_candidate_trade_columns(db):
+    """Apply the guarded ALTERs (idempotent). Explicit call only."""
+    stmts = candidate_trade_column_migrations(db)
+    if stmts:
+        db.batch(stmts)
+    return [sql for sql, _ in stmts]
+
+
+def apply_candidate_positions_ddl(db):
+    """Create adaptive_candidate_positions if absent. Explicit call
+    only; never invoked by init/run_shadow/CLI (code-only DDL)."""
+    db.batch([(POSITIONS_DDL, ())])
+
 
 def _utc_now():
     return datetime.now(timezone.utc).isoformat()
@@ -174,9 +246,9 @@ def run_shadow(db, namespace, stock_df, index_df, warm_start_dates, eval_dates,
     init(db)
     if turso_db is not None:
         init(turso_db)
-    strategies = sorted(strategies) if strategies else sorted(ac.CANDIDATE_STRATEGIES)
+    strategies = sorted(strategies) if strategies else default_strategies()
     out = {}
-    # One shared _SimContext for all 9 shadow sims in this run: the frame
+    # One shared _SimContext for all shadow sims in this run: the frame
     # scans, lagged ADV, PIT lookups and candidate signals are computed
     # once instead of once per sim (identical results; see
     # test_sim_context and the candidate precompute test in
@@ -204,6 +276,7 @@ def run_shadow(db, namespace, stock_df, index_df, warm_start_dates, eval_dates,
             turso_db.batch(daily_stmts)
             turso_db.batch(trade_stmts)
         out[int(s)] = {'status': 'SHADOW_SIMULATED', 'mode': MODE, 'simulated': True,
+                       'registry_status': c.get('status'),
                        'closed_trades': len(res['closed_trades']),
                        'open_positions': len(res['open_positions']),
                        'eval_days': len(ev_dates),
@@ -231,13 +304,17 @@ def load_market_sqlite(path, session_day):
 
 
 def main(argv=None, turso_writer=None):
-    ap = argparse.ArgumentParser(description='Shadow-evaluate candidate strategies 101-108 and 109 (observation only).')
+    ap = argparse.ArgumentParser(description='Shadow-evaluate candidate strategies 101-109 (observation only; replay-only 201-208 only when explicitly listed).')
     ap.add_argument('--db', required=True, help='sidecar adaptive.sqlite path')
     ap.add_argument('--session', required=True, help='session day YYYY-MM-DD')
     ap.add_argument('--namespace', default='adaptive_v1')
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument('--market', default=None, help='market snapshot parquet/csv with OHLCV bars')
     group.add_argument('--market-sqlite', default=None, help='local market.sqlite snapshot (as refreshed by the adaptive runner)')
+    ap.add_argument('--strategies', default=None,
+                    help='comma-separated candidate ids to run (only these); '
+                         'default is the live-shadow set 101-109, replay-only '
+                         '201-208 run only when explicitly listed here')
     ap.add_argument('--turso', action='store_true',
                     help='also mirror the shadow results to the Turso adaptive_candidate_* tables')
     a = ap.parse_args(argv)
@@ -280,6 +357,7 @@ def main(argv=None, turso_writer=None):
             from turso_write import TursoWrite
             turso_db = TursoWrite()
     out = run_shadow(DB(), a.namespace, stock_df, idx, ws_dates, ev_dates, session_day=a.session,
+                     strategies=parse_strategies(a.strategies) if a.strategies else None,
                      sector_map=sector_map, turso_db=turso_db)
     print(json.dumps({'session_day': a.session, 'namespace': a.namespace, 'mode': MODE,
                       'turso_mirrored': turso_db is not None, 'results': out}, indent=2, default=str))
