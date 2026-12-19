@@ -3,8 +3,8 @@
   "locked_on_IST": "2026-12-18",
   "files": {
     "capital_policy.json": "fdf67856dcddd0e962357f01b0e1da0537929227d987cbbcc07173e2e6b18a8e",
-    "charge_policy.json": "9a8c3955edd4091cbc8e025afe9b3996fd5c41262a03dd89ab322155f3445fea",
-    "charge_rates.json": "40c6b5a812670307ad7a0f7be9394fc81e24057aa12327e14d7f1a74159b1baa"
+    "charge_policy.json": "d52021c7ae1b134c05663a01eac7699dec21c52ccdddfa9dd6e64600f14b9172",
+    "charge_rates.json": "d2d901f88175c60c296f5f0d56be72049cd3daece754a6d75a5b678f867c1ea5"
   },
   "capital_policy_version": "freeze_capital_v2"
 }
