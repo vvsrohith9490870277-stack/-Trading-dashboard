@@ -1,7 +1,7 @@
 import {useState} from 'react';
 import LedgerBrowser from './LedgerBrowser';
 import {Link, stockHref} from './router';
-import {paiseToInr, useAllPages, useStatic} from './data';
+import {paiseToInr, useAllPages, useDashboard, useStatic} from './data';
 import {openRisk} from './ledger-stats';
 import {ADAPTIVE_BOOK, TOP_PICKS_BOOK, bookFromSearch, strategiesFor, withBook} from './book';
 import {evidenceRows} from './adaptive';
@@ -37,13 +37,16 @@ function SleeveBoard({live}) {
   </Section>;
 }
 
-// Adaptive evidence (J6): Replay vs Live-shadow, one kind at a time,
-// labelled and never summed. Rows come from overview.evidence; a
-// missing block/row is explicit N/A for all 17 strategies.
+// Adaptive evidence (J6, aligned 19 Dec): Replay vs Live-shadow, one
+// kind at a time, labelled and never summed. Switching refetches
+// view=overview&book=adaptive&evidence=<kind>; payload evidence is a
+// string and metrics live in performance[] (Senior adaptive-analytics).
 function AdaptiveEvidence({live}) {
   const [kind, setKind] = useState('live_shadow');
   const catalogue = useStatic('/data/adaptive-candidates.json');
-  const rows = evidenceRows(catalogue.data, live.evidence, kind);
+  const read = useDashboard({view: 'overview', book: 'adaptive', evidence: kind});
+  const payload = read.data ?? (kind === 'live_shadow' ? live : null);
+  const rows = evidenceRows(catalogue.data, payload, kind);
   const na = <span className="ad-muted">N/A</span>;
   return <Section eyebrow="Adaptive evidence" title="Shadow and replay evidence">
     <EvidenceToggle value={kind} onChange={setKind}/>

@@ -32,7 +32,7 @@ function mockNetwork({compareFails = false, shadow = null} = {}) {
     if (u.startsWith('/api/dashboard')) {
       const view = new URLSearchParams(u.split('?')[1]).get('view');
       if (view === 'overview') return {ok: true, json: async () => overview};
-      if (view === 'analytics') return {ok: true, json: async () => ({adaptive: {shadow_candidates: shadow}})};
+      if (view === 'analytics') return {ok: true, json: async () => ({adaptive: {shadow_candidates: shadow}, book: 'adaptive', evidence: 'live_shadow', available: true, strategies: (shadow?.candidates ?? []).map(c => ({strategy: c.strategy, closed_trades: c.closed_trades, wins: c.wins, gross_paise: c.net_pnl_paise, open_positions: 0, win_rate: c.closed_trades ? c.wins / c.closed_trades * 100 : null}))})};
       return {ok: true, json: async () => ({total: 0, page: 1, limit: 25, rows: []})};
     }
     if (compareFails && u === '/data/adaptive-compare.json') return {ok: false, json: async () => ({})};

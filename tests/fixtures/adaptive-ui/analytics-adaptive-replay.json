@@ -1,0 +1,367 @@
+{
+ "adaptive": {
+  "shadow_candidates": {
+   "available": true,
+   "latest_trade_date": "2026-12-17",
+   "days_observed": 3,
+   "candidates": [
+    {
+     "strategy": 101,
+     "trade_date": "2026-12-17",
+     "equity_paise": 50000101,
+     "closed_trades": 2,
+     "wins": 1,
+     "net_pnl_paise": 1101
+    },
+    {
+     "strategy": 102,
+     "trade_date": "2026-12-17",
+     "equity_paise": 50000102,
+     "closed_trades": 2,
+     "wins": 1,
+     "net_pnl_paise": 1102
+    },
+    {
+     "strategy": 103,
+     "trade_date": "2026-12-17",
+     "equity_paise": 50000103,
+     "closed_trades": 2,
+     "wins": 1,
+     "net_pnl_paise": 1103
+    },
+    {
+     "strategy": 104,
+     "trade_date": "2026-12-17",
+     "equity_paise": 50000104,
+     "closed_trades": 2,
+     "wins": 1,
+     "net_pnl_paise": 1104
+    },
+    {
+     "strategy": 105,
+     "trade_date": "2026-12-17",
+     "equity_paise": 50000105,
+     "closed_trades": 2,
+     "wins": 1,
+     "net_pnl_paise": 1105
+    },
+    {
+     "strategy": 106,
+     "trade_date": "2026-12-17",
+     "equity_paise": 50000106,
+     "closed_trades": 2,
+     "wins": 1,
+     "net_pnl_paise": 1106
+    },
+    {
+     "strategy": 107,
+     "trade_date": "2026-12-17",
+     "equity_paise": 50000107,
+     "closed_trades": 2,
+     "wins": 1,
+     "net_pnl_paise": 1107
+    },
+    {
+     "strategy": 108,
+     "trade_date": "2026-12-17",
+     "equity_paise": 50000108,
+     "closed_trades": 2,
+     "wins": 1,
+     "net_pnl_paise": 1108
+    },
+    {
+     "strategy": 109,
+     "trade_date": "2026-12-17",
+     "equity_paise": 50000109,
+     "closed_trades": 2,
+     "wins": 1,
+     "net_pnl_paise": 1109
+    }
+   ]
+  },
+  "replay_candidates": {
+   "available": true,
+   "as_of": "2026-12-17",
+   "status": "fixture_only",
+   "candidates": [
+    {
+     "strategy": 101,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000101,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9101
+    },
+    {
+     "strategy": 102,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000102,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9102
+    },
+    {
+     "strategy": 103,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000103,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9103
+    },
+    {
+     "strategy": 104,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000104,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9104
+    },
+    {
+     "strategy": 105,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000105,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9105
+    },
+    {
+     "strategy": 106,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000106,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9106
+    },
+    {
+     "strategy": 107,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000107,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9107
+    },
+    {
+     "strategy": 108,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000108,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9108
+    },
+    {
+     "strategy": 109,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000109,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9109
+    },
+    {
+     "strategy": 201,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000201,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9201
+    },
+    {
+     "strategy": 202,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000202,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9202
+    },
+    {
+     "strategy": 203,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000203,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9203
+    },
+    {
+     "strategy": 204,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000204,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9204
+    },
+    {
+     "strategy": 205,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000205,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9205
+    },
+    {
+     "strategy": 206,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000206,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9206
+    },
+    {
+     "strategy": 207,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000207,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9207
+    },
+    {
+     "strategy": 208,
+     "trade_date": "2026-12-17",
+     "equity_paise": 51000208,
+     "closed_trades": 10,
+     "wins": 6,
+     "net_pnl_paise": 9208
+    }
+   ]
+  }
+ },
+ "book": "adaptive",
+ "evidence": "replay",
+ "available": true,
+ "strategies": [
+  {
+   "strategy": 101,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 102,
+   "closed_trades": 6,
+   "wins": 3,
+   "gross_paise": 9102,
+   "open_positions": 0,
+   "win_rate": 50.0
+  },
+  {
+   "strategy": 103,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 104,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 105,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 106,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 107,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 108,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 109,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 201,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 202,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 203,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 204,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 205,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 206,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 207,
+   "closed_trades": 0,
+   "wins": 0,
+   "gross_paise": 0,
+   "open_positions": 0,
+   "win_rate": null
+  },
+  {
+   "strategy": 208,
+   "closed_trades": 10,
+   "wins": 6,
+   "gross_paise": 20808,
+   "open_positions": 1,
+   "win_rate": 60.0
+  }
+ ]
+}

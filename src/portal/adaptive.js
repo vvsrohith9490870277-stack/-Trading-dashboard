@@ -68,23 +68,27 @@ export function candidateRows(catalogue, shadow) {
   });
 }
 
-// Evidence rows for ONE kind at a time (live_shadow or replay).
-// `evidence` may be an overview evidence block
-// {live_shadow, replay} or an analytics adaptive block
-// {shadow_candidates, replay_candidates}. The two kinds are never
-// summed or blended: each call reads only its own block, and a
-// missing row is explicit N/A with the reason.
-export function evidenceRows(catalogue, evidence, kind = 'live_shadow') {
-  const block = kind === 'replay'
-    ? (evidence?.replay ?? evidence?.replay_candidates ?? null)
-    : (evidence?.live_shadow ?? evidence?.shadow_candidates ?? null);
+// Evidence rows for ONE kind at a time (live_shadow or replay), aligned
+// with Senior Muse server/adaptive-analytics.mjs (86b68a40): the payload
+// carries evidence as a STRING ('live_shadow'|'replay', selected by the
+// evidence= query param) and per-strategy metrics in performance[]
+// (overview: closedTrades/winRate/realized rupees/openPositions) or
+// strategies[] (analytics: closed_trades/wins/gross_paise=net shadow
+// paise/open_positions/win_rate). A payload for the other kind, a missing
+// payload, or a zero-activity row is explicit N/A — kinds never summed.
+export function evidenceRows(catalogue, payload, kind = 'live_shadow') {
   const label = evidenceLabel(kind);
   const list = catalogue?.candidates ?? [];
-  const rowsById = new Map((block?.candidates ?? []).map(c => [Number(c.strategy ?? c.id), c]));
+  const matches = payload && typeof payload.evidence === 'string' && payload.evidence === kind;
+  const raw = matches ? (payload.performance ?? payload.strategies ?? []) : [];
+  const rowsById = new Map(raw.map(c => [Number(c.strategy ?? c.id), c]));
   return strategiesFor(ADAPTIVE_BOOK, catalogue).map(id => {
     const meta = list.find(c => Number(c.id) === id) ?? null;
-    const row = rowsById.get(id) ?? null;
-    const closed = row ? Number(row.closed_trades ?? 0) : null;
+    const r = rowsById.get(id) ?? null;
+    const closed = r ? Number(r.closedTrades ?? r.closed_trades ?? 0) : null;
+    const open = r ? Number(r.openPositions ?? r.open_positions ?? 0) : null;
+    const active = r && (closed > 0 || open > 0);
+    const row = active ? r : null;
     return {
       id, kind: 'candidate', evidence: kind,
       name: meta?.name ?? `Candidate ${id}`,
@@ -94,17 +98,18 @@ export function evidenceRows(catalogue, evidence, kind = 'live_shadow') {
       status: meta?.status ?? (id >= 200 ? 'replay_only' : 'shadow'),
       live: kind === 'live_shadow' ? row : null,
       row,
-      tradeDate: row?.trade_date ?? block?.latest_trade_date ?? block?.as_of ?? null,
-      equityPaise: row?.equity_paise ?? null,
-      trades: closed,
-      winRate: row && closed > 0 ? Number(row.wins ?? 0) / closed * 100 : null,
-      netPnlPaise: row?.net_pnl_paise ?? null,
+      tradeDate: null,
+      equityPaise: null,
+      trades: row ? closed : null,
+      openPositions: row ? open : null,
+      winRate: row && closed > 0 ? (r.winRate ?? r.win_rate ?? (r.wins !== undefined ? Number(r.wins) / closed * 100 : null)) : null,
+      netPnlPaise: row ? (r.realized !== undefined && r.realized !== null ? Math.round(Number(r.realized) * 100) : (r.gross_paise ?? r.net_pnl_paise ?? null)) : null,
       meanReturn: null, avgHoldDays: null,
       sampleLabel: row ? (closed >= MIN_TRADES_FOR_SAMPLE ? 'sufficient' : 'insufficient_sample') : null,
       missingReason: row ? null
         : kind === 'live_shadow' && id >= 200 ? 'replay-only — no live shadow evidence (N/A)'
-        : !block || block.available !== true ? `${label} evidence not available — N/A`
-        : `no ${label.toLowerCase()} row for this strategy yet — N/A`,
+        : !matches ? `${label} evidence not available — N/A`
+        : `no ${label.toLowerCase()} activity for this strategy yet — N/A`,
     };
   });
 }

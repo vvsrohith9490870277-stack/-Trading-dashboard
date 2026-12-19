@@ -29,8 +29,8 @@ function mockNetwork({overviewByBook = {}, analytics = null} = {}) {
     if (u.startsWith('/api/dashboard')) {
       const q = new URLSearchParams(u.split('?')[1]);
       const view = q.get('view'), book = q.get('book') ?? 'paper_v2';
-      if (view === 'overview') return {ok: true, json: async () => overviewByBook[book] ?? overviewByBook.paper_v2 ?? fixture('overview-paper-v2.json')};
-      if (view === 'analytics') return {ok: true, json: async () => analytics ?? fixture('analytics-adaptive.json')};
+      if (view === 'overview') return {ok: true, json: async () => (book === 'adaptive' && q.get('evidence') === 'replay' ? fixture('overview-adaptive-replay.json') : overviewByBook[book] ?? overviewByBook.paper_v2 ?? fixture('overview-paper-v2.json'))};
+      if (view === 'analytics') return {ok: true, json: async () => analytics ?? fixture(q.get('evidence') === 'replay' ? 'analytics-adaptive-replay.json' : 'analytics-adaptive.json')};
       if (view === 'regime') return {ok: true, json: async () => fixture('regime.json')};
       if (view === 'insights') return {ok: true, json: async () => ({rows: []})};
       return {ok: true, json: async () => ({total: 0, page: 1, limit: 25, rows: []})};
@@ -93,9 +93,11 @@ describe('adaptive book registry (book.js / catalogue)', () => {
   });
 
   it('evidenceRows keeps replay and live-shadow separate, A-pack live-shadow is explicit N/A', () => {
-    const evidence = fixture('overview-adaptive.json').evidence;
-    const live = evidenceRows(catalogue, evidence, 'live_shadow');
-    const replay = evidenceRows(catalogue, evidence, 'replay');
+    // Real Senior shape: evidence string + performance[]/strategies[].
+    const live = evidenceRows(catalogue, fixture('overview-adaptive.json'), 'live_shadow');
+    const replay = evidenceRows(catalogue, fixture('analytics-adaptive-replay.json'), 'replay');
+    // Wrong-kind payload never renders as the other kind.
+    expect(evidenceRows(catalogue, fixture('overview-adaptive.json'), 'replay').every(r => r.trades === null)).toBe(true);
     expect(live.map(r => r.id)).toEqual(ADAPTIVE_IDS);
     expect(replay.map(r => r.id)).toEqual(ADAPTIVE_IDS);
     expect(live.find(r => r.id === 102).netPnlPaise).toBe(1102);
@@ -238,9 +240,8 @@ describe('AdaptiveEngine analytics pin + evidence toggle', () => {
     await screen.findByText('Adaptive candidates', {selector: 'h2'});
     const analyticsCalls = calls.filter(u => u.includes('view=analytics'));
     expect(analyticsCalls.length).toBeGreaterThan(0);
-    for (const u of analyticsCalls) {
-      expect(new URLSearchParams(u.split('?')[1]).has('book')).toBe(false);
-    }
+    expect(analyticsCalls.some(u => !new URLSearchParams(u.split('?')[1]).has('book'))).toBe(true);
+    expect(analyticsCalls.some(u => { const q = new URLSearchParams(u.split('?')[1]); return q.get('book') === 'adaptive' && q.get('evidence') === 'live_shadow'; })).toBe(true);
   });
 
   it('shows 17 candidates, toggle switches live-shadow to replay, never summed', async () => {

@@ -11,7 +11,7 @@
 //     (J5 registry_summary facts) for names/sources; live-shadow numbers
 //     from the shadow tables (adaptive_candidate_daily /
 //     adaptive_candidate_trades, namespace adaptive_v1) and replay
-//     numbers only when the analytics read carries replay_candidates,
+//     numbers from view=analytics&book=adaptive&evidence=<kind>
 //     via the cached analytics view pinned to paper_v2/adaptive (never
 //     the active book). Evidence kinds are never summed. When the live
 //     shadow tables are
@@ -41,12 +41,12 @@ function HealthList({health}) {
 // never the active book: useDashboard would append book=top_picks /
 // paper_v1 / adaptive and the shadow block would vanish or change
 // meaning. The adaptive shadow tables are book-independent research.
-function usePinnedAnalytics(refreshKey = 0) {
+function usePinnedAnalytics(refreshKey = 0, url = '/api/dashboard?view=analytics') {
   const [state, setState] = useState({data: null, error: '', loading: true});
   useEffect(() => {
     const c = new AbortController();
     setState(st => ({...st, loading: true, error: ''}));
-    fetch('/api/dashboard?view=analytics', {signal: c.signal})
+    fetch(url, {signal: c.signal})
       .then(async r => {
         const d = await r.json();
         if (!r.ok || d.available === false) throw new Error(d.error?.message ?? d.message ?? 'This read is unavailable.');
@@ -55,7 +55,7 @@ function usePinnedAnalytics(refreshKey = 0) {
       .then(data => setState({data, error: '', loading: false}))
       .catch(e => { if (e.name !== 'AbortError') setState(st => ({data: st.data, error: e.message, loading: false})); });
     return () => c.abort();
-  }, [refreshKey]);
+  }, [refreshKey, url]);
   return state;
 }
 
@@ -71,11 +71,14 @@ export default function AdaptiveEngine({refreshKey = 0} = {}) {
   const shadow = analytics.data?.adaptive?.shadow_candidates ?? null;
   const [trendId, setTrendId] = useState(1);
   const [evidenceKind, setEvidenceKind] = useState('live_shadow');
+  // Candidate metrics: Senior adaptive analytics, evidence string +
+  // strategies[]; switching kind refetches with evidence= param.
+  const adaptiveRead = usePinnedAnalytics(refreshKey, `/api/dashboard?view=analytics&book=adaptive&evidence=${evidenceKind}`);
 
   if (history.error) return <Callout tone="error">{history.error}</Callout>;
   if (!history.data) return <Loading label="Loading saved runs…"/>;
   const mains = mainAnalyticsRows(history.data);
-  const cands = evidenceRows(catalogue.data, analytics.data?.adaptive, evidenceKind);
+  const cands = evidenceRows(catalogue.data, adaptiveRead.data, evidenceKind);
   const aHealth = adaptiveHealth(shadow, catalogue.data);
   const mHealth = mainHealth(history.data);
   const liveState = shadowState(shadow);
@@ -112,7 +115,7 @@ export default function AdaptiveEngine({refreshKey = 0} = {}) {
     <Section eyebrow="17 candidates · C101–C109 shadow + A1–A8 replay-only" title="Adaptive candidates">
       <EvidenceToggle value={evidenceKind} onChange={setEvidenceKind}/>
       {evidenceKind === 'replay'
-        ? <p className="ad-muted">Replay evidence only: historical simulation rows when the analytics read carries them, otherwise explicit N/A. Replay figures are never summed with live-shadow figures.</p>
+        ? <p className="ad-muted">Replay evidence only: historical simulation rows from the adaptive analytics read, otherwise explicit N/A. Replay figures are never summed with live-shadow figures.</p>
         : liveState === 'live'
         ? <p className="ad-muted">Live shadow rows as of {aHealth.latestTradeDate}, read from the live shadow tables. Simulated shadow equity and closed trades only; candidates never trade the paper book. A1–A8 are replay-only, so their live-shadow cells are N/A.</p>
         : <p className="ad-muted">Live shadow results are “{NOT_AVAILABLE_YET}”: the live shadow tables hold no candidate rows yet, so every live metric below is N/A (“{NOT_AVAILABLE_YET}”). No synthetic or fixture numbers are shown instead.</p>}
