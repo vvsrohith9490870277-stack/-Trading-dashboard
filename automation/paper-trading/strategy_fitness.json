@@ -1,0 +1,180 @@
+{
+ "matrix_version": "fitness_v1_provisional",
+ "status": "provisional until VVS approves Gate G1 (SPRINT-W52-PLAN.md section C.3 matrix was not available locally; Junior Muse chose this pre-registered mapping by strategy family: trend/momentum best in bull, pullback-entry best in pullback, mean-reversion best in choppy, nothing best in bear because the book is long-only, stop/sizing variants partial in bear. A1-A8 rows are placeholders until WP-52.8 definitions land.)",
+ "regimes": [
+  "bull",
+  "pullback",
+  "choppy",
+  "bear"
+ ],
+ "strategies": {
+  "1": {
+   "name": "01 Donchian / Turtle baseline",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "2": {
+   "name": "02 Supertrend(10,3)",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "3": {
+   "name": "03 RSI Pullback in Uptrend",
+   "bull": "partial",
+   "pullback": "best",
+   "choppy": "partial",
+   "bear": "not"
+  },
+  "4": {
+   "name": "04 Dual MA Crossover",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "5": {
+   "name": "05 Bollinger Band Reversion (20,2)",
+   "bull": "partial",
+   "pullback": "partial",
+   "choppy": "best",
+   "bear": "not"
+  },
+  "6": {
+   "name": "06 MACD Trend (12,26,9)",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "7": {
+   "name": "07 52-Week High Momentum",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "101": {
+   "name": "C101 Minervini Trend Template + breakout",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "102": {
+   "name": "C102 Connors RSI(2) in uptrend",
+   "bull": "partial",
+   "pullback": "best",
+   "choppy": "partial",
+   "bear": "not"
+  },
+  "103": {
+   "name": "C103 Bollinger squeeze breakout",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "partial",
+   "bear": "not"
+  },
+  "104": {
+   "name": "C104 Wilder ADX/DMI trend",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "105": {
+   "name": "C105 12-1 cross-sectional momentum",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "106": {
+   "name": "C106 Sector-adjusted 12-1 momentum",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "107": {
+   "name": "C107 Dual MA + 2x ATR protective stop",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "partial"
+  },
+  "108": {
+   "name": "C108 Dual MA + 20-session time stop",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "109": {
+   "name": "C109 Dual MA + ATR position sizing",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "partial"
+  },
+  "201": {
+   "name": "A1 (replay-only, definition pending WP-52.8)",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "202": {
+   "name": "A2 (replay-only, definition pending WP-52.8)",
+   "bull": "partial",
+   "pullback": "best",
+   "choppy": "partial",
+   "bear": "not"
+  },
+  "203": {
+   "name": "A3 (replay-only, definition pending WP-52.8)",
+   "bull": "partial",
+   "pullback": "partial",
+   "choppy": "best",
+   "bear": "not"
+  },
+  "204": {
+   "name": "A4 (replay-only, definition pending WP-52.8)",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "205": {
+   "name": "A5 (replay-only, definition pending WP-52.8)",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "partial",
+   "bear": "not"
+  },
+  "206": {
+   "name": "A6 (replay-only, definition pending WP-52.8)",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "partial"
+  },
+  "207": {
+   "name": "A7 (replay-only, definition pending WP-52.8)",
+   "bull": "best",
+   "pullback": "partial",
+   "choppy": "not",
+   "bear": "not"
+  },
+  "208": {
+   "name": "A8 (replay-only, definition pending WP-52.8)",
+   "bull": "partial",
+   "pullback": "partial",
+   "choppy": "partial",
+   "bear": "partial"
+  }
+ }
+}
