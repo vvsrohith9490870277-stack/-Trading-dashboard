@@ -7,6 +7,7 @@ import {POLICY} from './policyText.js';
 import {FitnessBadge} from './portal/ui';
 import {FITNESS_MATRIX, builtForRegime, useRegime} from './portal/fitness';
 import {TOP_PICKS_BOOK, strategiesFor} from './portal/book';
+import SignalBacktestBadge,{snapshotFor} from './SignalBacktestBadge';
 export const strategyWhy=[
  'The completed close broke above the previous 20-session high. The exit watches the previous 10-session low.',
  'Supertrend turned from red to green and price closed above its line. A reverse flip is the exit.',
@@ -87,7 +88,7 @@ function Outcome({row}) {
   if (row.outcome === 'EXPIRED') return <p className="top-pick-outcome">Expired — the fill session is over</p>;
   return null;
 }
-export function TopPickCard({strategy, rows, stale=false, regime}) {
+export function TopPickCard({strategy, rows, stale=false, regime, backtestSnapshot=null}) {
   const top = rows.find(r => r.rank === 1);
   const backups = rows.filter(r => r.rank > 1);
   const state = top?.state;
@@ -113,7 +114,7 @@ export function TopPickCard({strategy, rows, stale=false, regime}) {
       <p className="top-pick-note">Indicative stop: {top.indicative_stop?.level !== null && top.indicative_stop?.level !== undefined ? money(top.indicative_stop.level) : 'no fixed level'}{top.indicative_stop?.basis ? ` (${top.indicative_stop.basis})` : ''}</p>
       <p className="top-pick-note">{top.sleeve_status ?? 'sleeve status not available'}{top.manual_buy && !top.manual_buy.fillable && top.manual_buy.flag ? ` · ${top.manual_buy.flag}` : ''}</p>
       {(top.skipped_manual_buy ?? []).length > 0 && <p className="top-pick-note">Skipped for manual buy: {top.skipped_manual_buy.map(x => `${String(x.symbol).replace(/-EQ$/, '')} (${x.flag ?? x.reason})`).join('; ')}</p>}
-      <Outcome row={top} />
+      <Outcome row={top} /><p className="top-pick-note"><SignalBacktestBadge snapshot={backtestSnapshot}/></p>
       {top.sector_cap_sector && <p className="top-pick-note">Sector-cap note: this signal was also flagged under the sector cap ({top.sector_cap_sector}).</p>}
       {backups.length > 0 && <div className="top-pick-backups">{backups.map(b => <div className="top-pick-backup" key={b.rank}>
         <div><strong>{String(b.symbol).replace(/-EQ$/, '')}</strong><small>Backup — not the pick{b.manual_buy && !b.manual_buy.fillable && b.manual_buy.flag ? ` · ${b.manual_buy.flag}` : ''}</small></div>
@@ -241,6 +242,7 @@ export function TopPicksPanel({refreshKey}) {
   const [perfError, setPerfError] = useState('');
   const [adaptive, setAdaptive] = useState(null);
   const [adaptiveError, setAdaptiveError] = useState('');
+  const [backtestSnapshots, setBacktestSnapshots] = useState([]);
   useEffect(() => {
     const manual = takeManualRefresh(seenToken, refreshKey);
     const c = new AbortController();
@@ -271,6 +273,17 @@ export function TopPicksPanel({refreshKey}) {
       .catch(e => { if (e.name !== 'AbortError') setPerfError(e.message); });
     return () => c.abort();
   }, []);
+  // Non-blocking: badge snapshots load after picks; failure leaves
+  // "Backtest pending" and never hides or delays the cards.
+  useEffect(() => {
+    if (!data?.bar_date) return undefined;
+    const c = new AbortController();
+    fetch('/api/dashboard?view=signal_backtest&trade_date=' + data.bar_date, {signal: c.signal})
+      .then(async r => { if (!r.ok) throw new Error('pending'); return r.json(); })
+      .then(d => setBacktestSnapshots(d.snapshots ?? []))
+      .catch(() => setBacktestSnapshots([]));
+    return () => c.abort();
+  }, [data?.bar_date]);
   const byStrategy = {};
   for (const r of data?.rows ?? []) (byStrategy[r.strategy] ??= []).push(r);
   return <div className="top-picks">
@@ -282,7 +295,7 @@ export function TopPicksPanel({refreshKey}) {
         : <>
           {error && <div className="notice amber" role="alert">Refresh failed — showing the previous picks read. Recheck before buying.</div>}
           {data.stale && <div className="notice amber" role="alert">Stale picks: newest bar date {data.bar_date} is not the expected session{data.expected_bar_date ? ` ${data.expected_bar_date}` : ''}. The scan may have failed or not run yet.</div>}
-          <div className="top-picks-grid">{strategiesFor(TOP_PICKS_BOOK).map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} stale={Boolean(data.stale)} regime={regime} />)}</div>
+          <div className="top-picks-grid">{strategiesFor(TOP_PICKS_BOOK).map(s => <TopPickCard key={s} strategy={s} rows={byStrategy[s] ?? []} stale={Boolean(data.stale)} regime={regime} backtestSnapshot={snapshotFor(backtestSnapshots, s, (byStrategy[s] ?? []).find(r => r.rank === 1)?.symbol)} />)}</div>
         </>}
       <TopPicksPerformance data={perf} error={perfError} />
     </div>

@@ -8,6 +8,7 @@ export const PORTAL_ROUTES = [
   {path: '/strategy-comparison', key: 'compare', title: 'Compare'},
   {path: '/performance', key: 'performance', title: 'Performance'},
   {path: '/adaptive-engine', key: 'adaptive', title: 'Adaptive Engine'},
+  {path: '/backtest-lab', key: 'backtest', title: 'Backtest Lab'},
 ];
 
 const SYMBOL = /^[A-Z0-9&_.-]{1,80}$/;

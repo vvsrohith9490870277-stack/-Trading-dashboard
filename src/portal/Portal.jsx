@@ -17,9 +17,10 @@ const StrategyTester = lazy(() => import('./StrategyTester'));
 const StrategyComparison = lazy(() => import('./StrategyComparison'));
 const Performance = lazy(() => import('./Performance'));
 const AdaptiveEngine = lazy(() => import('./AdaptiveEngine'));
+const BacktestLab = lazy(() => import('./BacktestLab'));
 const StockDetail = lazy(() => import('./StockDetail'));
 
-const TITLES = {paper: 'Paper desk', tester: 'Strategy tester', compare: 'Strategy comparison', performance: 'Performance', adaptive: 'Adaptive Engine', stock: 'Stock detail'};
+const TITLES = {paper: 'Paper desk', tester: 'Strategy tester', compare: 'Strategy comparison', performance: 'Performance', adaptive: 'Adaptive Engine', backtest: 'Backtest Lab', stock: 'Stock detail'};
 
 // WP-52.6b header strip: the EOD (D-1) market regime and the inputs behind
 // it, read from view=regime. A missing/failed read says so; no regime is
@@ -104,6 +105,7 @@ export default function Portal() {
         {route.key === 'compare' && <StrategyComparison {...shared}/>}
         {route.key === 'performance' && <Performance {...shared}/>}
         {route.key === 'adaptive' && <AdaptiveEngine {...shared}/>}
+        {route.key === 'backtest' && <BacktestLab {...shared}/>}
         {route.key === 'stock' && <StockDetail {...shared}/>}
       </Suspense>
     </main>
