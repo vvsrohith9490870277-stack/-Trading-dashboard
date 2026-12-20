@@ -337,6 +337,28 @@ _TABLE_PLAN = [
     {'table': 'adaptive_parity', 'mode': 'window',
      'col': 'trade_date', 'bound': 'date', 'cap': 5000,
      'optional': True},
+    # -- W54 backtest lab compact summaries (SM-W54-3): summary rows
+    # only, individual trades stay in local SQLite and are never in
+    # Turso. 'optional': tables exist only after the publisher's
+    # ensure_schema, so a source without them is a clean skip.
+    # backtest_windows / backtest_equity_monthly have no date column
+    # in the shared schema contract, so they copy whole as 'small'
+    # under a hard cap; a cap hit exits 3 (partial) instead of
+    # silently truncating, and the cap must be revisited if run
+    # volume grows (6 window rows + ~216 equity rows per 18y run).
+    {'table': 'backtest_runs', 'mode': 'window', 'col': 'created_at',
+     'bound': 'ts', 'cap': 5000, 'optional': True},
+    {'table': 'backtest_windows', 'mode': 'small', 'cap': 20000,
+     'optional': True,
+     'note': 'no date column in schema contract; whole-table copy '
+             'under cap, cap hit exits partial'},
+    {'table': 'backtest_equity_monthly', 'mode': 'small',
+     'cap': 50000, 'optional': True,
+     'note': 'no date column in schema contract; whole-table copy '
+             'under cap, cap hit exits partial'},
+    {'table': 'signal_backtest_snapshots', 'mode': 'window',
+     'col': 'trade_date', 'bound': 'date', 'cap': 5000,
+     'optional': True},
     # -- deliberately NOT copied (explicit, so the report says why)
     {'table': 'support_heartbeats', 'mode': 'skip',
      'reason': 'support agent heartbeat state of this machine;'

@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Seed the local 18y NSE Bhavcopy warehouse (one-time / resumable).
+
+Downloads legacy + CM-UDiFF Bhavcopy zips politely (throttled, SHA
+manifest cache, idempotent upserts) into the local SQLite file.
+Never reads or writes Turso.  Rerunning resumes: manifested days are
+skipped.  Use --source-dir to ingest pre-downloaded zips offline.
+
+Exit codes: 0 ok, 1 ingest failure, 2 bad arguments.
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from research.backtest_lab import local_warehouse as warehouse
+from research.backtest_lab.bhavcopy_ingest import (
+    IngestError, file_transport, http_transport, ingest_range)
+from research.backtest_lab.config import DEFAULT_CONFIG, resolve_local_db
+
+
+def main(argv=None, transport=None, sleep=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--local-db', default=None,
+                        help='SQLite path (default $LOCAL_OHLCV_DB or '
+                             '~/trading-data/nse_18y.sqlite)')
+    parser.add_argument('--start', default=DEFAULT_CONFIG.seed_start)
+    parser.add_argument('--end', default=None,
+                        help='YYYY-MM-DD (default: today IST)')
+    parser.add_argument('--source-dir', default=None,
+                        help='ingest zips from this directory offline')
+    parser.add_argument('--throttle-seconds', type=float, default=None)
+    args = parser.parse_args(argv)
+
+    from dataclasses import replace
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    config = DEFAULT_CONFIG
+    if args.throttle_seconds is not None:
+        config = replace(config,
+                         http_throttle_seconds=args.throttle_seconds)
+    end = args.end or datetime.now(ZoneInfo('Asia/Kolkata')) \
+        .date().isoformat()
+    if transport is None:
+        transport = file_transport(args.source_dir) \
+            if args.source_dir else http_transport
+    conn = warehouse.connect(resolve_local_db(args.local_db))
+    try:
+        kwargs = {'transport': transport, 'config': config}
+        if sleep is not None:
+            kwargs['sleep'] = sleep
+        summary = ingest_range(conn, args.start, end, **kwargs)
+    except (IngestError, ValueError) as exc:
+        print('seed failed: %s' % exc, file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    print(json.dumps(summary, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
