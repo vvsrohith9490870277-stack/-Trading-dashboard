@@ -165,3 +165,22 @@
 .journal-light .results-note{font-size:11px;line-height:1.6;color:#6b7684;margin:14px 0 0}
 @media(max-width:1200px){.journal-light .results-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:780px){.journal-light{margin:0 -17px;padding:20px 17px 40px}.journal-light .results-summary{grid-template-columns:1fr}.journal-light .results-summary strong{font-size:20px}}
+
+/* JM-2 Action Sheet (default home, morning/evening). Scoped under
+   .action-sheet; reuses the journal-light surface. */
+.action-sheet .action-status-strip{display:flex;flex-wrap:wrap;gap:8px 22px;border:1px solid #d8e0d9;border-radius:12px;background:#f7f8f7;padding:14px 16px;font-size:12px;color:#4a554f;margin-bottom:28px}
+.action-sheet .action-health-bad{color:#c0392b;font-weight:600}
+.action-sheet>section{margin-bottom:40px}
+.action-buys-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.action-buy-card,.action-position-card{border:1px solid #d8e0d9;border-radius:14px;background:#fff;padding:18px;min-width:0}
+.action-buy-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px;margin:14px 0}
+.action-buy-grid small{display:block;font-size:10px;color:#6b7684;margin-bottom:4px}
+.action-buy-grid strong{font-size:15px;font-weight:600;color:#1a1f1c}
+.action-copy{margin-top:14px;border-top:1px solid #e3e8e3;padding-top:12px}
+.action-copy-brokers{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.action-copy-brokers button{border:1px solid #c9d4cb;border-radius:8px;background:#fff;padding:7px 12px;font-size:12px;cursor:pointer;color:#1a1f1c}
+.action-copy-brokers button.active{background:#1c3026;color:#fff;border-color:#1c3026}
+.action-copy-brokers .action-copy-button{margin-left:auto;background:#1a7f37;color:#fff;border-color:#1a7f37;font-weight:600}
+.action-copy pre{white-space:pre-wrap;word-break:break-word;background:#f7f8f7;border:1px solid #e3e8e3;border-radius:10px;padding:12px;font-size:12px;line-height:1.6;color:#1a1f1c;margin:12px 0 0}
+.action-copy-status{font-size:12px;color:#1a7f37;margin:8px 0 0}
+@media(max-width:780px){.action-buys-grid{grid-template-columns:1fr}.action-copy-brokers .action-copy-button{margin-left:0}}
