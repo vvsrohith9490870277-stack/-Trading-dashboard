@@ -103,3 +103,12 @@ CREATE INDEX IF NOT EXISTS paper_decisions_recorded_idx ON paper_decisions(names
 CREATE INDEX IF NOT EXISTS paper_decisions_signal_idx ON paper_decisions(namespace,signal_id,decision_type);
 CREATE TABLE IF NOT EXISTS paper_manual_trigger_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,namespace TEXT NOT NULL,routine TEXT NOT NULL,trigger_day TEXT NOT NULL,run_id TEXT NOT NULL,triggered_at TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',caller TEXT NOT NULL DEFAULT '',result TEXT NOT NULL,detail_json TEXT NOT NULL DEFAULT '{}');
 CREATE INDEX IF NOT EXISTS paper_manual_trigger_audit_day_idx ON paper_manual_trigger_audit(namespace,routine,trigger_day);
+-- JM-3 manual trade journal (W53): VVS's real fills, completely isolated
+-- from the paper book. Additive only, the journal endpoint INSERTs here
+-- and nowhere else, and paper tables are never mutated by it. No
+-- namespace column: this is one person's journal, not a paper book.
+-- Created on the live DB by `engine.py init`, until then the endpoint
+-- fails closed (503), slippage_bps is (fill-paper_ref)/paper_ref*10000.
+CREATE TABLE IF NOT EXISTS manual_trade_journal(id INTEGER PRIMARY KEY AUTOINCREMENT,trade_date TEXT NOT NULL,symbol TEXT NOT NULL,side TEXT NOT NULL CHECK(side IN('BUY','SELL')),fill_price REAL NOT NULL CHECK(fill_price>0),qty INTEGER NOT NULL CHECK(qty>0),broker TEXT NOT NULL CHECK(broker IN('groww','upstox','fyers')),linked_paper_signal_id TEXT,paper_ref_price REAL CHECK(paper_ref_price IS NULL OR paper_ref_price>0),slippage_bps REAL,slippage_inr REAL,estimated_charges_inr REAL,notes TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,client_request_id TEXT);
+CREATE INDEX IF NOT EXISTS manual_trade_journal_date_symbol_idx ON manual_trade_journal(trade_date,symbol);
+CREATE UNIQUE INDEX IF NOT EXISTS manual_trade_journal_client_request_idx ON manual_trade_journal(client_request_id) WHERE client_request_id IS NOT NULL;
