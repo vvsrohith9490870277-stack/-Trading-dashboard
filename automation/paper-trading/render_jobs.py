@@ -435,3 +435,24 @@ def run_signal_digest_job(store, namespace, session_day, owner_id,
 
     return run_job(store, namespace, 'signal_digest', session_day,
                    owner_id, runner)
+
+
+def run_evening_digest_job(store, namespace, session_day, owner_id,
+                           send=False, sender=None, now=None):
+    """Run the 18:15 evening action-sheet digest as a recorded job
+    (W53 JM-1 evening_action_digest).
+
+    Dry-run by default, exactly like the morning digest: a real
+    send needs send=True here, or SIGNAL_DIGEST_SEND=1 on the
+    engine-child path (`engine.py evening-digest`, which is how
+    the schedule runs it). `sender` is injected in tests."""
+    import signal_digest
+
+    def runner(job):
+        out = signal_digest.run_evening_digest_job(
+            store.execute, namespace, now=now, send=send,
+            sender=sender)
+        return {'exit_code': 0, **out}
+
+    return run_job(store, namespace, 'evening_action_digest',
+                   session_day, owner_id, runner)

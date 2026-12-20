@@ -42,6 +42,10 @@ most once per hour after a 4xx failure). Non-HTTP failures keep the
 older throttle below.
 
 Env (values are never logged, returned, or committed):
+- ALERT_CHANNELS (W53 JM-1): comma list naming EXACTLY the channels
+  allowed, e.g. 'ntfy' means ntfy only -- Resend email / Telegram
+  never join just because their credentials happen to be set.
+  Takes precedence over ALERT_CHANNEL; unknown names fail closed.
 - ALERT_CHANNEL: 'telegram', 'ntfy', or 'off'. When unset, telegram
   is used if its credentials are set, else ntfy if NTFY_TOPIC is
   set, otherwise the helper is unconfigured.
@@ -67,6 +71,7 @@ an alert still goes out when Turso is down.
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -114,6 +119,14 @@ _FAILED_ATTEMPTS = {}
 _NEXT_RETRY_AT = {}
 # Pacer: monotonic time of the last send attempt from this process.
 _LAST_SEND_MONOTONIC = [None]
+# W53 JM-1: last per-channel delivery outcome in this process
+# ({channel: {status, delivered_at, error, http_code}}), mirrored
+# to support_alert_deliveries rows so it survives a restart and a
+# dashboard/health reader can warn when ntfy drops alerts (429).
+_LAST_DELIVERY_BY_CHANNEL = {}
+NTFY_PRIORITIES = ('min', 'low', 'default', 'high', 'urgent')
+# ntfy message size limit is 4 KB; keep multi-line messages under it.
+MAX_NTFY_MESSAGE_BYTES = 3900
 
 
 def _reset_delivery_state():
@@ -122,6 +135,7 @@ def _reset_delivery_state():
     _FAILED_ATTEMPTS.clear()
     _NEXT_RETRY_AT.clear()
     _LAST_SEND_MONOTONIC[0] = None
+    _LAST_DELIVERY_BY_CHANNEL.clear()
 
 
 def _pace(sleep_fn=None, clock_fn=None):
@@ -248,6 +262,23 @@ def resolve_channels(env=None):
     value) disables all channels, exactly as resolve_channel did.
     """
     env = os.environ if env is None else env
+    # W53 JM-1: ALERT_CHANNELS names exactly the allowed channels.
+    # 'ntfy' alone means email/Telegram credentials in env are
+    # ignored -- a deliberate ntfy-only control. Unknown/off fails
+    # closed (no channels), never silently widens.
+    explicit = env.get('ALERT_CHANNELS')
+    if explicit is not None and str(explicit).strip():
+        wanted = [c.strip().lower()
+                  for c in str(explicit).split(',') if c.strip()]
+        if not wanted or any(
+                c not in ('ntfy', 'telegram', 'resend')
+                for c in wanted):
+            return []
+        channels = []
+        for c in wanted:
+            if c not in channels:
+                channels.append(c)
+        return channels
     channels = []
     channel = str(env.get('ALERT_CHANNEL') or '').strip().lower()
     if channel in ('ntfy', 'telegram'):
@@ -312,6 +343,98 @@ def alert_channel_state(env=None):
     return {'configured': bool(channels),
             'primary': channels[0] if channels else None,
             'channels': channels}
+
+
+def ntfy_priority(severity=None, explicit=None):
+    """ntfy Priority header value (W53 JM-1).
+
+    Explicit valid priority wins (sell alerts pass 'high', digests
+    pass 'default'); SEV1 is 'urgent', SEV2 'high', anything else
+    'default'.
+    """
+    if explicit is not None:
+        value = str(explicit).strip().lower()
+        if value in NTFY_PRIORITIES:
+            return value
+    sev = str(severity or '').strip().upper()
+    if sev == 'SEV1':
+        return 'urgent'
+    if sev == 'SEV2':
+        return 'high'
+    return 'default'
+
+
+def _truncate_message(message, max_bytes=MAX_NTFY_MESSAGE_BYTES):
+    """Cap a multi-line message under ntfy's 4 KB limit, whole
+    lines first, with an honest truncation tail."""
+    text = str(message or '')
+    if len(text.encode('utf-8')) <= max_bytes:
+        return text
+    tail = '\n[truncated: message over ntfy size limit]'
+    budget = max_bytes - len(tail.encode('utf-8'))
+    kept = []
+    used = 0
+    for line in text.splitlines():
+        size = len(line.encode('utf-8')) + 1
+        if used + size > budget:
+            break
+        kept.append(line)
+        used += size
+    if not kept:  # one huge line: hard-cut on a byte boundary
+        kept = [text.encode('utf-8')[:budget].decode(
+            'utf-8', 'ignore')]
+    return '\n'.join(kept) + tail
+
+
+def last_delivery_status(db=None, namespace=None, channel='ntfy'):
+    """Last persisted delivery outcome for a channel (W53 JM-1).
+
+    Reads the newest support_alert_deliveries row for the channel
+    (delivered or failed, error incl. HTTP 429) so a dashboard can
+    warn when ntfy is dropping alerts; falls back to this process's
+    in-memory record when the table cannot be read. Never raises,
+    never returns a secret.
+    """
+    channel = str(channel or 'ntfy')
+    if db is not None:
+        try:
+            if namespace is not None:
+                rows = db.query(
+                    "SELECT status,delivered_at,error,channel"
+                    " FROM support_alert_deliveries"
+                    " WHERE namespace=? AND channel=?"
+                    " ORDER BY id DESC LIMIT 1",
+                    (str(namespace), channel))
+            else:
+                rows = db.query(
+                    "SELECT status,delivered_at,error,channel"
+                    " FROM support_alert_deliveries"
+                    " WHERE channel=? ORDER BY id DESC LIMIT 1",
+                    (channel,))
+        except Exception as exc:  # surface, degrade to memory/unknown
+            print('i22 delivery-status read failed: %s'
+                  % type(exc).__name__, file=sys.stderr)
+            rows = None
+        if rows:
+            row = rows[0]
+            error = row.get('error')
+            http_code = None
+            if error:
+                match = re.search(r'HTTP (\d{3})', str(error))
+                if match:
+                    http_code = int(match.group(1))
+            return {'channel': channel,
+                    'status': row.get('status') or 'unknown',
+                    'delivered_at': row.get('delivered_at'),
+                    'error': error, 'http_code': http_code,
+                    'healthy': row.get('status') == 'delivered'}
+    memory = _LAST_DELIVERY_BY_CHANNEL.get(channel)
+    if memory:
+        return {'channel': channel, **memory,
+                'healthy': memory.get('status') == 'delivered'}
+    return {'channel': channel, 'status': 'unknown',
+            'delivered_at': None, 'error': None,
+            'http_code': None, 'healthy': None}
 
 
 def dedupe_key(namespace, session_day, detector, correlation_id):
@@ -401,10 +524,15 @@ def _default_transport(channel, message, target, timeout=DEFAULT_TIMEOUT_S):
     if channel == 'ntfy':
         url = target['url'].rstrip('/') + '/' + urllib.parse.quote(
             target['topic'], safe='')
+        headers = {'Content-Type': 'text/plain; charset=utf-8',
+                   'Title': str(target.get('title')
+                                or 'Signal Atlas alert'),
+                   # W53 JM-1: sell/SEV1 high-urgent, digests default.
+                   'Priority': ntfy_priority(
+                       explicit=target.get('priority'))}
         req = urllib.request.Request(
             url, data=message.encode('utf-8'), method='POST',
-            headers={'Content-Type': 'text/plain; charset=utf-8',
-                     'Title': 'Signal Atlas alert'})
+            headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             resp.read()
         return True
@@ -634,7 +762,8 @@ def _record(db, namespace, key, session_day, channel, delivered_at,
 
 def _deliver_message(db, namespace, items, message, delivered_at,
                      configured, transport, env=None,
-                     sleep_fn=None, clock_fn=None):
+                     sleep_fn=None, clock_fn=None, priority=None,
+                     title=None):
     """Send ONE message over every configured channel (paced).
 
     `items` is a list of dicts with dedupe_key, session_day,
@@ -655,9 +784,17 @@ def _deliver_message(db, namespace, items, message, delivered_at,
     any_ok = False
     record_error = None
     worst_http = (None, None)
+    message = _truncate_message(message)
+    severity = items[0].get('severity') if items else None
     for channel, target in configured:
+        send_target = dict(target)
+        if channel == 'ntfy':
+            send_target['priority'] = ntfy_priority(
+                severity=severity, explicit=priority)
+            if title:
+                send_target['title'] = str(title)
         ok, error, http_code, retry_after = _send_via_transport(
-            channel, message, target, transport,
+            channel, message, send_target, transport,
             sleep_fn=sleep_fn, clock_fn=clock_fn)
         if ok:
             any_ok = True
@@ -672,6 +809,11 @@ def _deliver_message(db, namespace, items, message, delivered_at,
             if (worst_http[0] is None and http_code is not None
                     and 400 <= http_code < 500):
                 worst_http = (http_code, retry_after)
+        _LAST_DELIVERY_BY_CHANNEL[channel] = {
+            'status': 'delivered' if ok else 'failed',
+            'delivered_at': delivered_at,
+            'error': None if ok else results[-1]['error'],
+            'http_code': None if ok else http_code}
         for item in items:
             try:
                 _record(db, namespace, item['dedupe_key'],
@@ -687,7 +829,7 @@ def _deliver_message(db, namespace, items, message, delivered_at,
 
 def send_aggregated_items(db, namespace, items, message, env=None,
                           transport=None, now=None, sleep_fn=None,
-                          clock_fn=None):
+                          clock_fn=None, priority=None, title=None):
     """Send one aggregated message for pre-classified due items.
 
     Each item: {'dedupe_key', 'session_day', 'finding_id',
@@ -712,14 +854,16 @@ def send_aggregated_items(db, namespace, items, message, env=None,
     primary = configured[0][0]
     try:
         ensure_alert_table(db)
-    except Exception:
-        pass  # the table is a record, not a precondition for sending
+    except Exception as exc:  # send still proceeds; record may fail
+        print('i22 ensure_alert_table failed: %s'
+              % type(exc).__name__, file=sys.stderr)  # the table is a record, not a precondition for sending
     delivered_at = _now_iso(now)
     any_ok, channel_results, record_error, worst_http = \
         _deliver_message(db, namespace, items,
                          _redact(message, env), delivered_at,
                          configured, transport, env,
-                         sleep_fn=sleep_fn, clock_fn=clock_fn)
+                         sleep_fn=sleep_fn, clock_fn=clock_fn,
+                         priority=priority, title=title)
     results = []
     for item in items:
         base = {'finding_id': item['finding_id'],
@@ -837,6 +981,76 @@ def send_alert(db, namespace, finding, env=None, transport=None,
               'channels': channel_results,
               'delivered_at': delivered_at, 'delivered': True,
               'reminder': is_reminder}
+    if record_error is not None:
+        result['record_error'] = record_error
+    return result
+
+
+def send_message(db, namespace, message, detector, correlation_id,
+                 session_day, severity='SEV2', priority='default',
+                 title=None, env=None, transport=None, now=None,
+                 sleep_fn=None, clock_fn=None):
+    """Deliver ONE full multi-line message (W53 JM-1 digest path).
+
+    Unlike send_alert (one-line finding summary, reminder re-sends),
+    the message body is sent as given -- capped under ntfy's 4 KB
+    limit -- and a delivered (namespace, session_day, detector,
+    correlation_id) key is never re-sent, not even as a reminder:
+    a digest is once per kind per day. Callers split correlation
+    ids by kind (morning_picks:provisional vs morning_picks:final)
+    so one kind never blocks another. Same channels, pacing, 4xx
+    throttle, redaction and delivery-row persistence as send_alert.
+    Never raises.
+    """
+    env = os.environ if env is None else env
+    now_dt = _parse_now(now)
+    _prune_memory(now_dt)
+    namespace = str(namespace)
+    session_day = str(session_day or '')
+    key = dedupe_key(namespace, session_day, detector, correlation_id)
+    base = {'finding_id': str(correlation_id), 'detector': detector,
+            'severity': severity, 'dedupe_key': key, 'channel': None,
+            'delivered_at': None, 'delivered': False,
+            'reminder': False}
+    if severity not in ALERT_SEVERITIES:
+        return {**base, 'status': 'skipped'}
+    configured = configured_channels(env)
+    if not configured:
+        return {**base, 'status': 'unconfigured'}
+    primary = configured[0][0]
+    if key in _SENT_AT:
+        return {**base, 'status': 'already_delivered',
+                'channel': primary}
+    _checked, last_at = _last_delivered_at(db, namespace, key)
+    if last_at:
+        return {**base, 'status': 'already_delivered',
+                'channel': primary}
+    if _throttled(key, now_dt):
+        return {**base, 'status': 'throttled', 'channel': primary}
+    try:
+        ensure_alert_table(db)
+    except Exception:
+        pass
+    delivered_at = _now_iso(now)
+    item = {'dedupe_key': key, 'session_day': session_day,
+            'finding_id': str(correlation_id), 'severity': severity}
+    any_ok, channel_results, record_error, worst_http = \
+        _deliver_message(db, namespace, [item],
+                         _redact(_truncate_message(message), env),
+                         delivered_at, configured, transport, env,
+                         sleep_fn=sleep_fn, clock_fn=clock_fn,
+                         priority=priority, title=title)
+    if not any_ok:
+        _note_failure(key, now_dt, http_code=worst_http[0],
+                      retry_after_s=worst_http[1])
+        first_error = next(
+            (r['error'] for r in channel_results if r['error']), None)
+        return {**base, 'status': 'failed', 'channel': primary,
+                'channels': channel_results, 'error': first_error}
+    _SENT_AT[key] = now_dt
+    result = {**base, 'status': 'delivered', 'channel': primary,
+              'channels': channel_results,
+              'delivered_at': delivered_at, 'delivered': True}
     if record_error is not None:
         result['record_error'] = record_error
     return result

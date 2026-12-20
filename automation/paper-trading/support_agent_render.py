@@ -71,6 +71,10 @@ MAX_BACKOFF_MULTIPLIER = 6  # sleep at most interval * 6 after errors
 # The agent window ends at 17:00 IST (not the monitor's close+10min)
 # so the 16:35 EOD expectation in the v3 suite is evaluated.
 AGENT_WINDOW_END = (17, 0)
+# W53 JM-1: alert DELIVERY (not detectors/ops pass) stays open past
+# 18:00 IST to 18:45 on weekdays, so the 18:15 evening action-sheet
+# push and late sell/SEV1 alerts are not stranded until next morning.
+DELIVERY_WINDOW_END = (18, 45)
 SESSION_OPEN_MARGIN_MIN = 5  # agent starts 5 min before the open
 
 
@@ -101,11 +105,17 @@ def _alert_channel_fields():
     in the support_agent dict that /health already carries.
     """
     state = i22_alert.alert_channel_state()
+    ntfy = i22_alert.last_delivery_status(channel='ntfy')
     return {'alerts_configured': state['configured'],
             'alert_channel': state['primary'],
             'alert_channels': state['channels'],
             'alerts_status': ('ok' if state['configured']
-                              else 'degraded')}
+                              else 'degraded'),
+            # W53 JM-1: last ntfy outcome (persisted rows are the
+            # restart-proof record; this is the in-process mirror).
+            'ntfy_last_delivery_status': ntfy['status'],
+            'ntfy_last_delivery_at': ntfy['delivered_at'],
+            'ntfy_last_delivery_error': ntfy['error']}
 
 
 def default_state(enabled=True):
@@ -140,6 +150,22 @@ def in_agent_window(config, now):
     aware_start = start.replace(tzinfo=IST)
     aware_end = end.replace(tzinfo=IST)
     return aware_start <= now < aware_end
+
+
+def in_evening_delivery_window(now):
+    """True weekdays 18:00-18:45 IST (W53 JM-1 delivery extension).
+
+    Delivery only: the ops pass and v3 detectors keep their own
+    windows. Covers the 18:15 evening_action_digest slot plus
+    catch-up."""
+    if now is None:
+        return False
+    local = now.astimezone(IST) if getattr(now, 'tzinfo', None) \
+        else now.replace(tzinfo=IST)
+    if local.weekday() >= 5:
+        return False
+    return dt_time(18, 0) <= local.time() < dt_time(
+        *DELIVERY_WINDOW_END)
 
 
 class TursoAdapter:
@@ -653,8 +679,11 @@ class Agent:
                 # tables exist. The v3 suite still does not run
                 # outside its window (runs_total is untouched), and
                 # nothing is delivered at night (before 07:45 or
-                # after 18:00).
-                if sa.in_ops_pass_window(now) and self._tables_ensured:
+                # after 18:45; W53 JM-1 extends delivery past
+                # 18:00 for the 18:15 evening push).
+                if (sa.in_ops_pass_window(now)
+                        or in_evening_delivery_window(now)) \
+                        and self._tables_ensured:
                     _delivered, delivery_error = self._deliver_for_days(
                         now, self._delivery_days(now.date().isoformat()))
                     self.last_error = delivery_error

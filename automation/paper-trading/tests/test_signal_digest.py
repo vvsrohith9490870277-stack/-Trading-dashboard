@@ -24,14 +24,20 @@ def pick(strategy=7, state='FINAL', **kw):
     return row
 
 
+def full_picks(**kw):
+    # W53 JM-1 completeness guard: FINAL needs all 7 strategies.
+    return [pick(s, **kw) for s in range(1, 8)]
+
+
 class DigestTests(unittest.TestCase):
     def test_final_digest_lists_pick_fields(self):
+        picks = full_picks()
+        picks[0] = pick(1, symbol='BBB-EQ', ref_close=500.0,
+                        shares_at_limit=30,
+                        indicative_stop={'level': 470.0,
+                                         'basis': 'close below prior 10-day low'})
         kind, msg = sd.build_digest(
-            [pick(), pick(1, symbol='BBB-EQ', ref_close=500.0,
-                          shares_at_limit=30,
-                          indicative_stop={'level': 470.0,
-                                           'basis': 'close below prior 10-day low'})],
-            now=datetime(2026, 12, 16, 9, 12, tzinfo=IST))
+            picks, now=datetime(2026, 12, 16, 9, 12, tzinfo=IST))
         self.assertEqual(kind, 'final')
         for text in ('AAA', 'entry reference ₹1,000.00',
                      'recheck live price', 'indicative stop ₹900.00',
@@ -40,10 +46,11 @@ class DigestTests(unittest.TestCase):
             self.assertIn(text, msg)
 
     def test_no_signal_listed_with_reason(self):
+        picks = full_picks()
+        picks[6] = pick(label='NO_SIGNAL', symbol=None,
+                        no_signal_reason='no_fillable_candidate')
         kind, msg = sd.build_digest(
-            [pick(label='NO_SIGNAL', symbol=None,
-                  no_signal_reason='no_fillable_candidate')],
-            now=datetime(2026, 12, 16, 9, 12, tzinfo=IST))
+            picks, now=datetime(2026, 12, 16, 9, 12, tzinfo=IST))
         self.assertEqual(kind, 'final')
         self.assertIn('no signal (no fillable candidate)', msg)
 
@@ -65,8 +72,8 @@ class DigestTests(unittest.TestCase):
         sent = []
         sender = sd.DigestSender(lambda m: sent.append(m) or True)
         now = datetime(2026, 12, 16, 9, 12, tzinfo=IST)
-        first = sender.send([pick()], now=now)
-        second = sender.send([pick()], now=now)
+        first = sender.send(full_picks(), now=now)
+        second = sender.send(full_picks(), now=now)
         self.assertEqual(first['status'], 'sent')
         self.assertEqual(second['status'], 'already_sent')
         self.assertEqual(len(sent), 1)
@@ -75,7 +82,7 @@ class DigestTests(unittest.TestCase):
         self.assertFalse(sd.is_late('2026-12-16T09:10:00+05:30'))
         self.assertTrue(sd.is_late('2026-12-16T14:00:00+05:30'))
         kind, msg = sd.build_digest(
-            [pick(finalized_at='2026-12-16T14:00:00+05:30')],
+            full_picks(finalized_at='2026-12-16T14:00:00+05:30'),
             now=datetime(2026, 12, 16, 14, 5, tzinfo=IST))
         self.assertIn('late, paper only', msg)
 
@@ -96,9 +103,12 @@ class DigestJobTests(unittest.TestCase):
             return rows
         return query
 
-    def row(self, state='FINAL'):
+    def rows(self, state='FINAL'):
+        return [self.row(state, strategy=s) for s in range(1, 8)]
+
+    def row(self, state='FINAL', strategy=7):
         import json as _json
-        return {'strategy': 7, 'symbol': 'AAA-EQ', 'state': state,
+        return {'strategy': strategy, 'symbol': 'AAA-EQ', 'state': state,
                 'label': 'TOP_PICK', 'bar_date': '2026-12-15',
                 'ref_close': 1000.0, 'shares_at_limit': 15,
                 'finalized_at': '2026-12-16T09:10:00+05:30',
@@ -110,9 +120,9 @@ class DigestJobTests(unittest.TestCase):
     def test_digest_job_dry_run_does_not_send(self):
         sent = []
         out = sd.run_digest_job(
-            self.fake_query([self.row()]), 'paper_v2',
+            self.fake_query(self.rows()), 'paper_v2',
             now=datetime(2026, 12, 16, 9, 15, tzinfo=IST),
-            sender=lambda m: sent.append(m) or True)
+            sender=lambda m: sent.append(m) or True, env={})
         self.assertEqual(out['status'], 'dry_run')
         self.assertEqual(out['kind'], 'final')
         self.assertFalse(out['sent'])
@@ -133,10 +143,10 @@ class DigestJobTests(unittest.TestCase):
     def test_digest_not_final_message_at_0915(self):
         sent = []
         out = sd.run_digest_job(
-            self.fake_query([self.row(state='PROVISIONAL')]),
+            self.fake_query(self.rows(state='PROVISIONAL')),
             'paper_v2',
             now=datetime(2026, 12, 16, 9, 15, tzinfo=IST),
-            sender=lambda m: sent.append(m) or True)
+            sender=lambda m: sent.append(m) or True, env={})
         self.assertEqual(out['kind'], 'not_final')
         self.assertIn('not final yet', out['message'])
         self.assertFalse(out['sent'])
