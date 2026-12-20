@@ -1,6 +1,6 @@
 """Per-job peak_rss_mb + child rows_read telemetry (N2, W52).
 
-Standalone, unwired: render_app.py is untouched on this branch.
+Wired into render_app.py (_record_job_telemetry, best-effort).
 Closes the two blind spots in docs/w52-baseline.md /
 SPRINT-W52-PLAN.md:
 
@@ -15,8 +15,8 @@ SPRINT-W52-PLAN.md:
   key in a single-line JSON stdout result) without disturbing the
   child's stdout contract.
 
-ensure_job_telemetry_columns / record_job_telemetry are code only:
-never run against a real DB from this branch. The migration is
+ensure_job_telemetry_columns / record_job_telemetry run from
+render_app after each job finish. The migration is
 idempotent (PRAGMA table_info first, ALTER only when absent).
 
 Everything fails soft: non-Linux, missing /proc, exited PIDs and
@@ -193,8 +193,9 @@ def extract_child_rows_read(stdout_or_stderr):
 
 
 def _existing_columns(conn):
-    rows = conn.execute(
-        'PRAGMA table_info(render_job_runs)').fetchall()
+    result = conn.execute('PRAGMA table_info(render_job_runs)')
+    # Raw sqlite3 cursor vs render_state store (list of dicts).
+    rows = result.fetchall() if hasattr(result, 'fetchall') else result
     columns = set()
     for row in rows:
         try:
@@ -209,8 +210,7 @@ def _existing_columns(conn):
 def ensure_job_telemetry_columns(conn):
     """Idempotently add peak_rss_mb REAL / rows_read INTEGER to
     render_job_runs. Returns the list of columns added ([] when
-    already present or the table does not exist). Code only:
-    never run against a real DB from this branch."""
+    already present or the table does not exist)."""
     existing = _existing_columns(conn)
     if not existing:
         return []
@@ -234,12 +234,17 @@ def record_job_telemetry(conn, namespace, job, trade_date,
     None values preserve whatever is already stored. Returns
     True when a row was updated. Ensures the columns first."""
     ensure_job_telemetry_columns(conn)
-    cursor = conn.execute(
-        'UPDATE render_job_runs'
-        ' SET peak_rss_mb = COALESCE(?, peak_rss_mb),'
-        '     rows_read = COALESCE(?, rows_read)'
-        ' WHERE namespace = ? AND job = ? AND trade_date = ?',
-        (peak_rss_mb, rows_read, namespace, job, trade_date))
+    sql = ('UPDATE render_job_runs'
+           ' SET peak_rss_mb = COALESCE(?, peak_rss_mb),'
+           '     rows_read = COALESCE(?, rows_read)'
+           ' WHERE namespace = ? AND job = ? AND trade_date = ?')
+    args = (peak_rss_mb, rows_read, namespace, job, trade_date)
+    # render_state stores expose affected_rows(); a raw sqlite3
+    # connection returns a cursor with rowcount. Support both.
+    affected = getattr(conn, 'affected_rows', None)
+    if callable(affected):
+        return bool(affected(sql, args))
+    cursor = conn.execute(sql, args)
     commit = getattr(conn, 'commit', None)
     if callable(commit):
         commit()

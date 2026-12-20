@@ -1,4 +1,4 @@
-# W52 job telemetry wiring (N2) — exact hook for merge time
+# W52 job telemetry wiring (N2) — wired in render_app.py
 
 Standalone branch `ops/job-rss-and-reads-telemetry-w52` off
 `origin/main` `5967c75`. New files only; `render_app.py` is
@@ -41,8 +41,9 @@ from job_telemetry import (ProcessTreeRssSampler,
 sampler = ProcessTreeRssSampler(proc.pid, cap_mb=300).start()
 stdout, stderr = proc.communicate()
 peak_rss_mb = sampler.stop()
-rows_read = extract_child_rows_read(stderr) or \
-    extract_child_rows_read(stdout)
+rows_read = extract_child_rows_read(stderr)
+if rows_read is None:
+    rows_read = extract_child_rows_read(stdout)
 record_job_telemetry(conn, namespace, job, trade_date,
     peak_rss_mb=round(peak_rss_mb, 1), rows_read=rows_read)
 if not sampler.within_cap():
