@@ -56,7 +56,7 @@ def open_adaptive_db():
     for sql in (LIB / 'schema.sql').read_text().split(';'):
         s = sql.strip()
         # Only the adaptive / PIT-archive tables; never create Track A (paper_*) or support tables here.
-        if s.upper().startswith('CREATE') and 'paper_' not in s and 'support_' not in s:
+        if s.upper().startswith('CREATE') and 'paper_' not in s and 'support_' not in s and 'manual_trade_journal' not in s:
             db.batch([(s.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS ', 1) if 'IF NOT EXISTS' not in s else s, ())])
     pit.init(db); alog.init(db); aobs.init(db); cb.init(db)
     db.batch([('CREATE TABLE IF NOT EXISTS adaptive_live_track_a_equity(namespace TEXT NOT NULL,trade_date TEXT NOT NULL,strategy INTEGER NOT NULL,'
