@@ -18,11 +18,11 @@ sys.path.insert(0, str(ROOT / 'automation' / 'paper-trading'))
 
 def run_row(summary_hash='hash-1'):
     return {
-        'run_id': 'run-1', 'strategy_id': 'S1', 'config_hash': 'cfg',
+        'run_id': 'run-1', 'strategy_id': '1', 'config_hash': 'cfg',
         'code_sha': 'abc123', 'data_snapshot_date': '2026-12-19',
         'universe': 'NIFTY500', 'start_date': '2008-01-01',
         'end_date': '2026-12-19', 'initial_capital': 500000.0,
-        'charges_model': 'groww_delivery', 'slippage_bps': 5.0,
+        'charges_model': 'groww', 'slippage_bps': 5.0,
         'created_at': '2026-12-20T08:52:00+05:30',
         'host_role': 'junior-muse', 'summary_hash': summary_hash,
         'pit_confidence_note': 'PIT universe indicative only'}
@@ -51,7 +51,7 @@ def equity_rows(months=24):
 
 def snapshot_row(strategy_run_id='srun-1'):
     return {'trade_date': '2026-12-21', 'symbol': 'RELIANCE',
-            'isin': 'INE002A01018', 'strategy_id': 'S1',
+            'isin': 'INE002A01018', 'strategy_id': '1',
             'scan_hash': 'scan-1', 'runner_id': 'junior-muse',
             'strategy_run_id': strategy_run_id, 'stock_trades_n': 12,
             'stock_win_pct': 58.3, 'stock_avg_r': 0.4,

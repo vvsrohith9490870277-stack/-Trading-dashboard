@@ -12,8 +12,8 @@ candidates not yet snapshotted for the trade date.
 Reads: today's BUY candidates only (<50 Turso rows, hard cap) plus
 bounded snapshot existence checks.  Historical bars come from the
 local warehouse only (0 Turso bar reads).  Per-stock stats use the
-labelled generic SMA trend research strategy (config), NOT a
-reimplementation of frozen S1-S7 rules.
+real frozen S1-S7 entry/exit conditions (read-only
+strategy_indicators) with config stop/target overlay.
 
 Exit codes: 0 published / already published / nothing new,
 2 missing input data, 3 summary-hash conflict, 1 other failure.
@@ -33,8 +33,8 @@ from research.backtest_lab import local_warehouse as warehouse
 from research.backtest_lab.config import (
     DEFAULT_CONFIG, assert_db_url_allowed, config_hash,
     resolve_local_db)
-from research.backtest_lab.engine import load_bars, run_backtest, \
-    sma_trend_strategy
+from research.backtest_lab.engine import load_bars, run_backtest
+from research.backtest_lab.real_strategies import real_strategy
 from research.backtest_lab.metrics import canonical_hash
 from research.backtest_lab.publisher import (
     PublishError, SummaryHashConflict, ensure_schema,
@@ -92,6 +92,12 @@ def _max_dd_inr(equity):
     return worst
 
 
+def _avg_r(closed):
+    values = [t.r_multiple for t in closed
+              if t.r_multiple is not None]
+    return sum(values) / len(values) if values else None
+
+
 def compute_snapshot(conn, candidate, trade_date, scan, runner_id,
                      computed_at, config=DEFAULT_CONFIG):
     """Per-signal stock stats from local bars strictly before
@@ -110,11 +116,13 @@ def compute_snapshot(conn, candidate, trade_date, scan, runner_id,
         raise MissingDataError(
             'no local adjusted bars for %s (%s) before %s'
             % (symbol, isin, trade_date))
-    result = run_backtest(bars_by_isin, sma_trend_strategy(config),
+    result = run_backtest(bars_by_isin,
+                          real_strategy(candidate['strategy'],
+                                        bars_by_isin, config),
                           config)
     closed = result.trades
     wins = [t for t in closed if t.net_pnl > 0]
-    strategy_id = 'S%s' % candidate['strategy']
+    strategy_id = str(int(candidate['strategy']))
     strategy_run_id = canonical_hash({
         'isin': isin, 'strategy_id': strategy_id,
         'config_hash': config_hash(config),
@@ -131,9 +139,7 @@ def compute_snapshot(conn, candidate, trade_date, scan, runner_id,
         'stock_trades_n': len(closed),
         'stock_win_pct': (100.0 * len(wins) / len(closed)
                           if closed else None),
-        'stock_avg_r': (sum(t.r_multiple for t in closed
-                            if t.r_multiple is not None)
-                        / len(closed) if closed else None),
+        'stock_avg_r': _avg_r(closed),
         'stock_net_pnl_inr': (sum(t.net_pnl for t in closed)
                               if closed else None),
         'stock_max_dd_inr': _max_dd_inr(result.equity),
@@ -175,7 +181,7 @@ def run_morning(store, conn, trade_date, runner_id, computed_at,
         done = {(r['symbol'], r['strategy_id'])
                 for r in existing_rows}
         candidates = [c for c in candidates
-                      if (c['symbol'], 'S%s' % c['strategy'])
+                      if (c['symbol'], str(int(c['strategy'])))
                       not in done]
         if not candidates:
             log('nothing_new trade_date=%s' % trade_date)

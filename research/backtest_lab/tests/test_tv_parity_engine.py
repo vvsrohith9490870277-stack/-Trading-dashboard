@@ -13,7 +13,7 @@ from research.backtest_lab.metrics import (
 from research.backtest_lab.windows import in_window, window_start
 
 ISIN = 'INE000A01001'
-ZERO = BacktestConfig(charges_model='zero', slippage_bps=0.0,
+ZERO = BacktestConfig(charges_model='none', slippage_bps=0.0,
                       initial_capital=100000.0, ticket_cap_inr=100000.0,
                       risk_per_trade_inr=1000.0)
 
@@ -238,12 +238,12 @@ class MetricsTests(unittest.TestCase):
         self.assertIsNone(row['win_pct'])
 
     def test_summary_hash_ignores_host_and_created(self):
-        meta = {'strategy_id': 'S1', 'config_hash': 'abc',
+        meta = {'strategy_id': '1', 'config_hash': 'abc',
                 'code_sha': 'deadbeef', 'data_snapshot_date':
                 '2026-12-19', 'universe': 'NIFTY500',
                 'start_date': '2008-01-01', 'end_date': '2026-12-19',
                 'initial_capital': 500000.0,
-                'charges_model': 'groww_delivery', 'slippage_bps': 5.0,
+                'charges_model': 'groww', 'slippage_bps': 5.0,
                 'host_role': 'junior-muse',
                 'created_at': '2026-12-20T08:52:00+05:30'}
         rows = [{'window': 'ALL', 'net_pnl': 123.4567891}]

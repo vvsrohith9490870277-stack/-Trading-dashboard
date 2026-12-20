@@ -71,13 +71,13 @@ class ChargePreset:
 CHARGE_PRESETS = {
     # Zero-cost preset for gross-return diagnostics only.  Never present
     # its output as net P&L.
-    'zero': ChargePreset(name='zero'),
+    'none': ChargePreset(name='none'),
     # Groww equity-delivery estimate: brokerage min(Rs20, 0.1%),
     # STT 0.1% both sides, exchange ~0.00307%, SEBI 0.0001%,
     # stamp 0.015% buy, GST 18% on brokerage+exchange+SEBI,
-    # DP ~Rs13.5 + GST on sell.  Estimate: verify before live use.
-    'groww_delivery': ChargePreset(
-        name='groww_delivery',
+    # DP Rs13.5 + 18% GST = Rs15.93 on sell. Estimate: verify.
+    'groww': ChargePreset(
+        name='groww',
         brokerage_rate=0.001, brokerage_cap_inr=20.0,
         stt_rate=0.001, exchange_rate=0.0000307, sebi_rate=0.000001,
         stamp_rate=0.00015, gst_rate=0.18, dp_inr=15.93),
@@ -87,11 +87,30 @@ CHARGE_PRESETS = {
     # DP Rs12.50 + 18% GST).  The frozen charge files are NOT read at
     # runtime; this preset is a copy that must be re-checked if the
     # frozen policy version changes.
-    'fyers_delivery': ChargePreset(
-        name='fyers_delivery',
+    'fyers': ChargePreset(
+        name='fyers',
         brokerage_rate=0.003, brokerage_cap_inr=20.0,
         stt_rate=0.001, exchange_rate=0.000030699, sebi_rate=0.000001,
         stamp_rate=0.00015, gst_rate=0.18, dp_inr=14.75),
+    # Upstox/Angel delivery estimates: brokerage min(Rs20, 0.1%),
+    # same statutory rates as Groww, DP estimate incl. GST.
+    # Zerodha delivery brokerage is zero; DP estimate incl. GST.
+    # All estimates: verify against current tariff before live use.
+    'upstox': ChargePreset(
+        name='upstox',
+        brokerage_rate=0.001, brokerage_cap_inr=20.0,
+        stt_rate=0.001, exchange_rate=0.0000307, sebi_rate=0.000001,
+        stamp_rate=0.00015, gst_rate=0.18, dp_inr=18.5),
+    'angel': ChargePreset(
+        name='angel',
+        brokerage_rate=0.001, brokerage_cap_inr=20.0,
+        stt_rate=0.001, exchange_rate=0.0000307, sebi_rate=0.000001,
+        stamp_rate=0.00015, gst_rate=0.18, dp_inr=20.0),
+    'zerodha': ChargePreset(
+        name='zerodha',
+        brokerage_rate=0.0, brokerage_cap_inr=0.0,
+        stt_rate=0.001, exchange_rate=0.0000307, sebi_rate=0.000001,
+        stamp_rate=0.00015, gst_rate=0.18, dp_inr=15.34),
 }
 
 
@@ -110,7 +129,7 @@ class BacktestConfig:
     initial_capital: float = 500000.0
     ticket_cap_inr: float = 50000.0
     risk_per_trade_inr: float = 5000.0
-    charges_model: str = 'groww_delivery'
+    charges_model: str = 'groww'
     # Generic research strategy (morning runner).  This is a labelled
     # proxy trend strategy, NOT a reimplementation of frozen S1-S7.
     sma_fast: int = 20
@@ -132,6 +151,8 @@ class BacktestConfig:
     max_publish_rows_per_run: int = 260
     max_snapshot_rows_per_run: int = 100
     max_candidate_signals: int = 49    # <50 Turso reads for candidates
+    max_lab_symbols: int = 100          # bounded lab universe per run
+    index_name: str = 'NIFTY50'
     windows: tuple = field(default=WINDOWS)
 
     def __post_init__(self):

@@ -126,32 +126,87 @@ def max_drawdown(equity, intra=False):
 
 
 def _regime_breakdown(trades, regime_by_date):
-    breakdown = {regime: {'trades': 0, 'net_pnl': 0.0, 'wins': 0}
+    # Contract: exactly BULL/PULLBACK/CHOPPY/BEAR, each
+    # {trades, win_pct, net_pnl}.  Unclassified/missing regime days
+    # are excluded, never dumped into UNKNOWN (fail-closed honesty:
+    # regime counts may sum below closed_trades, never above).
+    breakdown = {regime: {'trades': 0, 'win_pct': None,
+                          'net_pnl': 0.0, '_wins': 0}
                  for regime in REGIMES}
     for trade in trades:
-        regime = (regime_by_date or {}).get(trade.exit_date)
+        regime = str((regime_by_date or {}).get(
+            trade.exit_date) or '').upper()
         if regime not in breakdown:
-            regime = 'UNKNOWN'
-            breakdown.setdefault(
-                regime, {'trades': 0, 'net_pnl': 0.0, 'wins': 0})
+            continue
         bucket = breakdown[regime]
         bucket['trades'] += 1
         bucket['net_pnl'] += trade.net_pnl
         if trade.net_pnl > 0:
-            bucket['wins'] += 1
+            bucket['_wins'] += 1
+    for bucket in breakdown.values():
+        wins = bucket.pop('_wins')
+        bucket['win_pct'] = (100.0 * wins / bucket['trades']
+                             if bucket['trades'] else None)
     return breakdown
 
 
-def _yearly_breakdown(trades):
-    yearly = defaultdict(lambda: {'trades': 0, 'net_pnl': 0.0,
-                                  'wins': 0})
+def regime_by_date_from_index(index_bars):
+    """Actual Nifty regime history from [(date, close)] index bars.
+
+    Index-only rules (breadth unavailable in local warehouse):
+    BEAR close<SMA200 and SMA200 slope20<=0; BULL close>SMA50>SMA200
+    and slope>=0; PULLBACK close<SMA50 and close>SMA200; else CHOPPY.
+    Days without 220 sessions of history are omitted (unclassified).
+    """
+    ordered = sorted(index_bars)
+    closes = [c for _d, c in ordered]
+    result = {}
+    for i, (day, close) in enumerate(ordered):
+        if i < 219 or close is None or close <= 0:
+            continue
+        sma50 = sum(closes[i - 49:i + 1]) / 50.0
+        sma200 = sum(closes[i - 199:i + 1]) / 200.0
+        sma200_prev = sum(closes[i - 219:i - 19]) / 200.0
+        slope = sma200 / sma200_prev - 1.0 if sma200_prev > 0 else 0.0
+        if close < sma200 and slope <= 0:
+            regime = 'BEAR'
+        elif close > sma50 > sma200 and slope >= 0:
+            regime = 'BULL'
+        elif close < sma50 and close > sma200:
+            regime = 'PULLBACK'
+        else:
+            regime = 'CHOPPY'
+        result[day] = regime
+    return result
+
+
+def benchmark_by_month_scaled(index_bars, initial_capital):
+    """Month-end benchmark in rupees scaled to initial_capital.
+
+    First index close maps to initial_capital so benchmark plots on
+    the same axis as equity (never raw Nifty points).
+    """
+    ordered = sorted(index_bars)
+    if not ordered or not initial_capital:
+        return {}
+    base = ordered[0][1]
+    if base is None or base <= 0:
+        return {}
+    by_month = {}
+    for day, close in ordered:
+        if close is not None and close > 0:
+            by_month[day[:7]] = initial_capital * close / base
+    return by_month
+
+
+def _yearly_breakdown(trades, config=DEFAULT_CONFIG):
+    # Contract: {"2025": return_pct, ...} numeric percent of
+    # initial_capital, matching the UI yearly bars.
+    yearly = defaultdict(float)
     for trade in trades:
-        bucket = yearly[trade.exit_date[:4]]
-        bucket['trades'] += 1
-        bucket['net_pnl'] += trade.net_pnl
-        if trade.net_pnl > 0:
-            bucket['wins'] += 1
-    return dict(sorted(yearly.items()))
+        yearly[trade.exit_date[:4]] += trade.net_pnl
+    return {year: 100.0 * pnl / config.initial_capital
+            for year, pnl in sorted(yearly.items())}
 
 
 def window_metrics(trades, equity, end_date, window,
@@ -166,8 +221,11 @@ def window_metrics(trades, equity, end_date, window,
     points = slice_equity(equity, end_date, window)
     wins = [t for t in closed if t.net_pnl > 0]
     losses = [t for t in closed if t.net_pnl < 0]
-    gross_profit = sum(t.net_pnl for t in wins)
-    gross_loss = sum(t.net_pnl for t in losses)  # <= 0
+    def _gross(t):
+        return t.gross_pnl if t.gross_pnl is not None \
+            else t.net_pnl + t.charges
+    gross_profit = sum(_gross(t) for t in wins)
+    gross_loss = sum(_gross(t) for t in losses)  # <= 0, pre-charge
     net_pnl = sum(t.net_pnl for t in closed)
     charges_total = sum(t.charges for t in closed)
     profit_factor = (gross_profit / abs(gross_loss)
@@ -221,7 +279,7 @@ def window_metrics(trades, equity, end_date, window,
         'alpha': alpha,
         'regime_json': json.dumps(
             _regime_breakdown(closed, regime_by_date), sort_keys=True),
-        'yearly_json': json.dumps(_yearly_breakdown(closed),
+        'yearly_json': json.dumps(_yearly_breakdown(closed, config),
                                   sort_keys=True),
     }
 

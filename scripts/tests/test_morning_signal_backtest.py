@@ -94,7 +94,7 @@ class MorningRunnerTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual(row['symbol'], 'ACME')
-        self.assertEqual(row['strategy_id'], 'S1')
+        self.assertEqual(row['strategy_id'], '1')
         self.assertEqual(row['runner_id'], 'junior-muse')
         self.assertGreaterEqual(row['stock_trades_n'], 1)
         self.assertEqual(row['stock_listing_year'], 2024)
@@ -157,7 +157,7 @@ class MorningRunnerTests(unittest.TestCase):
         scan = runner.scan_hash(candidates, TRADE_DATE)
         publish_snapshots(store, [{
             'trade_date': TRADE_DATE, 'symbol': 'ACME',
-            'isin': 'INE000A01001', 'strategy_id': 'S1',
+            'isin': 'INE000A01001', 'strategy_id': '1',
             'scan_hash': scan, 'runner_id': 'grok',
             'strategy_run_id': 'different-run-id',
             'stock_trades_n': 9, 'stock_win_pct': 50.0,

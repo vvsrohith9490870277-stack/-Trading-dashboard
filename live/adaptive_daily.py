@@ -55,10 +55,11 @@ def open_adaptive_db():
     db = LocalDB(__import__('os').environ.get('ADAPTIVE_LIVE_DB') or str(HERE.parent / CFG['adaptive_db']))
     for sql in (LIB / 'schema.sql').read_text().split(';'):
         s = sql.strip()
-        # Only the adaptive / PIT-archive tables; never create Track A (paper_*), support or
-        # W54 backtest summary tables here (those live in DB2, published by the backtest lab).
+        # Only the adaptive / PIT-archive tables; never create Track A (paper_*), support,
+        # manual journal or W54 backtest summary tables here (those live in DB2).
         if s.upper().startswith('CREATE') and 'paper_' not in s and 'support_' not in s \
-                and 'backtest_' not in s and 'signal_backtest' not in s:
+                and 'manual_trade_journal' not in s and 'backtest_' not in s \
+                and 'signal_backtest' not in s:
             db.batch([(s.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS ', 1) if 'IF NOT EXISTS' not in s else s, ())])
     pit.init(db); alog.init(db); aobs.init(db); cb.init(db)
     db.batch([('CREATE TABLE IF NOT EXISTS adaptive_live_track_a_equity(namespace TEXT NOT NULL,trade_date TEXT NOT NULL,strategy INTEGER NOT NULL,'
