@@ -184,3 +184,9 @@
 .action-copy pre{white-space:pre-wrap;word-break:break-word;background:#f7f8f7;border:1px solid #e3e8e3;border-radius:10px;padding:12px;font-size:12px;line-height:1.6;color:#1a1f1c;margin:12px 0 0}
 .action-copy-status{font-size:12px;color:#1a7f37;margin:8px 0 0}
 @media(max-width:780px){.action-buys-grid{grid-template-columns:1fr}.action-copy-brokers .action-copy-button{margin-left:0}}
+
+.signal-backtest-badge{display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center;max-width:100%}
+.signal-backtest-badge button{font:inherit;font-size:12px;padding:4px 10px;border-radius:999px;border:1px solid #d8e0d9;background:#f4f7f4;cursor:pointer;max-width:100%;white-space:normal;text-align:left}
+.signal-backtest-badge.pending{font-size:12px;color:#6b7684}
+.signal-backtest-detail{display:block;font-size:12px;line-height:1.5}
+@media(max-width:640px){.signal-backtest-badge,.signal-backtest-badge button{width:100%}}

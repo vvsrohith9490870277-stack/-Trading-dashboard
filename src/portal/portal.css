@@ -404,3 +404,9 @@
 .ad-eod-strategy{display:grid;gap:8px;min-width:0}
 .ad-eod-strategy-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px}
 .ad-eod-breakdown .ad-table-scroll{overflow-x:auto}
+
+.ad-trade-cards{display:none}
+@media (max-width:640px){
+  .ad-trade-table-wrap{display:none}
+  .ad-trade-cards{display:grid;gap:10px}
+}

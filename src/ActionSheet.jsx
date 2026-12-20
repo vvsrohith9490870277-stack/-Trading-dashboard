@@ -3,6 +3,7 @@ import {Badge, Empty, Notice} from './components';
 import {money, names, number} from './utils';
 import {manualFetchOptions, manualRefreshQuery, takeManualRefresh} from './refreshToken';
 import {regimeState, useRegime} from './portal/fitness';
+import SignalBacktestBadge, {snapshotFor} from './SignalBacktestBadge';
 import {
   BROKERS, GAP_SKIP_PCT, GTT_LIMIT_FACTOR, MAX_SLOTS, PAPER_TICKET_INR,
   RISK_PER_TRADE_INR, SLEEVE_INR, TICKET_MAX_INR, TICKET_MIN_INR,
@@ -42,7 +43,7 @@ function CopyOrder({buy}) {
   </div>;
 }
 
-function BuyCard({buy}) {
+function BuyCard({buy, backtestSnapshot = null, strategyEdge = null}) {
   const s = buy.sizing;
   return <article className="action-buy-card">
     <div className="top-pick-head">
@@ -62,6 +63,7 @@ function BuyCard({buy}) {
     {buy.stopBasis && <p className="top-pick-note">Stop basis: {buy.stopBasis}</p>}
     {s?.belowTicketMin && <p className="top-pick-note">Ticket is below {money(TICKET_MIN_INR)} because the {money(RISK_PER_TRADE_INR)} risk cap binds — quantity is not raised past the risk budget.</p>}
     {s && s.qty === 0 && !buy.waitReason && <p className="top-pick-note">No share fits inside the {money(TICKET_MAX_INR)} ticket / {money(SLEEVE_INR)} sleeve caps at the max entry — skip this pick.</p>}
+    <p className="top-pick-note"><SignalBacktestBadge snapshot={backtestSnapshot} strategyEdge={strategyEdge ?? buy.strategyEdge ?? null} /></p>
     <CopyOrder buy={buy} />
   </article>;
 }
@@ -89,7 +91,7 @@ function PositionRow({position, now}) {
   </article>;
 }
 
-export function ActionSheetView({mode, regime, picks, picksError, positions, positionsError, insights, insightsError, now = new Date()}) {
+export function ActionSheetView({mode, regime, picks, picksError, positions, positionsError, insights, insightsError, backtestSnapshots = [], strategyEdges = {}, now = new Date()}) {
   const regimeInfo = regimeState(regime);
   const regimeName = regimeInfo.status === 'ok' ? regimeInfo.regime : null;
   const health = ntfyHealth(insights, insightsError);
@@ -124,7 +126,7 @@ export function ActionSheetView({mode, regime, picks, picksError, positions, pos
                 ? <Empty title="No actionable buys — stay in cash" text="No rank-1 pick is buyable by hand right now (no signal, not fillable, or late). Waiting is the position." />
                 : <>
                     {picksError && <Notice tone="amber">Refresh failed — showing the previous picks read. Recheck before buying.</Notice>}
-                    <div className="action-buys-grid">{buys.map(b => <BuyCard key={`${b.strategy}-${b.symbol}`} buy={b} />)}</div>
+                    <div className="action-buys-grid">{buys.map(b => <BuyCard key={`${b.strategy}-${b.symbol}`} buy={b} backtestSnapshot={snapshotFor(backtestSnapshots, b.strategy, b.symbol)} strategyEdge={strategyEdges[b.strategy] ?? null} />)}</div>
                   </>}
   </section>;
 
@@ -183,6 +185,17 @@ export default function ActionSheet({refreshKey = 0, now} = {}) {
   const picks = useSheetRead('/api/dashboard?view=toppicks', refreshKey);
   const positions = useSheetRead('/api/dashboard?view=positions&limit=100', refreshKey);
   const insights = useSheetRead('/api/dashboard?view=insights&limit=200', refreshKey);
+  const [backtestSnapshots, setBacktestSnapshots] = useState([]);
+  const barDate = picks.data?.bar_date;
+  useEffect(() => {
+    if (!barDate) return undefined;
+    const c = new AbortController();
+    fetch('/api/dashboard?view=signal_backtest&trade_date=' + barDate, {signal: c.signal})
+      .then(async r => { if (!r.ok) throw new Error('pending'); return r.json(); })
+      .then(d => setBacktestSnapshots(d.snapshots ?? []))
+      .catch(() => setBacktestSnapshots([]));
+    return () => c.abort();
+  }, [barDate]);
   const at = now ?? new Date();
   return <ActionSheetView
     mode={actionSheetMode(at)}
@@ -190,6 +203,7 @@ export default function ActionSheet({refreshKey = 0, now} = {}) {
     picks={picks.data} picksError={picks.error}
     positions={positions.data} positionsError={positions.error}
     insights={insights.data} insightsError={insights.error}
+    backtestSnapshots={backtestSnapshots}
     now={at}
   />;
 }
