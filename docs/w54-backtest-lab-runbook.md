@@ -8,9 +8,23 @@ Dry-run is the default everywhere; nothing publishes without
 
 ## Initial seeding (local warehouse)
 
-Seed/delta the local Bhavcopy warehouse first (see
-`research/backtest_lab/bhavcopy_ingest.py` CLI), then verify a
-dry run:
+Seed/delta the local Bhavcopy warehouse first, then verify a
+dry run. Default `--start` is `2008-01-01` (legacy Bhavcopy via
+`nsearchives.nseindia.com`; the old `archives` host returns HTTP 403
+pre-2016, probed 2026-12-20). Progress logs to stderr, summary JSON
+to stdout. The seeder aborts after `--max-consecutive-errors`
+(default 10) consecutive ingest errors and throttles error paths
+too; `--allow-partial` exits 0 with errors listed when some days
+ingested (still fails if zero days). Adjusted bars are rebuilt
+even on partial progress.
+
+```bash
+python3 scripts/seed_local_18y_ohlcv.py
+# resume / offline / tolerant variants:
+python3 scripts/seed_local_18y_ohlcv.py --start 2016-01-01
+python3 scripts/seed_local_18y_ohlcv.py --source-dir /path/to/zips \
+    --max-consecutive-errors 10 --allow-partial
+```
 
 ```bash
 python3 scripts/run_backtest_lab.py --strategy 1

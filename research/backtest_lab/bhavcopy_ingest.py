@@ -11,6 +11,7 @@ Missing days (holidays) are reported explicitly, never silently
 treated as success, and a range where every day is missing fails.
 """
 import hashlib
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -107,13 +108,27 @@ def ingest_day(conn, trade_date, transport=http_transport,
 
 def ingest_range(conn, start, end, transport=http_transport,
                  config=DEFAULT_CONFIG, sleep=time.sleep,
-                 rebuild=True, allow_all_missing=False):
+                 rebuild=True, allow_all_missing=False,
+                 allow_partial=False, progress_stream=None):
     """Ingest every weekday in [start, end] ascending.
 
     Weekends are skipped by calendar; weekday 404s are collected as
     ``missing`` (holidays) and reported.  Raises IngestError when no
     day at all ingested, so a broken seed can never look successful.
-    Adjusted bars are rebuilt once at the end.
+    Adjusted bars are rebuilt once at the end -- including on partial
+    progress, before any error is raised, so valid bars already
+    upserted never leave ``adjusted_bars`` unbuilt.
+
+    Resilience (W55): error paths are throttled like successes, and
+    ``config.max_consecutive_errors`` consecutive IngestErrors abort
+    the range immediately (upstream 403 block) instead of churning
+    thousands of weekdays.  A success, manifest skip or 404 holiday
+    resets the counter.  ``allow_partial=True`` returns the summary
+    with ``errors`` populated instead of raising -- but still fails
+    closed when zero days ingested/skipped.  A circuit-breaker abort
+    always raises.  Progress goes to ``progress_stream`` (the
+    current sys.stderr by default; pass False to disable) so stdout
+    JSON stays clean.
     """
     if isinstance(start, str):
         start = date.fromisoformat(start)
@@ -123,9 +138,29 @@ def ingest_range(conn, start, end, transport=http_transport,
         raise ValueError('end before start')
     summary = {'days_ok': 0, 'days_skipped_manifest': 0, 'rows': 0,
                'missing': [], 'errors': []}
+    weekdays = 0
+    consecutive_errors = 0
+    first_error = None
+
+    stream = sys.stderr if progress_stream is None else progress_stream
+
+    def progress(day, note=''):
+        if stream:
+            print('[seed] %s days_ok=%d skipped=%d missing=%d '
+                  'errors=%d rows=%d%s'
+                  % (day, summary['days_ok'],
+                     summary['days_skipped_manifest'],
+                     len(summary['missing']), len(summary['errors']),
+                     summary['rows'], note), file=stream)
+
+    def finish_rebuild():
+        if rebuild and summary['days_ok'] > 0:
+            summary['adjusted'] = rebuild_adjusted(conn, config=config)
+
     day = start
     while day <= end:
         if day.weekday() < 5:
+            weekdays += 1
             try:
                 result = ingest_day(conn, day, transport, config,
                                     sleep=sleep)
@@ -134,23 +169,55 @@ def ingest_range(conn, start, end, transport=http_transport,
                 else:
                     summary['days_ok'] += 1
                 summary['rows'] += result['rows']
+                consecutive_errors = 0
+                first_error = None
             except MissingDayError:
                 summary['missing'].append(day.isoformat())
+                consecutive_errors = 0
+                first_error = None
             except (IngestError, ParseError) as exc:
                 summary['errors'].append(
                     {'trade_date': day.isoformat(), 'error': str(exc)})
+                if consecutive_errors == 0:
+                    first_error = (day.isoformat(), str(exc))
+                    progress(day, ' first_error=%s' % exc)
+                consecutive_errors += 1
+                # Throttle error paths too: never hammer upstream
+                # unthrottled on 403/429/5xx.
+                if config.http_throttle_seconds > 0:
+                    sleep(config.http_throttle_seconds)
+                if consecutive_errors >= config.max_consecutive_errors:
+                    progress(day, ' abort=consecutive_errors')
+                    finish_rebuild()
+                    err = IngestError(
+                        'aborting after %d consecutive ingest errors '
+                        '(%s..%s), first: %s, last: %s'
+                        % (consecutive_errors, first_error[0],
+                           day.isoformat(), first_error[1], exc))
+                    err.summary = summary
+                    raise err
+            if weekdays % config.progress_every_weekdays == 0:
+                progress(day)
         day += timedelta(days=1)
     if summary['days_ok'] == 0 and summary['days_skipped_manifest'] == 0 \
             and not allow_all_missing:
-        raise IngestError(
+        finish_rebuild()
+        err = IngestError(
             'no Bhavcopy days ingested in %s..%s (missing=%d errors=%d)'
             % (start, end, len(summary['missing']),
                len(summary['errors'])))
-    if summary['errors']:
-        raise IngestError(
+        err.summary = summary
+        raise err
+    finish_rebuild()
+    if summary['errors'] and not allow_partial:
+        err = IngestError(
             'ingest errors on %d day(s), first: %s'
             % (len(summary['errors']), summary['errors'][0]))
-    if rebuild:
+        err.summary = summary
+        raise err
+    if rebuild and 'adjusted' not in summary:
+        # All days manifest-skipped / holiday-only delta: keep the
+        # historical behaviour of rebuilding once at the end.
         summary['adjusted'] = rebuild_adjusted(conn, config=config)
     return summary
 

@@ -29,8 +29,13 @@ REGIMES = ('BULL', 'PULLBACK', 'CHOPPY', 'BEAR')
 # the parser itself auto-detects by header so a mis-dated file still
 # parses or fails loudly.
 UDIFF_START = date(2024, 7, 8)
+# Legacy host is nsearchives, not archives: probed 2026-12-20,
+# archives.nseindia.com returns HTTP 403 for pre-2016 legacy zips
+# (2015-01-01) while nsearchives serves 2008/2012/2014/2015/2016
+# with HTTP 200.  Manifest keys are URLs, so switching host makes a
+# reseed re-download manifested days once (idempotent upserts).
 LEGACY_BHAVCOPY_URL = (
-    'https://archives.nseindia.com/content/historical/EQUITIES/'
+    'https://nsearchives.nseindia.com/content/historical/EQUITIES/'
     '{year}/{mon}/cm{day}{mon}{year}bhav.csv.zip')
 UDIFF_BHAVCOPY_URL = (
     'https://nsearchives.nseindia.com/content/cm/'
@@ -150,6 +155,10 @@ class BacktestConfig:
     http_timeout_seconds: float = 60.0
     seed_start: str = '2008-01-01'
     delta_default_days: int = 7
+    # Fail fast when this many consecutive weekdays error (e.g. an
+    # upstream 403 block) instead of churning the whole range.
+    max_consecutive_errors: int = 10
+    progress_every_weekdays: int = 25
     # Publisher / morning runner bounds (Turso read/write discipline)
     max_publish_rows_per_run: int = 260
     max_snapshot_rows_per_run: int = 100
@@ -186,6 +195,12 @@ class BacktestConfig:
             raise ValueError('low_sample_min_trades must be >= 1')
         if tuple(self.windows) != WINDOWS:
             raise ValueError('windows contract is fixed: %r' % (WINDOWS,))
+        if self.max_consecutive_errors < 1:
+            raise ValueError('max_consecutive_errors must be >= 1')
+        if self.progress_every_weekdays < 1:
+            raise ValueError('progress_every_weekdays must be >= 1')
+        if self.http_throttle_seconds < 0:
+            raise ValueError('http_throttle_seconds must be >= 0')
 
     def charge_preset(self):
         return CHARGE_PRESETS[self.charges_model]

@@ -32,6 +32,15 @@ def main(argv=None, transport=None, sleep=None):
     parser.add_argument('--source-dir', default=None,
                         help='ingest zips from this directory offline')
     parser.add_argument('--throttle-seconds', type=float, default=None)
+    parser.add_argument('--max-consecutive-errors', type=int,
+                        default=None,
+                        help='abort after this many consecutive '
+                             'ingest errors (default %d)'
+                             % DEFAULT_CONFIG.max_consecutive_errors)
+    parser.add_argument('--allow-partial', action='store_true',
+                        help='exit 0 with errors listed in the JSON '
+                             'summary when some days ingested; still '
+                             'fails if zero days ingested')
     args = parser.parse_args(argv)
 
     from dataclasses import replace
@@ -41,6 +50,11 @@ def main(argv=None, transport=None, sleep=None):
     if args.throttle_seconds is not None:
         config = replace(config,
                          http_throttle_seconds=args.throttle_seconds)
+    if args.max_consecutive_errors is not None:
+        if args.max_consecutive_errors < 1:
+            parser.error('--max-consecutive-errors must be >= 1')
+        config = replace(
+            config, max_consecutive_errors=args.max_consecutive_errors)
     end = args.end or datetime.now(ZoneInfo('Asia/Kolkata')) \
         .date().isoformat()
     if transport is None:
@@ -51,7 +65,9 @@ def main(argv=None, transport=None, sleep=None):
         kwargs = {'transport': transport, 'config': config}
         if sleep is not None:
             kwargs['sleep'] = sleep
-        summary = ingest_range(conn, args.start, end, **kwargs)
+        summary = ingest_range(conn, args.start, end,
+                               allow_partial=args.allow_partial,
+                               **kwargs)
     except (IngestError, ValueError) as exc:
         print('seed failed: %s' % exc, file=sys.stderr)
         return 1
