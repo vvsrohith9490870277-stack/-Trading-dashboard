@@ -172,3 +172,13 @@ describe('JM-2 polish fixes', () => {
     expect(screen.queryByText('Reading top picks…')).not.toBeInTheDocument();
   });
 });
+
+describe('W55 live strategy edge', () => {
+  it('BuyCard badge shows strategy edge from strategyEdges map', () => {
+    render(view({strategyEdges: {7: {strategy_id: '7', window: '5Y', profit_factor: 1.8, win_pct: 55, closed_trades: 120}},
+      backtestSnapshots: [{strategy_id: 7, symbol: 'AAA', runner_id: 'junior-muse', stock_trades_n: 3, low_sample_flag: 1, stock_listing_year: 2015}]}));
+    fireEvent.click(screen.getByRole('button',{name:/Backtest: stock N=3/}));
+    expect(screen.getByText(/Strategy edge: PF 1\.80/)).toBeInTheDocument();
+    expect(screen.getByText(/Low sample/)).toBeInTheDocument();
+  });
+});

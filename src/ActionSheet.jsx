@@ -186,14 +186,20 @@ export default function ActionSheet({refreshKey = 0, now} = {}) {
   const positions = useSheetRead('/api/dashboard?view=positions&limit=100', refreshKey);
   const insights = useSheetRead('/api/dashboard?view=insights&limit=200', refreshKey);
   const [backtestSnapshots, setBacktestSnapshots] = useState([]);
+  const [strategyEdges, setStrategyEdges] = useState({});
   const barDate = picks.data?.bar_date;
   useEffect(() => {
     if (!barDate) return undefined;
     const c = new AbortController();
     fetch('/api/dashboard?view=signal_backtest&trade_date=' + barDate, {signal: c.signal})
       .then(async r => { if (!r.ok) throw new Error('pending'); return r.json(); })
-      .then(d => setBacktestSnapshots(d.snapshots ?? []))
-      .catch(() => setBacktestSnapshots([]));
+      .then(d => {
+        setBacktestSnapshots(d.snapshots ?? []);
+        const edges = {};
+        for (const edge of d.strategy_edges ?? []) edges[edge.strategy_id] = edge;
+        setStrategyEdges(edges);
+      })
+      .catch(() => { setBacktestSnapshots([]); setStrategyEdges({}); });
     return () => c.abort();
   }, [barDate]);
   const at = now ?? new Date();
@@ -204,6 +210,7 @@ export default function ActionSheet({refreshKey = 0, now} = {}) {
     positions={positions.data} positionsError={positions.error}
     insights={insights.data} insightsError={insights.error}
     backtestSnapshots={backtestSnapshots}
+    strategyEdges={strategyEdges}
     now={at}
   />;
 }

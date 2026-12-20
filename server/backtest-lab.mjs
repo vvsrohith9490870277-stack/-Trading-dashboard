@@ -3,7 +3,10 @@
 // Every query names explicit columns and carries a strict LIMIT.
 // Overview row budget: run 1 + equity count 1 + windows 6 + equity 44 = 52.
 export const BACKTEST_VIEWS=['backtest_overview','signal_backtest'];
-export const BACKTEST_LIMITS=Object.freeze({windows:6,equityPoints:44,signalSnapshots:50,overviewRows:52});
+export const BACKTEST_LIMITS=Object.freeze({windows:6,equityPoints:44,signalSnapshots:50,overviewRows:52,strategyEdges:7});
+// Strategy edge shown on Action Sheet badges: same default window as
+// src/backtestLabConfig.js defaultWindow.
+export const STRATEGY_EDGE_WINDOW='5Y';
 export const BROKER_PRESETS=Object.freeze(['groww','upstox','fyers','angel','zerodha','none']);
 const RUN_COLUMNS='run_id,strategy_id,config_hash,code_sha,data_snapshot_date,universe,start_date,end_date,initial_capital,charges_model,slippage_bps,created_at,host_role,summary_hash,pit_confidence_note';
 const WINDOW_COLUMNS='run_id,window,net_pnl,gross_profit,gross_loss,profit_factor,closed_trades,win_pct,expectancy,avg_win,avg_loss,largest_win,largest_loss,max_dd_close,max_dd_intra,max_dd_peak_date,max_dd_trough_date,cagr,sharpe,sharpe_rf0,sortino,calmar,exposure_pct,avg_bars_held,charges_total,benchmark_return,alpha,regime_json,yearly_json';
@@ -29,7 +32,17 @@ export async function readBacktestOverview(options,select,now=new Date()){
 export async function readSignalBacktest(options,select,now=new Date()){
  try{
   const snapshots=await select(`SELECT ${SIGNAL_COLUMNS} FROM signal_backtest_snapshots WHERE trade_date=? ORDER BY strategy_id,symbol LIMIT ${BACKTEST_LIMITS.signalSnapshots}`,[options.trade_date]);
-  return {ok:true,status:snapshots.length?'ready':'awaiting_first_run',view:'signal_backtest',readAt:now.toISOString(),trade_date:options.trade_date,snapshots};
+  // Live strategy edge for Action Sheet badges: one bounded windows read
+  // keyed by the snapshots' own strategy_run_id (no extra run lookup).
+  // Missing windows table degrades to snapshots-only, never a 500.
+  let strategy_edges=[];
+  const runIds=[...new Set(snapshots.map(s=>s.strategy_run_id).filter(id=>id!==null&&id!==undefined))].slice(0,BACKTEST_LIMITS.strategyEdges);
+  if(runIds.length){
+   try{
+    strategy_edges=await select(`SELECT r.strategy_id,w.window,w.profit_factor,w.win_pct,w.closed_trades FROM backtest_windows w JOIN backtest_runs r ON r.run_id=w.run_id WHERE w.window=? AND w.run_id IN (${runIds.map(()=>'?').join(',')}) ORDER BY r.strategy_id LIMIT ${BACKTEST_LIMITS.strategyEdges}`,[STRATEGY_EDGE_WINDOW,...runIds]);
+   }catch(error){if(!isMissingTable(error))throw error;}
+  }
+  return {ok:true,status:snapshots.length?'ready':'awaiting_first_run',view:'signal_backtest',readAt:now.toISOString(),trade_date:options.trade_date,snapshots,strategy_edges};
  }catch(error){if(isMissingTable(error))return {...awaiting('signal_backtest',now),trade_date:options.trade_date};throw error;}
 }
 export async function readBacktestView(options,select,now=new Date()){

@@ -45,3 +45,22 @@ it('signal snapshots bounded and parseOptions validates backtest params',async()
  expect(()=>parseOptions({view:'overview',broker:'groww'})).toThrow('BAD_REQUEST');
  expect(ttlForView('backtest_overview')).toBe(600000);
 });
+it('signal view returns live 5Y strategy_edges keyed by snapshot run, bounded',async()=>{
+ const db=await fixture();
+ await db.execute({sql:"INSERT INTO backtest_runs VALUES('r1','1','c','sha','2026-12-19','NSE','2010-01-01','2026-12-19',500000,'groww',5,'2026-12-20T08:52:00+05:30','primary','h','PIT partial')",args:[]});
+ await db.execute({sql:"INSERT INTO backtest_windows VALUES('r1','5Y',1000,2000,-1000,1.8,120,55,20,40,-20,500,-300,-8,-9,'2020-01-01','2020-03-01',12,1.1,1.2,1.5,1.5,40,20,300,10,2,'{}','{}')",args:[]});
+ await db.execute({sql:"INSERT INTO backtest_windows VALUES('r1','1Y',100,200,-100,9.9,5,80,20,40,-20,500,-300,-8,-9,'2020-01-01','2020-03-01',12,1.1,1.2,1.5,1.5,40,20,300,10,2,'{}','{}')",args:[]});
+ await db.execute({sql:"INSERT INTO signal_backtest_snapshots VALUES('2026-12-21','ABC','INE1',1,'scan','junior-muse','r1',3,NULL,NULL,NULL,NULL,2015,1,'2026-12-21T08:52:00+05:30')",args:[]});
+ const {select,sqls}=tracked(db);
+ const a=await readBacktestView({view:'signal_backtest',trade_date:'2026-12-21'},select);
+ expect(a.strategy_edges).toEqual([{strategy_id:'1',window:'5Y',profit_factor:1.8,win_pct:55,closed_trades:120}]);
+ for(const sql of sqls){expect(sql).toMatch(/LIMIT \d+/);expect(sql).not.toMatch(/backtest_trades/);}
+});
+it('signal view degrades to snapshots-only when windows table missing',async()=>{
+ const db=await fixture(false);
+ await db.execute({sql:"CREATE TABLE signal_backtest_snapshots(trade_date TEXT,symbol TEXT,isin TEXT,strategy_id INTEGER,scan_hash TEXT,runner_id TEXT,strategy_run_id TEXT,stock_trades_n INTEGER,stock_win_pct REAL,stock_avg_r REAL,stock_net_pnl_inr REAL,stock_max_dd_inr REAL,stock_listing_year INTEGER,low_sample_flag INTEGER,computed_at TEXT)",args:[]});
+ await db.execute({sql:"INSERT INTO signal_backtest_snapshots VALUES('2026-12-21','ABC','INE1',1,'scan','junior-muse','r1',3,NULL,NULL,NULL,NULL,2015,1,'2026-12-21T08:52:00+05:30')",args:[]});
+ const {select}=tracked(db);
+ const a=await readBacktestView({view:'signal_backtest',trade_date:'2026-12-21'},select);
+ expect(a.status).toBe('ready');expect(a.snapshots).toHaveLength(1);expect(a.strategy_edges).toEqual([]);
+});
