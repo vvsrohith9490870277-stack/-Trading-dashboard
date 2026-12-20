@@ -22,8 +22,17 @@ bounded SELECTs per cycle:
   latest mark), skipped when a pending SELL signal for the same
   position already covers it with the exact rule.
 
-Delivery reuses i22_alert: same channels (Telegram main, Resend
-email backup, ntfy kept working), same pacing (>= 5 s between
+Quantity safety (W53 JM-1): the paper quantity is a Rs50,000-per-
+trade reference and is ALWAYS labelled '(paper Rs50k ref: N sh)';
+the actionable quantity shown is VVS's manual quantity -- exact
+from manual_trade_journal when held there, else a clearly-marked
+risk-first estimate (Rs5k ticket). When the journal has entries
+(or SELL_ALERT_JOURNAL_FILTER=on), sell alerts for symbols not
+held in the journal are suppressed; an empty/missing journal
+(paper-only phase) suppresses nothing unless forced on.
+
+Delivery reuses i22_alert: same channels (ALERT_CHANNELS=ntfy for
+ntfy-only), same pacing (>= 5 s between
 sends), same dedupe table (support_alert_deliveries, the only table
 written, via the support agent's write guard) and the same 4xx
 retry rule. Dedupe keys are per exit, so a delivered sell message
@@ -31,7 +40,9 @@ is never repeated across cycles or restarts; an exit that could
 not be sent because no channel was configured is sent once VVS
 sets the env, because no delivery row is burned while unconfigured.
 """
+import math
 import os
+import sys
 from datetime import timedelta
 
 import i22_alert
@@ -41,6 +52,11 @@ import i22_alert
 MAX_SELL_FILLS = 50
 MAX_PENDING_EXITS = 100
 MAX_PENDING_SIGNALS = 100
+# Manual sizing guidance from the ONE shared config
+# (manual_rules.json via manual_rules.py; identical on JM-2).
+from manual_rules import (MANUAL_RISK_INR, MANUAL_TICKET_INR,
+                          PAPER_TICKET_INR)
+JOURNAL_FILTER_ENV = 'SELL_ALERT_JOURNAL_FILTER'
 
 
 def _previous_day(session_day):
@@ -50,6 +66,92 @@ def _previous_day(session_day):
     except ValueError:
         return str(session_day)
     return (day - timedelta(days=1)).isoformat()
+
+
+def _norm_symbol(symbol):
+    return str(symbol or '').strip().upper().removesuffix('-EQ')
+
+
+def journal_holdings(db):
+    """(holdings, journal_has_entries) from manual_trade_journal.
+
+    holdings maps normalised symbol -> net manual qty held (>0 only
+    kept by caller checks). A missing table (journal not built yet,
+    JM-3) or any read error returns ({}, False): paper-only phase,
+    suppress nothing. Read-only, bounded aggregate.
+    """
+    try:
+        rows = db.query(
+            "SELECT symbol,"
+            "SUM(CASE WHEN upper(side)='BUY' THEN qty"
+            " WHEN upper(side)='SELL' THEN -qty ELSE 0 END) AS net,"
+            "COUNT(*) AS n FROM manual_trade_journal"
+            " GROUP BY symbol LIMIT 500", ())
+    except Exception as exc:  # journal unreadable: no suppression
+        print('position_alerts journal read failed: %s'
+              % type(exc).__name__, file=sys.stderr)
+        return {}, False
+    holdings = {}
+    has_entries = False
+    for row in rows or []:
+        symbol = _norm_symbol(row.get('symbol'))
+        try:
+            net = float(row.get('net') or 0)
+            count = int(row.get('n') or 0)
+        except (TypeError, ValueError):
+            continue
+        if not symbol or count <= 0:
+            continue
+        has_entries = True
+        holdings[symbol] = holdings.get(symbol, 0) + net
+    return holdings, has_entries
+
+
+def journal_filter_active(env=None, has_entries=False):
+    """Whether sell alerts suppress symbols not held in the journal.
+
+    SELL_ALERT_JOURNAL_FILTER=on/1 forces it, off/0 disables it;
+    unset (auto) activates once the journal has entries and stays
+    off while the journal is empty/missing (paper-only phase).
+    """
+    env = os.environ if env is None else env
+    raw = str(env.get(JOURNAL_FILTER_ENV) or '').strip().lower()
+    if raw in ('1', 'on', 'true', 'yes'):
+        return True
+    if raw in ('0', 'off', 'false', 'no'):
+        return False
+    return bool(has_entries)
+
+
+def manual_qty_text(event, holdings=None):
+    """Actionable manual quantity text for one sell event.
+
+    Exact journal qty when held; else a risk-first estimate from
+    the Rs5k ticket at the event price, clearly marked estimate.
+    """
+    holdings = holdings or {}
+    held = holdings.get(_norm_symbol(event.get('symbol')))
+    if held is not None and held > 0:
+        qty = int(held) if float(held).is_integer() else held
+        return 'manual qty: %s sh (from journal)' % qty
+    if event.get('manual_qty') is not None:
+        return 'manual qty: %s sh (from journal)' % event['manual_qty']
+    price = event.get('price')
+    if isinstance(price, (int, float)) and price > 0:
+        estimate = int(math.floor(MANUAL_TICKET_INR / float(price)))
+        if estimate <= 0:
+            return ('manual estimate 0 sh (price exceeds '
+                    '₹%gk ticket; check journal)'
+                    % (MANUAL_TICKET_INR / 1000))
+        return ('manual estimate ~%d sh (₹%gk ticket, risk-first; '
+                'check journal)' % (estimate, MANUAL_TICKET_INR / 1000))
+    qty = event.get('qty')
+    if isinstance(qty, (int, float)) and qty > 0:
+        estimate = int(math.floor(
+            qty * MANUAL_TICKET_INR / PAPER_TICKET_INR))
+        return ('manual estimate ~%d sh (₹%gk ticket, risk-first; '
+                'check journal)' % (estimate, MANUAL_TICKET_INR / 1000))
+    return 'manual qty: check journal'
 
 
 def collect_sell_events(db, namespace, session_day):
@@ -202,8 +304,14 @@ def collect_sell_events(db, namespace, session_day):
     return unique
 
 
-def build_sell_message(events, session_day):
-    """One aggregated consider-selling message naming stock/rule/price."""
+def build_sell_message(events, session_day, holdings=None):
+    """One aggregated consider-selling message (W53 JM-1 qty-safe).
+
+    Paper qty is always labelled '(paper ₹50k ref: N sh)' -- never
+    a bare qty VVS could mistake for his manual holding -- and the
+    manual qty (journal exact, or marked risk-first estimate) is
+    the actionable number.
+    """
     lines = ['Signal Atlas %s: consider selling (%d paper exit%s)'
              % (session_day, len(events),
                 '' if len(events) == 1 else 's')]
@@ -212,11 +320,12 @@ def build_sell_message(events, session_day):
         price_text = ('%.2f' % price) if isinstance(
             price, (int, float)) else 'price n/a'
         qty = event.get('qty')
-        qty_text = (' qty %s' % qty) if qty else ''
+        paper_text = (' (paper ₹50k ref: %s sh)' % qty) if qty else ''
         strategy = event.get('strategy')
         strategy_text = (' S%s' % strategy) if strategy else ''
-        lines.append('- %s%s%s rule %s at %s'
-                     % (event['symbol'], strategy_text, qty_text,
+        lines.append('- %s%s%s %s rule %s at %s'
+                     % (event['symbol'], strategy_text, paper_text,
+                        manual_qty_text(event, holdings),
                         event['rule'], price_text))
     lines.append('Paper book only; no order placed. '
                  'You decide and trade by hand.')
@@ -225,7 +334,8 @@ def build_sell_message(events, session_day):
 
 def deliver_sell_alerts(db, namespace, session_day, env=None,
                         transport=None, now=None, sleep_fn=None,
-                        clock_fn=None):
+                        clock_fn=None, holdings=None,
+                        journal_filter=None):
     """Send one aggregated sell message for exits not yet messaged.
 
     Returns one result dict per sell event found (delivered /
@@ -241,11 +351,36 @@ def deliver_sell_alerts(db, namespace, session_day, env=None,
     events = collect_sell_events(db, namespace, session_day)
     if not events:
         return []
+    # W53 JM-1 journal suppression hook: holdings may be injected
+    # (tests / JM-3); otherwise read manual_trade_journal if it
+    # exists. Suppressed events burn no delivery row, so logging
+    # the journal entry later the same day can still alert.
+    if holdings is None:
+        holdings, has_entries = journal_holdings(db)
+    else:
+        holdings = {_norm_symbol(k): v for k, v in holdings.items()}
+        has_entries = bool(holdings)
+    if journal_filter is None:
+        journal_filter = journal_filter_active(env, has_entries)
+    suppressed = set()
+    if journal_filter:
+        for event in events:
+            held = holdings.get(_norm_symbol(event['symbol']))
+            if held is None or held <= 0:
+                suppressed.add(id(event))
+    for event in events:
+        held = holdings.get(_norm_symbol(event['symbol']))
+        if held is not None and held > 0:
+            event['manual_qty'] = (
+                int(held) if float(held).is_integer() else held)
     configured = i22_alert.configured_channels(env)
     primary = configured[0][0] if configured else None
     classified = []
     for event in events:
         key = event['dedupe_key']
+        if id(event) in suppressed:
+            classified.append((event, 'suppressed_not_held'))
+            continue
         if not configured:
             classified.append((event, 'unconfigured'))
             continue
@@ -264,12 +399,15 @@ def deliver_sell_alerts(db, namespace, session_day, env=None,
     due = [event for event, status in classified if status == 'due']
     sent = {}
     if due:
-        message = build_sell_message(due, session_day)
+        message = build_sell_message(due, session_day,
+                                     holdings=holdings)
         for event, result in zip(
                 due, i22_alert.send_aggregated_items(
                     db, namespace, due, message, env=env,
                     transport=transport, now=now,
-                    sleep_fn=sleep_fn, clock_fn=clock_fn)):
+                    sleep_fn=sleep_fn, clock_fn=clock_fn,
+                    priority='high',
+                    title='Signal Atlas sell alert')):
             sent[id(event)] = result
     results = []
     for event, status in classified:
@@ -277,7 +415,8 @@ def deliver_sell_alerts(db, namespace, session_day, env=None,
                 'symbol': event['symbol'], 'rule': event['rule'],
                 'dedupe_key': event['dedupe_key'],
                 'channel': primary, 'delivered_at': None,
-                'delivered': False, 'reminder': False}
+                'delivered': False, 'reminder': False,
+                'manual_qty': event.get('manual_qty')}
         if status != 'due':
             results.append({**base, 'status': status})
         else:

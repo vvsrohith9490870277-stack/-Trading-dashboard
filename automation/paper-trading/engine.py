@@ -1754,7 +1754,7 @@ def _worker_exit_code(out):
  """Exit code for the `worker` command (2 on paused_auth, else 0)."""
  if isinstance(out,dict) and out.get('status')=='paused_auth':return WORKER_PAUSED_AUTH_EXIT_CODE
  return 0
-READ_ONLY_COMMANDS = ('trades-today', 'status', 'positions', 'pnl', 'charges', 'finance', 'overlap', 'funnel', 'signal-digest')
+READ_ONLY_COMMANDS = ('trades-today', 'status', 'positions', 'pnl', 'charges', 'finance', 'overlap', 'funnel', 'signal-digest', 'evening-digest')
 
 def _ensure_session(e,db):
  """Arm the guardian and (re)start the session daemon, so any supervision call also restores self-recovery."""
@@ -1884,7 +1884,7 @@ def adaptive_eod_cli(session_day=None):
 
 def main():
  parser=argparse.ArgumentParser(description='Paper-only Fyers-data/Turso-ledger engine; never broker orders.')
- parser.add_argument('command',choices=['init','probe','bootstrap','scan','scan-finalise','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention','db-sync','signal-digest']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--send-digest',action='store_true',help='signal-digest only: actually send the morning picks digest (default is dry-run; the schedule never passes this)');parser.add_argument('--live',action='store_true',help='db-sync only: actually write to the sync target DB (default is dry-run)');parser.add_argument('--window-days',type=int,default=3,help='db-sync only: how many days back to copy (1-7, default 3)');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
+ parser.add_argument('command',choices=['init','probe','bootstrap','scan','scan-finalise','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention','db-sync','signal-digest','evening-digest']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--send-digest',action='store_true',help='signal-digest/evening-digest only: actually send the digest (default dry-run; SIGNAL_DIGEST_SEND=1 also enables; the schedule passes neither)');parser.add_argument('--live',action='store_true',help='db-sync only: actually write to the sync target DB (default is dry-run)');parser.add_argument('--window-days',type=int,default=3,help='db-sync only: how many days back to copy (1-7, default 3)');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
  if not 1<=args.max_history_requests<=1100 or not 1<=args.max_history_seconds<=1080:parser.error('historical repair budget outside safe bounds')
  # retention --dry-run only reads, so the runner guard treats it as read-only.
  # db-sync is the same: a dry run only reads the source, so the guard
@@ -1973,11 +1973,17 @@ def main():
     elif args.command=='charges':out=db.query('SELECT fill_id,day,strategy,symbol,side,policy_version,components_json,total_paise FROM paper_fill_costs WHERE namespace=? ORDER BY fill_id',(NS,))
     elif args.command=='overlap':out=au.overlap(e,db)
     elif args.command=='funnel':out=au.funnel(e,db)
-    elif args.command=='signal-digest':
-     # WP-4 morning picks digest, dry-run unless --send-digest is
-     # passed explicitly (the 09:15 schedule job never passes it).
+    elif args.command in ('signal-digest','evening-digest'):
+     # WP-4/W53 JM-1 digests: dry-run unless --send-digest is passed
+     # or SIGNAL_DIGEST_SEND=1 (VVS flips it on Render; the 09:15 /
+     # 18:15 schedule jobs pass neither, so default is no send).
      import signal_digest as _sd
-     out=_sd.run_digest_job(db.query,NS,now=now(),send=bool(args.send_digest),sender=_sd.i22_sender(db,NS) if args.send_digest else None)
+     _send=bool(args.send_digest) or _sd.digest_send_enabled()
+     _sender=_sd.i22_sender(db,NS) if _send else None
+     if args.command=='evening-digest':
+      out=_sd.run_evening_digest_job(db.query,NS,now=now(),send=_send,sender=_sender)
+     else:
+      out=_sd.run_digest_job(db.query,NS,now=now(),send=_send,sender=_sender)
     else:raise ValueError('unknown_read_only_command')
     print(js(out))
   except Exception as ex:

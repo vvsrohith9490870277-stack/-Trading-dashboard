@@ -1,0 +1,11 @@
+{
+  "_source": "W53 brief, VVS locked manual-execution rules. Single shared config for JM-1 (Python digest/alerts) and JM-2 (Action Sheet UI); both branches carry this identical file so the merge is clean. paper_ticket_inr mirrors the frozen capital policy per-trade paper notional (capital_policy.json, read-only reference).",
+  "gap_skip_pct": 1.5,
+  "gtt_limit_factor": 0.995,
+  "risk_per_trade_inr": 200,
+  "ticket_min_inr": 3000,
+  "ticket_max_inr": 5000,
+  "sleeve_inr": 15000,
+  "max_slots": 3,
+  "paper_ticket_inr": 50000
+}
