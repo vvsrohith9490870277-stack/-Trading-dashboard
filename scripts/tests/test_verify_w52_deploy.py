@@ -163,6 +163,50 @@ def make_local_root(root, *, freeze_ok=True, coverage="2027-12-31",
     return str(root)
 
 
+class SplitUrlTests(unittest.TestCase):
+    def test_render_and_vercel_urls_hit_their_own_hosts(self):
+        transport = FakeTransport(good_payloads())
+        report = verifier.verify_http(
+            transport=transport,
+            render_url="https://render.invalid",
+            vercel_url="https://vercel.invalid")
+        self.assertTrue(report["ok"], report)
+        urls = [u for _, u in transport.calls]
+        self.assertIn("https://render.invalid/health", urls)
+        self.assertTrue(all(u.startswith("https://vercel.invalid/api/dashboard")
+                            for u in urls if "/api/dashboard" in u))
+        self.assertFalse(any(u.startswith("https://render.invalid/api")
+                             for u in urls))
+        self.assertEqual({m for m, _ in transport.calls}, {"GET"})
+
+    def test_vercel_url_alone_skips_health(self):
+        transport = FakeTransport(good_payloads())
+        report = verifier.verify_http(
+            transport=transport, vercel_url="https://vercel.invalid")
+        self.assertTrue(report["ok"], report)
+        self.assertNotIn("health", statuses(report))
+        self.assertEqual(len(report["checks"]), 6)
+        self.assertFalse(any(u.endswith("/health")
+                             for _, u in transport.calls))
+
+    def test_render_url_alone_skips_dashboard(self):
+        transport = FakeTransport(good_payloads())
+        report = verifier.verify_http(
+            transport=transport, render_url="https://render.invalid")
+        self.assertTrue(report["ok"], report)
+        self.assertEqual([c["name"] for c in report["checks"]], ["health"])
+        self.assertFalse(any("/api/dashboard" in u
+                             for _, u in transport.calls))
+
+    def test_legacy_base_url_still_works(self):
+        transport = FakeTransport(good_payloads())
+        report = verifier.verify_http("https://example.invalid", transport)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(len(report["checks"]), 7)
+        self.assertTrue(all(u.startswith("https://example.invalid/")
+                            for _, u in transport.calls))
+
+
 class LocalCheckTests(unittest.TestCase):
     def test_check_local_pass(self):
         with tempfile.TemporaryDirectory() as tmp:

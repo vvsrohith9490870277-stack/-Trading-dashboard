@@ -34,6 +34,7 @@ import render_fyers_auth as rfa
 import render_full_schedule as rfs
 import render_keepalive as rk
 import manual_trigger as mt
+import job_telemetry as jt
 import runtime_mode as rm
 import support_monitor as sm
 import support_agent_render as sar
@@ -268,6 +269,33 @@ def run_job_streaming(cmd, env, timeout=1800, rss_cap_mb=None):
         out['rss_cap_mb'] = rss_cap_mb
     return out
 
+
+
+def _record_job_telemetry(store, namespace, job, day, result):
+    """Persist N2 telemetry (peak_rss_mb + child rows_read) on the
+    render_job_runs row, best-effort: any telemetry error is
+    swallowed so it can never fail or mask the job itself.
+    rows_read comes from the child's stderr telemetry line first;
+    a real 0 there is preserved (is None check, never falsy or),
+    stdout is only the fallback when stderr carries none."""
+    try:
+        if not isinstance(result, dict):
+            return
+        rows_read = jt.extract_child_rows_read(
+            result.get('stderr_tail'))
+        if rows_read is None:
+            rows_read = jt.extract_child_rows_read(
+                result.get('stdout_tail'))
+        peak = result.get('peak_rss_mb')
+        if isinstance(peak, bool) or not isinstance(peak, (int, float)):
+            peak = None
+        else:
+            peak = round(float(peak), 1)
+        jt.record_job_telemetry(
+            store, namespace, job, day,
+            peak_rss_mb=peak, rows_read=rows_read)
+    except Exception:
+        pass
 
 class Worker:
     """The engine worker subprocess, with crash backoff and a memory guard."""
@@ -745,6 +773,7 @@ class Supervisor:
         if not started:
             self._job_state_cache = None
             return
+        result = None
         try:
             result = rj.run_job(self.store, self.namespace, job['name'],
                                 day, self.owner_id, self._job_runner(job))
@@ -812,6 +841,8 @@ class Supervisor:
                 status, error)
         except Exception:
             pass
+        _record_job_telemetry(self.store, self.namespace,
+                              job['name'], day, result)
         # Turso read budget: the job tables just changed; the next
         # tick re-reads them instead of using the cached job state.
         self._job_state_cache = None

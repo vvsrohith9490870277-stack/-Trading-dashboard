@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """N4: one-go W51+W52 post-deploy smoke verifier (read-only, GET-only).
 
-HTTP mode (``--base-url URL``) checks, with GET requests only (never
+HTTP mode (``--render-url`` / ``--vercel-url``, or legacy
+``--base-url URL`` for both) checks, with GET requests only (never
 POST/PUT/DELETE, never any Turso write):
 
 * ``/health`` reachable (HTTP 200).
@@ -71,16 +72,26 @@ def _get(transport, url):
         return status, None, "body is not JSON"
 
 
-def verify_http(base_url: str, transport=None) -> dict:
+def verify_http(base_url=None, transport=None, render_url=None,
+                vercel_url=None) -> dict:
+    """GET-only HTTP checks. --render-url serves /health,
+    --vercel-url serves /api/dashboard; legacy base_url fills
+    whichever side is not given explicitly. Only-render runs
+    just /health; only-vercel runs just the dashboard checks."""
     transport = transport or _default_transport
-    base = base_url.rstrip("/")
-    api = base + "/api/dashboard"
+    render = (render_url or base_url or "").rstrip("/")
+    vercel = (vercel_url or base_url or "").rstrip("/")
+    api = vercel + "/api/dashboard"
     checks = []
 
-    status, body, err = _get(transport, base + "/health")
-    ok = status == 200 and not (
-        isinstance(body, dict) and body.get("ok") is False)
-    checks.append(_check("health", ok, err or f"HTTP {status}"))
+    if render:
+        status, body, err = _get(transport, render + "/health")
+        ok = status == 200 and not (
+            isinstance(body, dict) and body.get("ok") is False)
+        checks.append(_check("health", ok, err or f"HTTP {status}"))
+    if not vercel:
+        return {"ok": all(c["status"] != "FAIL" for c in checks),
+                "checks": checks}
 
     status, body, err = _get(transport, api + "?view=overview&book=paper_v2")
     strategies = None
@@ -218,18 +229,26 @@ def check_local(root: str = ".") -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--base-url", help="deployed base URL (GET checks)")
+    parser.add_argument("--base-url",
+                        help="legacy single-host base URL (both checks)")
+    parser.add_argument("--render-url",
+                        help="Render base URL (/health check)")
+    parser.add_argument("--vercel-url",
+                        help="Vercel base URL (/api/dashboard checks)")
     parser.add_argument("--check-local", action="store_true")
     parser.add_argument("--root", default=".")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    if not args.base_url and not args.check_local:
-        parser.error("give --base-url and/or --check-local")
+    if not (args.base_url or args.render_url or args.vercel_url) \
+            and not args.check_local:
+        parser.error("give --render-url/--vercel-url/--base-url "
+                     "and/or --check-local")
     checks = []
     if args.check_local:
         checks += check_local(args.root)["checks"]
-    if args.base_url:
-        checks += verify_http(args.base_url)["checks"]
+    if args.base_url or args.render_url or args.vercel_url:
+        checks += verify_http(args.base_url, render_url=args.render_url,
+                              vercel_url=args.vercel_url)["checks"]
     report = {"ok": all(c["status"] != "FAIL" for c in checks),
               "checks": checks}
     if args.json:

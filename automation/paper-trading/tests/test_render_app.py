@@ -1035,6 +1035,91 @@ class JobGuardTests(unittest.TestCase):
         finally:
             store.close()
 
+    def _run_telemetry_job(self, store, stdout_tail, stderr_tail,
+                           peak_rss_mb=123.4):
+        # Drive the real _run_job_sync path with a fake child result:
+        # render_job_runs must persist peak_rss_mb + child rows_read.
+        import render_app as ra
+        from datetime import datetime as _dt
+        from zoneinfo import ZoneInfo as _ZI
+        sup = ra.Supervisor.__new__(ra.Supervisor)
+        sup.store = store
+        sup.namespace = 'paper_v2'
+        sup.mode = 'live'
+        sup.owner_id = 'test'
+        orig = ra.run_job_streaming
+        ra.run_job_streaming = lambda cmd, env, timeout=1800, \
+            rss_cap_mb=None: {'exit_code': 0,
+                              'stdout_tail': stdout_tail,
+                              'stderr_tail': stderr_tail,
+                              'peak_rss_mb': peak_rss_mb}
+        try:
+            sup._run_job_sync(
+                {'name': 'revalue', 'command': 'revalue'},
+                now=_dt(2026, 12, 19, 16, 0,
+                        tzinfo=_ZI('Asia/Kolkata')))
+        finally:
+            ra.run_job_streaming = orig
+        try:
+            rows = store.execute(
+                'SELECT status, peak_rss_mb, rows_read'
+                ' FROM render_job_runs'
+                " WHERE namespace='paper_v2' AND job='revalue'"
+                " AND trade_date='2026-12-19'")
+        except Exception:
+            # Telemetry failed before adding its columns: the job
+            # row itself must still be there and ok.
+            rows = store.execute(
+                'SELECT status, NULL AS peak_rss_mb,'
+                ' NULL AS rows_read FROM render_job_runs'
+                " WHERE namespace='paper_v2' AND job='revalue'"
+                " AND trade_date='2026-12-19'")
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def test_job_telemetry_rows_read_zero_from_stderr_preserved(self):
+        store = self._store()
+        try:
+            row = self._run_telemetry_job(
+                store, '{"rows_read": 99}\n', '{"rows_read": 0}\n')
+            self.assertEqual(row['status'], 'ok')
+            self.assertEqual(row['rows_read'], 0)
+        finally:
+            store.close()
+
+    def test_job_telemetry_rows_read_falls_back_to_stdout(self):
+        store = self._store()
+        try:
+            row = self._run_telemetry_job(
+                store, '{"rows_read": 42}\n', 'no telemetry here\n')
+            self.assertEqual(row['rows_read'], 42)
+        finally:
+            store.close()
+
+    def test_job_telemetry_peak_rss_recorded(self):
+        store = self._store()
+        try:
+            row = self._run_telemetry_job(
+                store, '', '{"rows_read": 7}\n', peak_rss_mb=210.5)
+            self.assertEqual(row['peak_rss_mb'], 210.5)
+            self.assertEqual(row['rows_read'], 7)
+        finally:
+            store.close()
+
+    def test_job_telemetry_failure_does_not_break_job(self):
+        import job_telemetry as jt
+        store = self._store()
+        orig = jt.record_job_telemetry
+        jt.record_job_telemetry = lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError('telemetry boom'))
+        try:
+            row = self._run_telemetry_job(
+                store, '', '{"rows_read": 7}\n')
+            self.assertEqual(row['status'], 'ok')
+        finally:
+            jt.record_job_telemetry = orig
+            store.close()
+
     def test_job_runner_applies_per_job_limits(self):
         # _job_runner passes a job's own timeout_s / rss_cap_mb through
         # to run_job_streaming (adaptive_eod only); a job without them
