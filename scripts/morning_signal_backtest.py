@@ -5,7 +5,9 @@ Primary (Junior Muse, 08:52 IST) runs without flags and publishes
 per-signal stock backtest snapshots to DB2.  Failover (Grok Bot,
 09:02 IST) runs the identical code with --if-missing: if Primary
 already published this scan it logs already_published_by=<runner>
-and exits 0 without touching local SQLite or re-writing DB2.
+and exits 0 without touching local SQLite or re-writing DB2 --
+including --publish-lab, which is skipped too (zero DB2 writes)
+unless --force-lab is passed explicitly.
 --only-new-symbols after the 09:10 scan_finalise processes only
 candidates not yet snapshotted for the trade date.
 
@@ -14,7 +16,8 @@ bounded snapshot existence checks.  Historical bars come from the
 local warehouse only (0 Turso bar reads).  Per-stock stats use the
 real frozen S1-S7 entry/exit conditions (read-only
 strategy_indicators), signal exits at next session open, no
-stop/target overlay.  Optional --publish-lab also publishes the
+stop/target overlay (S7 also carries its frozen 10% trailing
+stop).  Optional --publish-lab also publishes the
 Backtest Lab summary runs (strategies 1..7) to the same store.
 
 Exit codes: 0 published / already published / nothing new,
@@ -178,7 +181,8 @@ def run_morning(store, conn, trade_date, runner_id, computed_at,
                 if_missing=False, only_new_symbols=False,
                 namespace=DEFAULT_NAMESPACE, db_url=None,
                 config=DEFAULT_CONFIG, log=print,
-                publish_lab_flag=False, brokers=('groww',)):
+                publish_lab_flag=False, brokers=('groww',),
+                force_lab=False):
     """Core runner.  Returns a result dict; raises on conflict /
     missing data so the CLI can map exit codes."""
     assert_db_url_allowed(db_url)
@@ -204,9 +208,19 @@ def run_morning(store, conn, trade_date, runner_id, computed_at,
             (trade_date, scan))
         if existing:
             log('already_published_by=%s' % existing[0]['runner_id'])
-            return _lab({'status': 'already_published',
-                    'published_by': existing[0]['runner_id'],
-                    'scan_hash': scan, 'rows_written': 0})
+            result = {'status': 'already_published',
+                      'published_by': existing[0]['runner_id'],
+                      'scan_hash': scan, 'rows_written': 0}
+            # Failover no-write guard (W55): Primary already did
+            # the work, so --publish-lab must not re-write DB2.
+            # Only an explicit --force-lab overrides this.
+            if force_lab:
+                return _lab(result)
+            if publish_lab_flag:
+                log('publish_lab skipped: already published '
+                    '(pass --force-lab to override)')
+                result['lab_runs'] = []
+            return result
     if only_new_symbols:
         existing_rows = store.query(
             'SELECT symbol, strategy_id FROM '
@@ -261,6 +275,11 @@ def main(argv=None, store=None, conn=None, log=print, now=None):
                         choices=list(BROKER_KEYS))
     parser.add_argument('--all-brokers', action='store_true',
                         help='with --publish-lab: all 6 brokers')
+    parser.add_argument('--force-lab', action='store_true',
+                        help='with --if-missing --publish-lab: '
+                             'publish lab runs even if Primary '
+                             'already published (default: zero '
+                             'DB2 writes on failover)')
     args = parser.parse_args(argv)
 
     now = now or datetime.now(IST)
@@ -287,7 +306,7 @@ def main(argv=None, store=None, conn=None, log=print, now=None):
                     only_new_symbols=args.only_new_symbols,
                     namespace=namespace, db_url=db_url, log=log,
                     publish_lab_flag=args.publish_lab,
-                    brokers=brokers)
+                    brokers=brokers, force_lab=args.force_lab)
         return 0
     except SummaryHashConflict as exc:
         log('conflict: %s' % exc)

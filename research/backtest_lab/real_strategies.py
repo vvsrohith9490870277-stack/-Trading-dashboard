@@ -4,14 +4,17 @@ Entry/exit conditions are computed read-only: S2-S7 call the frozen
 ``strategy_indicators`` functions (never edited), S1 uses the exact
 formula in engine.py indicator() (close > prior 20-session high,
 exit close < prior 10-session low).  Exits are the frozen
-exit_condition only: the strategy exposes ``exit_dates_by_isin``
-and the engine fills at the next tradable session's open
-('signal_exit'); stop/target are None (no overlay exits, sizing
-uses nominal config.stop_pct risk distance only).  Prefilter,
+exit_condition, plus for S7 its frozen 10% trailing stop
+(read-only fraction, validated against the frozen rule text):
+whichever triggers first exits, trail_gap before a queued SMA50
+signal_exit at the same open, then trail_touch.  S1-S6 keep pure
+next-session-open 'signal_exit'; stop/target are None for all
+(no overlay exits).  Prefilter,
 sleeve caps, pauses and live fill
 rules are NOT reproduced here -- this is a per-strategy research
 backtest, disclosed as such in run notes.
 """
+import json
 import sys
 from pathlib import Path
 
@@ -20,6 +23,32 @@ from .engine import SignalIntent
 
 _PAPER = Path(__file__).resolve().parents[2] / 'automation' \
     / 'paper-trading'
+
+
+def s7_trailing_stop_pct():
+    """Frozen S7 trailing distance as a fraction (0.10).
+
+    Read-only: the fraction comes from config.json
+    ``strategy_07_trail_fraction`` and is validated against the
+    frozen strategy_rules.json trailing_update text, exactly as
+    the live engine refuses to start on disagreement.  Fail
+    closed on any mismatch -- never silently default.
+    """
+    config = json.loads((_PAPER / 'config.json').read_text())
+    rules = json.loads(
+        (_PAPER / 'strategy_rules.json').read_text())
+    fraction = config.get('strategy_07_trail_fraction')
+    if fraction is None or not 0.0 < float(fraction) < 1.0:
+        raise ValueError(
+            'strategy_07_trail_fraction missing/invalid: %r'
+            % (fraction,))
+    fraction = float(fraction)
+    token = ('%g' % fraction).lstrip('0') + '*H'
+    if token not in rules['7']['trailing_update']:
+        raise ValueError(
+            'strategy_07_trail_fraction %r disagrees with frozen '
+            'S7 trailing_update' % (fraction,))
+    return 1.0 - fraction
 
 
 def _conditions(strategy_id, bars):
@@ -56,6 +85,8 @@ def real_strategy(strategy_id, bars_by_isin, config=DEFAULT_CONFIG):
     callable only emits an intent on a signal date (no look-ahead:
     conditions at t use bars <= t, fill is t+1 open in the engine).
     """
+    trailing_pct = (s7_trailing_stop_pct()
+                    if int(strategy_id) == 7 else None)
     signals = {}
     exit_dates = {}
     for isin, bars in bars_by_isin.items():
@@ -81,7 +112,8 @@ def real_strategy(strategy_id, bars_by_isin, config=DEFAULT_CONFIG):
                 continue
             intents.append(SignalIntent(
                 isin=isin, trigger_adj=trigger,
-                stop_adj=None, target_adj=None))
+                stop_adj=None, target_adj=None,
+                trailing_stop_pct=trailing_pct))
         return intents
     strategy.exit_dates_by_isin = exit_dates
     return strategy

@@ -35,17 +35,21 @@ python3 scripts/run_backtest_lab.py --strategy all --all-brokers \
 ## Morning Primary / Failover
 
 ```bash
-# Primary 08:52 IST (snapshot-only, fast, unchanged default)
-python3 scripts/morning_signal_backtest.py --runner-id junior-muse
-
-# Failover 09:02 IST
-python3 scripts/morning_signal_backtest.py --runner-id grok --if-missing
-
-# With Backtest Lab summary publishing (strategies 1..7)
+# Primary 08:52 IST — snapshots + Backtest Lab summaries 1..7
 python3 scripts/morning_signal_backtest.py --runner-id junior-muse \
     --publish-lab --broker groww
+# (all 6 brokers instead: --publish-lab --all-brokers)
+# Snapshot-only fast run (no lab publish) is still the bare default:
+#   python3 scripts/morning_signal_backtest.py --runner-id junior-muse
+
+# Failover 09:02 IST — zero DB2 writes if Primary already published
+# (--publish-lab skipped too; explicit --force-lab overrides)
+python3 scripts/morning_signal_backtest.py --runner-id grok \
+    --if-missing --publish-lab --broker groww
+
+# 09:11 IST delta after scan_finalise
 python3 scripts/morning_signal_backtest.py --runner-id junior-muse \
-    --publish-lab --all-brokers
+    --only-new-symbols
 ```
 
 Never point any command at the archive DB (`paper_v1` /

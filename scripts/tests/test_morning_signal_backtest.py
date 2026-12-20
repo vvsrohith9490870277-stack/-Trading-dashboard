@@ -197,6 +197,36 @@ class MorningRunnerTests(unittest.TestCase):
             'SELECT COUNT(*) AS n FROM backtest_windows')[0]['n']
         self.assertEqual(windows, 7 * 6)
 
+    def test_failover_publish_lab_zero_writes_when_primary_ran(self):
+        # W55 guard: --if-missing --publish-lab after Primary must
+        # perform zero DB2 writes (lab publish skipped too).
+        store = make_store()
+        self.assertEqual(
+            self.run_main(store, '--runner-id', 'junior-muse'), 0)
+        changes = store.conn.total_changes
+        self.logs.clear()
+        code = self.run_main(store, '--runner-id', 'grok',
+                             '--if-missing', '--publish-lab',
+                             '--all-brokers')
+        self.assertEqual(code, 0)
+        self.assertIn('already_published_by=junior-muse', self.logs)
+        self.assertEqual(store.conn.total_changes, changes)
+        self.assertEqual(
+            store.query('SELECT COUNT(*) AS n FROM backtest_runs')
+            [0]['n'], 0)
+        self.assertEqual(len(self.snapshots(store)), 1)
+
+    def test_failover_force_lab_overrides_guard(self):
+        store = make_store()
+        self.assertEqual(
+            self.run_main(store, '--runner-id', 'junior-muse'), 0)
+        code = self.run_main(store, '--runner-id', 'grok',
+                             '--if-missing', '--publish-lab',
+                             '--force-lab')
+        self.assertEqual(code, 0)
+        runs = store.query('SELECT COUNT(*) AS n FROM backtest_runs')
+        self.assertEqual(runs[0]['n'], 7)
+
     def test_normalize_symbol(self):
         self.assertEqual(runner.normalize_symbol('RELIANCE-EQ'),
                          'RELIANCE')

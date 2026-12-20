@@ -11,7 +11,16 @@ Rules (stricter than TradingView where stated):
    deferrals are counted.  A delisted holding carries at most
    config.max_carry_sessions, then force-exits at last close plus
    config.delisting_haircut, counted in the result.
-5. Deterministic: sorted ISIN tie-breaks everywhere, no randomness,
+5. Optional trailing stop (frozen S7): high-water H starts at the
+   entry fill, active stop = (1 - trailing_stop_pct) * H from the
+   entry session; H updates only after a completed close
+   (H = max(H, close), no intraday/high update, no retroactive
+   current-close stop).  Priority at the open: trail_gap
+   (open <= prior active stop, fill at open) before a queued
+   signal_exit, then trail_touch (low <= active stop, fill at
+   stop).  H/stop are tracked in adjusted terms so a split
+   mid-holding cannot false-trigger; fills convert to raw.
+6. Deterministic: sorted ISIN tie-breaks everywhere, no randomness,
    canonical summary hash (metrics.canonical_hash).
 
 Stop/target/trigger in a SignalIntent are in *adjusted* price terms
@@ -66,6 +75,8 @@ class SignalIntent:
     # labelled research strategies.
     stop_adj: float = None
     target_adj: float = None
+    # e.g. 0.10 = exit 10% below the close high-water mark (S7).
+    trailing_stop_pct: float = None
     risk_inr: float = None
     qty: int = None
     max_hold_sessions: int = None
@@ -110,6 +121,9 @@ class _Position:
     last_raw_close: float
     sessions_without_bar: int = 0
     pending_signal_exit: bool = False
+    trailing_stop_pct: float = None
+    high_water_adj: float = None
+    trail_stop_adj: float = None
 
 
 @dataclass
@@ -306,6 +320,14 @@ def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
                 counters['exit_deferrals'] += 1
                 trade.deferrals += 1
                 continue
+            if pos.trail_stop_adj is not None \
+                    and bar.adj_open <= pos.trail_stop_adj:
+                # Frozen priority: trail_gap at the open beats a
+                # queued signal (SMA50) exit at the same open.
+                close_position(pos, day,
+                               bar.raw_open * (1.0 - slip),
+                               'trail_gap')
+                continue
             if pos.pending_signal_exit:
                 close_position(pos, day,
                                bar.raw_open * (1.0 - slip),
@@ -324,6 +346,12 @@ def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
                 close_position(pos, day, stop * (1.0 - slip), 'stop')
             elif stop is not None and bar.raw_low <= stop:
                 close_position(pos, day, stop * (1.0 - slip), 'stop')
+            elif pos.trail_stop_adj is not None \
+                    and bar.adj_low <= pos.trail_stop_adj:
+                close_position(
+                    pos, day,
+                    pos.trail_stop_adj / bar.factor * (1.0 - slip),
+                    'trail_touch')
             elif target is not None and bar.raw_high >= target:
                 close_position(pos, day, target * (1.0 - slip),
                                'target')
@@ -365,10 +393,15 @@ def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
                     (target_raw is not None and target_raw <= entry):
                 counters['skipped_qty'] += 1
                 continue
-            # Nominal risk distance for sizing / R-multiple only when
-            # there is no stop exit (never activates a stop).
-            risk_per_share = (entry - stop_raw if stop_raw is not None
-                              else entry * config.stop_pct)
+            # Risk distance for sizing / R-multiple: explicit stop,
+            # else the trailing stop's initial distance, else the
+            # nominal config distance (never activates a stop).
+            if stop_raw is not None:
+                risk_per_share = entry - stop_raw
+            elif intent.trailing_stop_pct is not None:
+                risk_per_share = entry * intent.trailing_stop_pct
+            else:
+                risk_per_share = entry * config.stop_pct
             if intent.qty is not None:
                 qty = intent.qty
             else:
@@ -393,12 +426,20 @@ def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
                 bars_held=1, deferrals=pend.deferrals,
                 mae_pct=min(0.0, bar.raw_low / entry - 1.0),
                 mfe_pct=max(0.0, bar.raw_high / entry - 1.0))
+            high_water_adj = (entry * factor
+                              if intent.trailing_stop_pct is not None
+                              else None)
             positions[intent.isin] = _Position(
                 trade=trade, stop_raw=stop_raw, target_raw=target_raw,
                 initial_risk_per_share=risk_per_share,
                 entry_charges=charges,
                 max_hold_sessions=intent.max_hold_sessions,
-                last_bar_date=day, last_raw_close=bar.raw_close)
+                last_bar_date=day, last_raw_close=bar.raw_close,
+                trailing_stop_pct=intent.trailing_stop_pct,
+                high_water_adj=high_water_adj,
+                trail_stop_adj=(
+                    (1.0 - intent.trailing_stop_pct) * high_water_adj
+                    if high_water_adj is not None else None))
             counters['entries'] += 1
             # Entry-bar stop/target check (pessimistic, as TV does):
             # the fill was at the open, the rest of the bar is live.
@@ -409,6 +450,13 @@ def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
                 close_position(pos, day, stop_raw * (1.0 - slip), 'stop')
             elif stop_raw is not None and bar.raw_low <= stop_raw:
                 close_position(pos, day, stop_raw * (1.0 - slip), 'stop')
+            elif pos.trail_stop_adj is not None \
+                    and bar.adj_low <= pos.trail_stop_adj:
+                # Entry-day stop is active immediately (frozen S7).
+                close_position(
+                    pos, day,
+                    pos.trail_stop_adj / factor * (1.0 - slip),
+                    'trail_touch')
             elif target_raw is not None and bar.raw_high >= target_raw:
                 close_position(pos, day, target_raw * (1.0 - slip),
                                'target')
@@ -426,6 +474,21 @@ def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
             intra_eq += pos.trade.qty * intra
         equity.append((day, close_eq, intra_eq))
         daily_exposure.append((day, 1 if positions else 0))
+
+        # 3a. Trailing high-water updates after the completed
+        # close only; the new stop applies from the next session
+        # (no intraday/high update, no retroactive stop today).
+        for isin, pos in positions.items():
+            if pos.trailing_stop_pct is None:
+                continue
+            bar = bar_on.get((isin, day))
+            if bar is None or bar.quarantined or bar.volume <= 0 \
+                    or bar.adj_close <= 0:
+                continue
+            if bar.adj_close > pos.high_water_adj:
+                pos.high_water_adj = bar.adj_close
+                pos.trail_stop_adj = (1.0 - pos.trailing_stop_pct) \
+                    * pos.high_water_adj
 
         # 3b. Exit conditions at today's close -> fill next open.
         if exit_signal_fn is not None and positions:
@@ -452,6 +515,12 @@ def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
                 raise ValueError(
                     'bad intent for %s: need stop < trigger < target'
                     % intent.isin)
+            if intent.trailing_stop_pct is not None and not (
+                    0.0 < intent.trailing_stop_pct < 1.0):
+                raise ValueError(
+                    'bad intent for %s: trailing_stop_pct must be '
+                    'in (0, 1), got %r'
+                    % (intent.isin, intent.trailing_stop_pct))
             pending.append(_Pending(intent=intent, signal_date=day))
             busy.add(intent.isin)
             counters['signals'] += 1
