@@ -4,6 +4,8 @@ import {useDashboard} from './data';
 import {fmt,inr} from './format';
 import {Blank,Callout,Loading,Section,Tabs} from './ui';
 import BacktestOverviewSvg from './BacktestOverviewSvg';
+import BacktestPerformanceTab from './BacktestPerformanceTab';
+import BacktestTradesLocalViewer from './BacktestTradesLocalViewer';
 
 export function HonestyStrip({run}){
  if(!run)return null;
@@ -11,7 +13,7 @@ export function HonestyStrip({run}){
   <span>PIT confidence: {run.pit_confidence_note??'not recorded'} · Capital {inr(run.initial_capital,0)} · Charges model {run.charges_model??'—'} · Slippage {fmt(run.slippage_bps,0)} bps · Fill rule: next-session open · Snapshot {run.data_snapshot_date??'—'} · Universe {run.universe??'—'}.</span>
  </Callout>;
 }
-export function BacktestLabView({data,performanceTab=null,tradesTab=null}){
+export function BacktestLabView({data,performanceTab=({data:d,window:w})=><BacktestPerformanceTab data={d} window={w}/>,tradesTab=()=><BacktestTradesLocalViewer/>}){
  const [win,setWin]=useState(BACKTEST_LAB_CONFIG.defaultWindow);
  const [tab,setTab]=useState('overview');
  if(!data||data.status==='awaiting_first_run'||!data.run)
