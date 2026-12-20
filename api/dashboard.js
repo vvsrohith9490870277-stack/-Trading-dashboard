@@ -13,7 +13,7 @@ export const CACHE_OK='public, s-maxage=60, stale-while-revalidate=300';
 // keep the 20-second in-memory TTL and 60-second CDN TTL. An explicit
 // refresh=1 always bypasses the in-memory cache, so a manual Refresh
 // still forces a fresh read.
-export const VIEW_TTL_MS={scan:600000,analytics:600000,qualifiers:600000,prefilter:600000,toppicks:300000,'toppicks-performance':600000,'results-2week':600000,'eod-breakdown':600000,history:300000,'history-batch':300000,regime:600000,'adaptive-toppicks':600000};
+export const VIEW_TTL_MS={scan:600000,analytics:600000,qualifiers:600000,prefilter:600000,toppicks:300000,'toppicks-performance':600000,'results-2week':600000,'eod-breakdown':600000,history:300000,'history-batch':300000,regime:600000,'adaptive-toppicks':600000,backtest_overview:600000,signal_backtest:600000};
 export const DEFAULT_TTL_MS=20000;
 // WP-52.5 summary-backed views: daily payloads (dashboard_daily_summary
 // reader in server/ledger-read.mjs) carry the 10-minute TTL above,
