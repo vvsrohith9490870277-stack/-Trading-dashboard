@@ -61,8 +61,11 @@ class BarPoint:
 class SignalIntent:
     isin: str
     trigger_adj: float
-    stop_adj: float
-    target_adj: float
+    # None = no stop/target exit (frozen S1-S7 signal exits).  Explicit
+    # values keep the pessimistic stop/target logic for unit tests and
+    # labelled research strategies.
+    stop_adj: float = None
+    target_adj: float = None
     risk_inr: float = None
     qty: int = None
     max_hold_sessions: int = None
@@ -106,6 +109,7 @@ class _Position:
     last_bar_date: str
     last_raw_close: float
     sessions_without_bar: int = 0
+    pending_signal_exit: bool = False
 
 
 @dataclass
@@ -207,13 +211,28 @@ def _tradable(bar, config):
 
 
 def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
-                 start_date=None, end_date=None):
+                 start_date=None, end_date=None, exit_signal_fn=None):
     """Run ``strategy(date, history, busy_isins) -> [SignalIntent]``.
 
     ``bars_by_isin`` maps ISIN -> iterable of BarPoint ascending.
     Warm-up bars before start_date feed indicators but cannot fill;
     signals only fire on dates in [start_date, end_date].
+
+    ``exit_signal_fn(day, open_positions)`` is evaluated at each
+    close (open_positions: isin -> Trade) and returns ISINs whose
+    exit condition fired that session; they fill at the next
+    tradable session's open with reason 'signal_exit'.  When not
+    passed, a strategy attribute ``exit_dates_by_isin``
+    ({isin: {dates}}) is used the same way.  Zero look-ahead: an
+    exit condition on t can only fill at t+1 or later (deferrals).
     """
+    if exit_signal_fn is None:
+        exit_dates = getattr(strategy, 'exit_dates_by_isin', None)
+        if exit_dates is not None:
+            def exit_signal_fn(day, open_positions,
+                               _dates=exit_dates):
+                return [isin for isin in open_positions
+                        if day in _dates.get(isin, ())]
     bars_by_isin = {isin: tuple(sorted(bars, key=lambda b: b.trade_date))
                     for isin, bars in sorted(bars_by_isin.items())}
     bar_on = {}
@@ -287,22 +306,29 @@ def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
                 counters['exit_deferrals'] += 1
                 trade.deferrals += 1
                 continue
+            if pos.pending_signal_exit:
+                close_position(pos, day,
+                               bar.raw_open * (1.0 - slip),
+                               'signal_exit')
+                continue
             stop, target = pos.stop_raw, pos.target_raw
-            if bar.raw_open <= stop:
+            if stop is not None and bar.raw_open <= stop:
                 fill = min(stop, bar.raw_open) * (1.0 - slip)
                 close_position(pos, day, fill, 'gap_stop')
-            elif bar.raw_open >= target:
+            elif target is not None and bar.raw_open >= target:
                 fill = bar.raw_open * (1.0 - slip)
                 close_position(pos, day, fill, 'gap_target')
-            elif bar.raw_low <= stop and bar.raw_high >= target:
+            elif stop is not None and target is not None \
+                    and bar.raw_low <= stop and bar.raw_high >= target:
                 # Pessimistic: stop before target in the same bar.
                 close_position(pos, day, stop * (1.0 - slip), 'stop')
-            elif bar.raw_low <= stop:
+            elif stop is not None and bar.raw_low <= stop:
                 close_position(pos, day, stop * (1.0 - slip), 'stop')
-            elif bar.raw_high >= target:
+            elif target is not None and bar.raw_high >= target:
                 close_position(pos, day, target * (1.0 - slip),
                                'target')
-            elif trade.bars_held >= pos.max_hold_sessions:
+            elif pos.max_hold_sessions is not None \
+                    and trade.bars_held >= pos.max_hold_sessions:
                 close_position(pos, day,
                                bar.raw_close * (1.0 - slip), 'time_exit')
 
@@ -331,17 +357,26 @@ def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
                 counters['skipped_gap'] += 1
                 continue
             entry = bar.raw_open * (1.0 + slip)
-            stop_raw = intent.stop_adj / factor
-            target_raw = intent.target_adj / factor
-            if stop_raw >= entry or target_raw <= entry:
+            stop_raw = (intent.stop_adj / factor
+                        if intent.stop_adj is not None else None)
+            target_raw = (intent.target_adj / factor
+                          if intent.target_adj is not None else None)
+            if (stop_raw is not None and stop_raw >= entry) or \
+                    (target_raw is not None and target_raw <= entry):
                 counters['skipped_qty'] += 1
                 continue
+            # Nominal risk distance for sizing / R-multiple only when
+            # there is no stop exit (never activates a stop).
+            risk_per_share = (entry - stop_raw if stop_raw is not None
+                              else entry * config.stop_pct)
             if intent.qty is not None:
                 qty = intent.qty
             else:
-                risk = intent.risk_inr or config.risk_per_trade_inr
+                risk = intent.risk_inr \
+                    if intent.risk_inr is not None \
+                    else config.risk_per_trade_inr
                 qty = int(math.floor(min(
-                    risk / (entry - stop_raw),
+                    risk / risk_per_share,
                     config.ticket_cap_inr / entry,
                     cash / entry)))
             while qty >= 1 and qty * entry + compute_charges(
@@ -360,20 +395,21 @@ def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
                 mfe_pct=max(0.0, bar.raw_high / entry - 1.0))
             positions[intent.isin] = _Position(
                 trade=trade, stop_raw=stop_raw, target_raw=target_raw,
-                initial_risk_per_share=entry - stop_raw,
+                initial_risk_per_share=risk_per_share,
                 entry_charges=charges,
-                max_hold_sessions=intent.max_hold_sessions
-                or config.max_hold_sessions,
+                max_hold_sessions=intent.max_hold_sessions,
                 last_bar_date=day, last_raw_close=bar.raw_close)
             counters['entries'] += 1
             # Entry-bar stop/target check (pessimistic, as TV does):
             # the fill was at the open, the rest of the bar is live.
             pos = positions[intent.isin]
-            if bar.raw_low <= stop_raw and bar.raw_high >= target_raw:
+            if stop_raw is not None and target_raw is not None \
+                    and bar.raw_low <= stop_raw \
+                    and bar.raw_high >= target_raw:
                 close_position(pos, day, stop_raw * (1.0 - slip), 'stop')
-            elif bar.raw_low <= stop_raw:
+            elif stop_raw is not None and bar.raw_low <= stop_raw:
                 close_position(pos, day, stop_raw * (1.0 - slip), 'stop')
-            elif bar.raw_high >= target_raw:
+            elif target_raw is not None and bar.raw_high >= target_raw:
                 close_position(pos, day, target_raw * (1.0 - slip),
                                'target')
         pending = still_pending
@@ -391,6 +427,16 @@ def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
         equity.append((day, close_eq, intra_eq))
         daily_exposure.append((day, 1 if positions else 0))
 
+        # 3b. Exit conditions at today's close -> fill next open.
+        if exit_signal_fn is not None and positions:
+            open_trades = {isin: pos.trade
+                           for isin, pos in positions.items()}
+            for isin in exit_signal_fn(day, open_trades) or []:
+                pos = positions.get(isin)
+                if pos is not None \
+                        and pos.trade.entry_date <= day:
+                    pos.pending_signal_exit = True
+
         # 4. Signals at today's close, history strictly <= today.
         busy = set(positions) | {p.intent.isin for p in pending}
         intents = strategy(
@@ -399,8 +445,10 @@ def run_backtest(bars_by_isin, strategy, config=DEFAULT_CONFIG,
         for intent in sorted(intents, key=lambda i: i.isin):
             if intent.isin in busy:
                 continue
-            if intent.stop_adj >= intent.trigger_adj \
-                    or intent.target_adj <= intent.trigger_adj:
+            if (intent.stop_adj is not None
+                    and intent.stop_adj >= intent.trigger_adj) \
+                    or (intent.target_adj is not None
+                        and intent.target_adj <= intent.trigger_adj):
                 raise ValueError(
                     'bad intent for %s: need stop < trigger < target'
                     % intent.isin)

@@ -14,6 +14,7 @@ to a local SQLite store (tests / staging); --publish with no
 the archive DB by URL denylist.  No live DB is touched by tests.
 """
 import argparse
+import dataclasses
 import os
 import sys
 from datetime import datetime
@@ -26,8 +27,8 @@ sys.path.insert(0, str(ROOT / 'automation' / 'paper-trading'))
 
 from research.backtest_lab import local_warehouse as warehouse
 from research.backtest_lab.config import (
-    DEFAULT_CONFIG, assert_db_url_allowed, config_hash,
-    pit_confidence_note, resolve_local_db)
+    BROKER_KEYS, DEFAULT_CONFIG, assert_db_url_allowed,
+    config_hash, pit_confidence_note, resolve_local_db)
 from research.backtest_lab.engine import (
     benchmark_returns, load_bars, run_backtest)
 from research.backtest_lab.metrics import (
@@ -145,10 +146,42 @@ def run_lab(conn, store, strategy_id, symbols=None, publish=False,
             'rows_written': published['rows_written']}
 
 
+BROKERS = BROKER_KEYS
+
+
+def run_matrix(conn, store, strategies, brokers, symbols=None,
+               publish=False, host_role='senior-muse',
+               code_sha='local', db_url=None,
+               config=DEFAULT_CONFIG, log=print):
+    """Publish/dry-run every strategy x broker, idempotently.
+
+    run_id derives from summary_hash, whose identity includes
+    charges_model + config_hash, so brokers coexist as distinct
+    runs and an identical rerun upserts the same run_id.
+    """
+    results = []
+    for broker in brokers:
+        broker_config = dataclasses.replace(
+            config, charges_model=broker)
+        for sid in strategies:
+            results.append(run_lab(
+                conn, store, sid, symbols=symbols, publish=publish,
+                host_role=host_role, code_sha=code_sha,
+                db_url=db_url, config=broker_config, log=log))
+    return results
+
+
 def main(argv=None, conn=None, store=None, log=print):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--strategy', required=True,
-                        choices=[str(i) for i in range(1, 8)])
+    parser.add_argument('--strategy', required=False, default=None,
+                        choices=[str(i) for i in range(1, 8)] + ['all'],
+                        help="1..7 or 'all'")
+    parser.add_argument('--all-strategies', action='store_true',
+                        help='publish strategies 1..7')
+    parser.add_argument('--broker', default='groww',
+                        choices=list(BROKERS))
+    parser.add_argument('--all-brokers', action='store_true',
+                        help='publish all 6 broker presets')
     parser.add_argument('--symbols', default=None,
                         help='comma-separated; default bounded '
                              'local universe')
@@ -178,9 +211,18 @@ def main(argv=None, conn=None, store=None, log=print):
                 return 2
         symbols = ([s for s in args.symbols.split(',') if s.strip()]
                    if args.symbols else None)
-        run_lab(conn, store, args.strategy, symbols=symbols,
-                publish=args.publish, host_role=args.host_role,
-                code_sha=args.code_sha, db_url=db_url, log=log)
+        if args.all_strategies or args.strategy == 'all':
+            strategies = [str(i) for i in range(1, 8)]
+        elif args.strategy is not None:
+            strategies = [args.strategy]
+        else:
+            log('error: --strategy or --all-strategies required')
+            return 2
+        brokers = list(BROKERS) if args.all_brokers else [args.broker]
+        run_matrix(conn, store, strategies, brokers,
+                   symbols=symbols, publish=args.publish,
+                   host_role=args.host_role, code_sha=args.code_sha,
+                   db_url=db_url, log=log)
         return 0
     except Exception as exc:  # surface, never swallow
         log('error: %s: %s' % (type(exc).__name__, exc))

@@ -113,6 +113,9 @@ CHARGE_PRESETS = {
         stamp_rate=0.00015, gst_rate=0.18, dp_inr=15.34),
 }
 
+# Broker keys in contract order (Junior UI/API).
+BROKER_KEYS = ('groww', 'upstox', 'fyers', 'angel', 'zerodha', 'none')
+
 
 @dataclass(frozen=True)
 class BacktestConfig:

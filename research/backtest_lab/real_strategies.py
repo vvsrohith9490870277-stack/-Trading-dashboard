@@ -3,11 +3,12 @@
 Entry/exit conditions are computed read-only: S2-S7 call the frozen
 ``strategy_indicators`` functions (never edited), S1 uses the exact
 formula in engine.py indicator() (close > prior 20-session high,
-exit close < prior 10-session low).  The lab engine has no
-exit-condition hook, so the first exit-condition session after the
-signal is encoded as ``max_hold_sessions`` (time_exit at that bar's
-close); stop/target percentages remain the config risk overlay, not
-frozen Track A exits.  Prefilter, sleeve caps, pauses and live fill
+exit close < prior 10-session low).  Exits are the frozen
+exit_condition only: the strategy exposes ``exit_dates_by_isin``
+and the engine fills at the next tradable session's open
+('signal_exit'); stop/target are None (no overlay exits, sizing
+uses nominal config.stop_pct risk distance only).  Prefilter,
+sleeve caps, pauses and live fill
 rules are NOT reproduced here -- this is a per-strategy research
 backtest, disclosed as such in run notes.
 """
@@ -56,20 +57,18 @@ def real_strategy(strategy_id, bars_by_isin, config=DEFAULT_CONFIG):
     conditions at t use bars <= t, fill is t+1 open in the engine).
     """
     signals = {}
+    exit_dates = {}
     for isin, bars in bars_by_isin.items():
         if not bars:
             continue
         entry, exit_ = _conditions(strategy_id, bars)
+        exit_dates[isin] = {bar.trade_date
+                            for bar, flag in zip(bars, exit_) if flag}
         per_day = {}
         for i, bar in enumerate(bars):
             if not entry[i] or bar.quarantined or bar.break_flag:
                 continue
-            hold = config.max_hold_sessions
-            for j in range(i + 1, len(bars)):
-                if exit_[j]:
-                    hold = max(1, j - i)
-                    break
-            per_day[bar.trade_date] = (bar.adj_close, hold)
+            per_day[bar.trade_date] = bar.adj_close
         signals[isin] = per_day
 
     def strategy(day, history, busy_isins):
@@ -77,14 +76,12 @@ def real_strategy(strategy_id, bars_by_isin, config=DEFAULT_CONFIG):
         for isin in sorted(signals):
             if isin in busy_isins:
                 continue
-            hit = signals[isin].get(day)
-            if hit is None:
+            trigger = signals[isin].get(day)
+            if trigger is None:
                 continue
-            trigger, hold = hit
             intents.append(SignalIntent(
                 isin=isin, trigger_adj=trigger,
-                stop_adj=trigger * (1.0 - config.stop_pct),
-                target_adj=trigger * (1.0 + config.target_pct),
-                max_hold_sessions=hold))
+                stop_adj=None, target_adj=None))
         return intents
+    strategy.exit_dates_by_isin = exit_dates
     return strategy

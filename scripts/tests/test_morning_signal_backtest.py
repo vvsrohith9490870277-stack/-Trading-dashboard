@@ -180,6 +180,23 @@ class MorningRunnerTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(self.snapshots(store), [])
 
+    def test_publish_lab_populates_snapshots_and_runs(self):
+        store = make_store()
+        code = self.run_main(store, '--runner-id', 'junior-muse',
+                             '--publish-lab', '--broker', 'groww')
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.snapshots(store)), 1)
+        runs = store.query(
+            'SELECT strategy_id, charges_model FROM backtest_runs '
+            'ORDER BY strategy_id')
+        self.assertEqual([r['strategy_id'] for r in runs],
+                         [str(i) for i in range(1, 8)])
+        self.assertEqual({r['charges_model'] for r in runs},
+                         {'groww'})
+        windows = store.query(
+            'SELECT COUNT(*) AS n FROM backtest_windows')[0]['n']
+        self.assertEqual(windows, 7 * 6)
+
     def test_normalize_symbol(self):
         self.assertEqual(runner.normalize_symbol('RELIANCE-EQ'),
                          'RELIANCE')

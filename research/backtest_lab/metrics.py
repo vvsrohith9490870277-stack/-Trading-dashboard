@@ -224,8 +224,13 @@ def window_metrics(trades, equity, end_date, window,
     def _gross(t):
         return t.gross_pnl if t.gross_pnl is not None \
             else t.net_pnl + t.charges
-    gross_profit = sum(_gross(t) for t in wins)
-    gross_loss = sum(_gross(t) for t in losses)  # <= 0, pre-charge
+    # Pure gross sorting: a gross win whose charges exceed it is a
+    # net loss but still belongs in gross_profit, never gross_loss.
+    gross_vals = [_gross(t) for t in closed]
+    gross_wins = [g for g in gross_vals if g > 0]
+    gross_losses = [g for g in gross_vals if g < 0]
+    gross_profit = sum(gross_wins)
+    gross_loss = sum(gross_losses)  # <= 0, pre-charge
     net_pnl = sum(t.net_pnl for t in closed)
     charges_total = sum(t.charges for t in closed)
     profit_factor = (gross_profit / abs(gross_loss)
@@ -258,8 +263,10 @@ def window_metrics(trades, equity, end_date, window,
         'win_pct': (100.0 * len(wins) / len(closed)
                     if closed else None),
         'expectancy': net_pnl / len(closed) if closed else None,
-        'avg_win': gross_profit / len(wins) if wins else None,
-        'avg_loss': gross_loss / len(losses) if losses else None,
+        'avg_win': (gross_profit / len(gross_wins)
+                    if gross_wins else None),
+        'avg_loss': (gross_loss / len(gross_losses)
+                     if gross_losses else None),
         'largest_win': max((t.net_pnl for t in closed), default=None),
         'largest_loss': min((t.net_pnl for t in closed), default=None),
         'max_dd_close': dd_close if points else None,

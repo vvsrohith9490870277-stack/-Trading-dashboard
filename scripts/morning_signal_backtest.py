@@ -13,12 +13,15 @@ Reads: today's BUY candidates only (<50 Turso rows, hard cap) plus
 bounded snapshot existence checks.  Historical bars come from the
 local warehouse only (0 Turso bar reads).  Per-stock stats use the
 real frozen S1-S7 entry/exit conditions (read-only
-strategy_indicators) with config stop/target overlay.
+strategy_indicators), signal exits at next session open, no
+stop/target overlay.  Optional --publish-lab also publishes the
+Backtest Lab summary runs (strategies 1..7) to the same store.
 
 Exit codes: 0 published / already published / nothing new,
 2 missing input data, 3 summary-hash conflict, 1 other failure.
 """
 import argparse
+import importlib.util
 import os
 import sys
 from datetime import datetime, timedelta, date
@@ -31,8 +34,8 @@ sys.path.insert(0, str(ROOT / 'automation' / 'paper-trading'))
 
 from research.backtest_lab import local_warehouse as warehouse
 from research.backtest_lab.config import (
-    DEFAULT_CONFIG, assert_db_url_allowed, config_hash,
-    resolve_local_db)
+    BROKER_KEYS, DEFAULT_CONFIG, assert_db_url_allowed,
+    config_hash, resolve_local_db)
 from research.backtest_lab.engine import load_bars, run_backtest
 from research.backtest_lab.real_strategies import real_strategy
 from research.backtest_lab.metrics import canonical_hash
@@ -150,13 +153,44 @@ def compute_snapshot(conn, candidate, trade_date, scan, runner_id,
     }
 
 
+def _load_lab_runner():
+    spec = importlib.util.spec_from_file_location(
+        'run_backtest_lab', ROOT / 'scripts' / 'run_backtest_lab.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def publish_lab(store, conn, brokers=('groww',), host_role='senior-muse',
+                db_url=None, config=DEFAULT_CONFIG, log=print):
+    """Publish Backtest Lab runs for strategies 1..7 x brokers.
+
+    Idempotent (run_id from summary_hash); trades stay local.
+    """
+    lab = _load_lab_runner()
+    return lab.run_matrix(
+        conn, store, [str(i) for i in range(1, 8)], list(brokers),
+        publish=True, host_role=host_role, db_url=db_url,
+        config=config, log=log)
+
+
 def run_morning(store, conn, trade_date, runner_id, computed_at,
                 if_missing=False, only_new_symbols=False,
                 namespace=DEFAULT_NAMESPACE, db_url=None,
-                config=DEFAULT_CONFIG, log=print):
+                config=DEFAULT_CONFIG, log=print,
+                publish_lab_flag=False, brokers=('groww',)):
     """Core runner.  Returns a result dict; raises on conflict /
     missing data so the CLI can map exit codes."""
     assert_db_url_allowed(db_url)
+
+    def _lab(result):
+        if publish_lab_flag:
+            result = dict(result)
+            result['lab_runs'] = publish_lab(
+                store, conn, brokers=brokers, host_role=runner_id,
+                db_url=db_url, config=config, log=log)
+        return result
+
     if runner_id not in RUNNER_IDS:
         raise ValueError('runner_id must be one of %r' % (RUNNER_IDS,))
     if not schema_present(store):
@@ -170,9 +204,9 @@ def run_morning(store, conn, trade_date, runner_id, computed_at,
             (trade_date, scan))
         if existing:
             log('already_published_by=%s' % existing[0]['runner_id'])
-            return {'status': 'already_published',
+            return _lab({'status': 'already_published',
                     'published_by': existing[0]['runner_id'],
-                    'scan_hash': scan, 'rows_written': 0}
+                    'scan_hash': scan, 'rows_written': 0})
     if only_new_symbols:
         existing_rows = store.query(
             'SELECT symbol, strategy_id FROM '
@@ -185,12 +219,12 @@ def run_morning(store, conn, trade_date, runner_id, computed_at,
                       not in done]
         if not candidates:
             log('nothing_new trade_date=%s' % trade_date)
-            return {'status': 'nothing_new', 'scan_hash': scan,
-                    'rows_written': 0}
+            return _lab({'status': 'nothing_new', 'scan_hash': scan,
+                    'rows_written': 0})
     if not candidates:
         log('no_candidates trade_date=%s' % trade_date)
-        return {'status': 'no_candidates', 'scan_hash': scan,
-                'rows_written': 0}
+        return _lab({'status': 'no_candidates', 'scan_hash': scan,
+                'rows_written': 0})
     rows = [compute_snapshot(conn, candidate, trade_date, scan,
                              runner_id, computed_at, config)
             for candidate in candidates]
@@ -198,8 +232,8 @@ def run_morning(store, conn, trade_date, runner_id, computed_at,
                                   config=config)
     log('published rows=%d scan_hash=%s runner=%s'
         % (published['rows_written'], scan, runner_id))
-    return {'status': 'published', 'scan_hash': scan,
-            'rows_written': published['rows_written']}
+    return _lab({'status': 'published', 'scan_hash': scan,
+            'rows_written': published['rows_written']})
 
 
 def _real_store(db_url):
@@ -221,6 +255,12 @@ def main(argv=None, store=None, conn=None, log=print, now=None):
                         help='only candidates not yet snapshotted')
     parser.add_argument('--local-db', default=None)
     parser.add_argument('--namespace', default=None)
+    parser.add_argument('--publish-lab', action='store_true',
+                        help='also publish Backtest Lab runs 1..7')
+    parser.add_argument('--broker', default='groww',
+                        choices=list(BROKER_KEYS))
+    parser.add_argument('--all-brokers', action='store_true',
+                        help='with --publish-lab: all 6 brokers')
     args = parser.parse_args(argv)
 
     now = now or datetime.now(IST)
@@ -240,10 +280,14 @@ def main(argv=None, store=None, conn=None, log=print, now=None):
             store = _real_store(db_url)
         if conn is None:
             conn = warehouse.connect(resolve_local_db(args.local_db))
+        brokers = (list(BROKER_KEYS) if args.all_brokers
+                   else [args.broker])
         run_morning(store, conn, trade_date, runner_id,
                     now.isoformat(), if_missing=args.if_missing,
                     only_new_symbols=args.only_new_symbols,
-                    namespace=namespace, db_url=db_url, log=log)
+                    namespace=namespace, db_url=db_url, log=log,
+                    publish_lab_flag=args.publish_lab,
+                    brokers=brokers)
         return 0
     except SummaryHashConflict as exc:
         log('conflict: %s' % exc)
