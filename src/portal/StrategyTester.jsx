@@ -119,7 +119,7 @@ export default function StrategyTester({refreshKey}) {
   const strategy = history.data?.strategies.find(s => s.id === cfg.id);
   return <div className="ad-screen">
     <div className="ad-hero compact"><div><span className="ad-eyebrow">Strategy tester</span><h1>Test bench</h1>
-      <p>{adaptive ? 'Pick a shadow/replay strategy. Research only, never orders; saved Paper V2 backtest runs do not cover the adaptive book, so those cells are explicit N/A.' : 'Pick a strategy and a run source. Saved runs come from the verified backtest export; live runs come from the engine’s latest completed-bar scan.'}</p></div></div>
+      <p><Link href="/backtest-lab">Open Backtest Lab</Link> · {adaptive ? 'Pick a shadow/replay strategy. Research only, never orders; saved Paper V2 backtest runs do not cover the adaptive book, so those cells are explicit N/A.' : 'Pick a strategy and a run source. Saved runs come from the verified backtest export; live runs come from the engine’s latest completed-bar scan.'}</p></div></div>
     <div className="ad-bench">
       <aside className="ad-bench-config" aria-label="Test configuration">
         <h3 className="ad-sub">Strategy</h3>
