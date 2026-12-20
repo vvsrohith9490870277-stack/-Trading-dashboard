@@ -21,6 +21,7 @@ import protective_stops as ps
 import sector_cap as sc
 import top_picks as tp
 import untradeable as ut
+import symbol_series as d12
 import support_agent as sa
 import reference_feeds as rf
 import exit_selftest as xst
@@ -202,10 +203,21 @@ def best_level(levels):
  """Best book price from a Fyers depth side; an empty side (price 0) stays 0 so market_guard can read a lock."""
  if not isinstance(levels,list) or not levels or not isinstance(levels[0],dict):return None
  return book_price(levels[0].get('price'))
-def depth_quote(sym,d):
+def fyers_quote_symbol(symbol,day=None):
+ """Fyers quote symbol for a DB symbol on a session day (D12).
+
+ symbol_series overrides apply here and only here: RAYMOND-EQ is
+ quoted as NSE:RAYMOND-BE on/after 2026-12-11, every other symbol
+ keeps its plain NSE:<db_symbol> form. Callers keep keying quotes
+ by the DB symbol, so positions/signals never change identity."""
+ return d12.resolve_quote_symbol('NSE:'+symbol,day or now().date())
+def depth_quote(sym,d,quote_symbol=None):
  """Map one Fyers /data/depth row. price=ltp, quote_at=exchange ltt (never the midnight quotes `tt`).
- o/h/l feed the upgrade's open-price path; best bid/ask and upper/lower circuit feed market_guard."""
- x=(d.get('d') or {}).get('NSE:'+sym) or {}
+ o/h/l feed the upgrade's open-price path; best bid/ask and upper/lower circuit feed market_guard.
+ quote_symbol is the resolved Fyers symbol the depth row is keyed by
+ when it differs from the DB symbol (D12 RAYMOND-BE); the mapped row
+ still carries the DB symbol."""
+ x=(d.get('d') or {}).get(quote_symbol or ('NSE:'+sym)) or {}
  p=x.get('ltp')
  try:p=float(p);p=p if math.isfinite(p) else None
  except (TypeError,ValueError):p=None
@@ -490,8 +502,13 @@ class MarketData:
    chunk=int(MD.get('quotes_max_symbols_per_request',50) or 50);answered=0;first_error=None;failed=[]
    for i in range(0,len(symbols),chunk):
     part=symbols[i:i+chunk]
+    # D12: request the resolved series symbol (RAYMOND-BE), remember
+    # which DB symbol(s) each resolved symbol answers for.
+    resolved={s:fyers_quote_symbol(s,batch_at.date()) for s in part}
+    answers={}
+    for s in part:answers.setdefault(resolved[s].replace('NSE:','',1),[]).append(s)
     try:
-     d=self.get('quotes',{'symbols':','.join('NSE:'+s for s in part)})
+     d=self.get('quotes',{'symbols':','.join(resolved[s] for s in part)})
      observed=now();answered+=1
     except Exception as ex:
      code=al.classified_error(ex);first_error=first_error or ex;failed+=part
@@ -509,7 +526,15 @@ class MarketData:
       else:
        q['quote_at']=None
      sym=q.get('symbol')
-     if sym:out[sym]=q
+     if sym:
+      # Key the quote by the requested DB symbol, never by the
+      # resolved series symbol, or held RAYMOND-EQ positions would
+      # lose their mark/exit quote. quote_symbol records the wire
+      # symbol only when D12 changed it.
+      for db_sym in answers.get(sym,[sym]):
+       row=dict(q);row['symbol']=db_sym
+       if resolved.get(db_sym) not in (None,'NSE:'+db_sym):row['quote_symbol']=resolved[db_sym]
+       out[db_sym]=row
    if not answered and first_error is not None:raise first_error
    if failed:al.note('quote_batch_partial',outcome='failed',severity='WARN',batch_id=batch_id,symbols=failed[:50],symbols_count=len(failed))
    al.note('quote_batch_response',batch_id=batch_id,request_started_at=batch_at,response_received_at=observed,duration_ms=round((time.monotonic()-clock)*1000),symbols_count=len(symbols),fyers_budget=(self.budget.snapshot() if hasattr(self,'budget') else None))
@@ -525,14 +550,17 @@ class MarketData:
   if need_depth:
    depth_id=al.run_id()+':depth';depth_at=now();al.note('quote_batch_request',batch_id=depth_id,symbols=list(need_depth),request_started_at=depth_at,symbols_count=len(need_depth),source='FYERS_DEPTH_LTT',reason='official_open_or_auction_missing')
    for sym in need_depth:
-    try:d=self.get('depth',{'symbol':'NSE:'+sym,'ohlcv_flag':'1'})
+    wire=fyers_quote_symbol(sym,batch_at.date())
+    try:d=self.get('depth',{'symbol':wire,'ohlcv_flag':'1'})
     except RuntimeError as ex:
      if str(ex).startswith('market_data_error_'):
       al.note('quote_symbol_failed',outcome='failed',severity='WARN',symbol=sym,error_code=str(ex));out[sym]={'symbol':sym,'price':None,'quote_at':None,'provider_status':'error','source':'FYERS_DEPTH_LTT'};continue
      al.note('quote_batch_failed',outcome='failed',severity='ERROR',error_code=al.classified_error(ex),error_detail=al.error_detail(ex),duration_ms=round((time.monotonic()-clock)*1000));raise
     except Exception as ex:
      al.note('quote_batch_failed',outcome='failed',severity='ERROR',error_code=al.classified_error(ex),error_detail=al.error_detail(ex),duration_ms=round((time.monotonic()-clock)*1000));raise
-    dq=depth_quote(sym,d);base=out.get(sym) or {};base.update({k:dq[k] for k in dq if dq.get(k) is not None or k not in base});out[sym]=base
+    dq=depth_quote(sym,d,quote_symbol=wire)
+    if wire!='NSE:'+sym:dq['quote_symbol']=wire
+    base=out.get(sym) or {};base.update({k:dq[k] for k in dq if dq.get(k) is not None or k not in base});out[sym]=base
    al.note('quote_batch_response',batch_id=depth_id,request_started_at=depth_at,response_received_at=now(),duration_ms=round((time.monotonic()-clock)*1000),symbols_count=len(need_depth),fyers_budget=(self.budget.snapshot() if hasattr(self,'budget') else None))
   for sym in symbols:out.setdefault(sym,{'symbol':sym,'price':None,'quote_at':None,'provider_status':'missing','source':'FYERS_QUOTES'})
   return out
@@ -679,6 +707,14 @@ def _fill(db,s,q,t):
  # proceeds; without one the fill is skipped with the C6 reason. Exits
  # are never blocked by the flag (a SELL still needs its own valid quote).
  if s.get('side')=='BUY':
+  # D12: an excluded symbol (HINDWAREAP) or one whose series move
+  # blocks new entries (RAYMOND in BE) never fills as a new buy,
+  # however clean its quote. SELLs skip this guard entirely, so an
+  # existing position can still exit and be marked normally.
+  d12_blocked,d12_reason=d12.is_new_entry_blocked(s['symbol'],t.date())
+  if d12_blocked:
+   cause='SYMBOL_EXCLUDED_D12' if d12.is_excluded(s['symbol'],t.date())[0] else 'SYMBOL_SERIES_ENTRY_BLOCKED_D12'
+   decide(db,s,t,'SKIP',cause,'d12_symbol_series_blocks_new_entries',{'price':q.get('price') if q else None,'d12_reason':d12_reason},'LTP_LEGACY');return {'filled':False,'reason':cause,'execution_path':'LTP_LEGACY'}
   blocked=ut.blocked(sys.modules[__name__],db,s['symbol'],q,t)
   if blocked:
    decide(db,s,t,'SKIP',blocked,'untradeable_stock_blocks_new_entries',{'price':q.get('price') if q else None},'LTP_LEGACY');return {'filled':False,'reason':blocked,'execution_path':'LTP_LEGACY'}
@@ -1557,9 +1593,9 @@ def _confirm_circuit_band(api,sym,q):
  try:get=getattr(api,'get',None)
  except Exception:return
  if not callable(get):return
- try:row=api.get('depth',{'symbol':'NSE:'+sym,'ohlcv_flag':'1'})
+ try:wire=fyers_quote_symbol(sym);row=api.get('depth',{'symbol':wire,'ohlcv_flag':'1'})
  except Exception:return
- try:dq=depth_quote(sym,row or {})
+ try:dq=depth_quote(sym,row or {},quote_symbol=wire)
  except Exception:return
  for k in ('upper_band','lower_band'):
   if dq.get(k) is not None:q[k]=dq[k]
