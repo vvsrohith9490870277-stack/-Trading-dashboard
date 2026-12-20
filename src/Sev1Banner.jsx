@@ -46,6 +46,13 @@ export default function Sev1Banner({refreshKey = 0} = {}) {
       could be open without showing here. Treat today&apos;s signals with caution until this clears.
     </div>;
   }
+  if (state.kind === 'loading') {
+    // JM-2: while the first insights read is in flight the banner must
+    // say so — rendering nothing looked exactly like "no SEV1 open".
+    return <div role="status" aria-live="polite" style={{background: '#334155', color: '#fff', padding: '12px 28px', fontSize: 14, lineHeight: 1.45}}>
+      Checking alert status…
+    </div>;
+  }
   if (state.kind !== 'ok' || state.openSev1 <= 0) return null;
   const n = state.openSev1;
   return <div role="alert" style={BANNER_STYLE}>
