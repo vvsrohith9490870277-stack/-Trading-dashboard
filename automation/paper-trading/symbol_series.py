@@ -103,6 +103,33 @@ def resolve_quote_symbol(symbol, as_of_date):
     return symbol
 
 
+def expected_excluded(symbol, as_of_date):
+    """(expected, reason) for scan-completeness accounting.
+
+    True only for an explicit, active D12 override: an excluded
+    symbol, or a quote override that blocks new entries (RAYMOND in
+    BE series). Unlike is_new_entry_blocked this does NOT fail
+    closed on malformed input: a malformed symbol/date is not a
+    known exclusion, so a missing bar for it must still surface as
+    missing/partial instead of being silently excused."""
+    base = _base_symbol(symbol)
+    as_of = _parse_date(as_of_date)
+    if base is None or as_of is None:
+        return False, ''
+    excluded, reason = is_excluded(symbol, as_of)
+    if excluded:
+        return True, reason
+    for entry in _overrides().get('quote_symbol_overrides', []):
+        if (entry.get('symbol') == base and _active(entry, as_of)
+                and entry.get('block_new_entries')):
+            return True, ('%s new entries blocked effective %s: '
+                          '%s series (%s)'
+                          % (base, entry['effective_from'],
+                             entry.get('series', ''),
+                             entry.get('reason', '')))
+    return False, ''
+
+
 def is_new_entry_blocked(symbol, as_of_date):
     """(blocked, reason). Excluded symbols and symbols whose quote
     override sets block_new_entries (e.g. RAYMOND in BE series)

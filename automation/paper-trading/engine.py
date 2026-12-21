@@ -1169,10 +1169,31 @@ def _top_pick_write(db,bar_date,candidates,excluded,missing_n,now_dt):
   try:al.emit(sys.modules[__name__],db,'top_pick_write_failed',outcome='failed',severity='ERROR',error_code=al.classified_error(ex),error_detail=al.error_detail(ex),bar_date=bar_date)
   except Exception:pass
   return {'written':0,'final':0,'late':0}
+def _expected_excluded(symbols,held,day):
+ """D12 symbols that are expected to have no usable target bar.
+
+ A symbol with an explicit active symbol_series override (excluded,
+ or new entries blocked in its current series) and NO open position
+ can never queue an entry today, so its missing bar is expected:
+ it must not make the scan 'partial', trigger bounded retries, or
+ waste a history-sync/repair request. It is named in the report
+ (expected_excluded), never silently dropped. A HELD symbol is
+ never expected-excluded: its exit evaluation/marking stays in the
+ scan and a missing bar still surfaces as partial/unavailable."""
+ out=[]
+ for sym in symbols:
+  if sym in held:continue
+  expected,reason=d12.expected_excluded(sym,day)
+  if expected:out.append({'symbol':sym,'reason':reason})
+ return out
 def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  t=now()
  if not bootstrap and not snapshot_only and (t.weekday()>=5 or not session(t.date())):return {'status':'not_verified_weekday_scan','signals_queued':0}
- target=completed_day(t);positions=db.positions();syms=sorted(set(universe())|{p['symbol'] for p in positions})
+ target=completed_day(t);positions=db.positions();held={p['symbol'] for p in positions}
+ all_syms=sorted(set(universe())|held)
+ expected_excluded=_expected_excluded(all_syms,held,t.date())
+ expected_syms={row['symbol'] for row in expected_excluded}
+ syms=[s for s in all_syms if s not in expected_syms]
  existing=db.query('SELECT strategy,symbol,bar_date FROM paper_watermarks WHERE namespace=?',(NS,))
  if bootstrap and existing and not snapshot_only:return {'status':'already_bootstrapped','signals_queued':0,'no_backlog_fills':True}
  if do_sync:al.emit(sys.modules[__name__],db,'sync_started',target_completed_bar=str(target),symbols_count=len(syms),job='scan-fallback')
@@ -1184,7 +1205,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  except RuntimeError:benchmark=pd.DataFrame();benchmark_error="benchmark_sync_unavailable"
  # History repair shares the same morning budget: whatever sync spent
  # is deducted, so sync+repair never exceeds the cap.
- repair_report=hr.repair(sys.modules[__name__],db,api,target,budget=max(0,sync_budget-int((sync_report or {}).get('requests') or 0))) if do_sync and len(benchmark)>0 else None
+ repair_report=hr.repair(sys.modules[__name__],db,api,target,budget=max(0,sync_budget-int((sync_report or {}).get('requests') or 0)),exclude_symbols=sorted(expected_syms)) if do_sync and len(benchmark)>0 else None
  if do_sync:al.emit(sys.modules[__name__],db,'sync_completed',target_completed_bar=str(target),symbols_count=len(syms))
  reference_report=None
  if do_sync and not snapshot_only:
@@ -1484,7 +1505,7 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
    try:log('top_pick_write_failed',error=type(ex).__name__)
    except Exception:pass
  if not NS.startswith('test_'):pd.DataFrame(qual).to_csv(rm.state_path(ROOT,'out/latest_qualifiers.csv'),index=False)
- report={'input_validation':input_audit,'target_completed_bar':str(target),'bootstrap':bootstrap,'funnel':funnel,'universe_symbols':len(syms),'frozen_universe_symbols':len(universe()),'excluded_audit_symbols':len(exclusions),'original_audit_universe':len(universe())+len(exclusions),'signals_queued':created,'shadow_signals_queued':shadow_created,'sector_cap_skipped':sector_cap_skipped,'sector_cap_policy':sc.VERSION,'latest_qualifiers':len(qual),'unavailable_current_symbols':skipped,'invalid_rows_excluded':invalid_count,'sync':sync_report,'no_backlog_fills':True,'screen_only':snapshot_only,'prefilter_policy':pf.POLICY,'prefilter_counts':{k:sum(r['status']==k for r in gates.values()) for k in ['PASS','FAIL','UNAVAILABLE']},'benchmark_sync_error':benchmark_error,'history_repair':repair_report,'reference_feeds':reference_report,'data_refresh_status':repair_report.get('status') if repair_report else 'not_requested'};_stm_append(db,stm,('INSERT INTO paper_scan_batches(namespace,bar_date,scanned_at,status,report_json) VALUES(?,?,?,?,?) ON CONFLICT(namespace,bar_date) DO UPDATE SET scanned_at=excluded.scanned_at,status=excluded.status,report_json=excluded.report_json',(NS,str(target),t.isoformat(),'partial' if skipped else 'ok',js(report))));_flush_stm(db,stm);db.run('scan','partial' if skipped else 'ok',**report);return report
+ report={'input_validation':input_audit,'target_completed_bar':str(target),'bootstrap':bootstrap,'funnel':funnel,'universe_symbols':len(syms),'frozen_universe_symbols':len(universe()),'excluded_audit_symbols':len(exclusions),'original_audit_universe':len(universe())+len(exclusions),'signals_queued':created,'shadow_signals_queued':shadow_created,'sector_cap_skipped':sector_cap_skipped,'sector_cap_policy':sc.VERSION,'latest_qualifiers':len(qual),'unavailable_current_symbols':skipped,'expected_excluded':expected_excluded,'expected_excluded_symbols':sorted(expected_syms),'invalid_rows_excluded':invalid_count,'sync':sync_report,'no_backlog_fills':True,'screen_only':snapshot_only,'prefilter_policy':pf.POLICY,'prefilter_counts':{k:sum(r['status']==k for r in gates.values()) for k in ['PASS','FAIL','UNAVAILABLE']},'benchmark_sync_error':benchmark_error,'history_repair':repair_report,'reference_feeds':reference_report,'data_refresh_status':repair_report.get('status') if repair_report else 'not_requested'};_stm_append(db,stm,('INSERT INTO paper_scan_batches(namespace,bar_date,scanned_at,status,report_json) VALUES(?,?,?,?,?) ON CONFLICT(namespace,bar_date) DO UPDATE SET scanned_at=excluded.scanned_at,status=excluded.status,report_json=excluded.report_json',(NS,str(target),t.isoformat(),'partial' if skipped else 'ok',js(report))));_flush_stm(db,stm);db.run('scan','partial' if skipped else 'ok',**report);return report
 
 def missed_trail_touch(p,g,previous):
  """Alert only (never a fill, never backdated): a completed bar after `previous` touched the Strategy 07 trail level while the
@@ -1512,7 +1533,7 @@ def scan_finalise(db,api):
   except Exception:final_strategies=[]
  all_final=final_strategies==list(range(1,8))
  status='ok' if not missing and all_final else 'partial'
- out={'status':status,'target_completed_bar':target,'missing_n':len(missing),'missing_symbols':missing[:50],'final_strategies':final_strategies,'all_final':all_final,'signals_queued':report.get('signals_queued',0),'sync_requests':int((report.get('sync') or {}).get('requests') or 0)}
+ out={'status':status,'target_completed_bar':target,'missing_n':len(missing),'missing_symbols':missing[:50],'expected_excluded_symbols':sorted(set(report.get('expected_excluded_symbols') or [])),'final_strategies':final_strategies,'all_final':all_final,'signals_queued':report.get('signals_queued',0),'sync_requests':int((report.get('sync') or {}).get('requests') or 0)}
  if status!='ok':
   try:al.emit(sys.modules[__name__],db,'scan_finalise_incomplete',outcome='failed',severity='ERROR' if not all_final else 'WARN',reason='missing_stock_or_benchmark',bar_date=target,symbols=missing[:50],symbols_count=len(missing),status=status)
   except Exception:pass

@@ -45,10 +45,15 @@ def ranges(days,e):
   start=e.date.fromisoformat(days[0]);end=min(e.date.fromisoformat(days[-1]),start+e.timedelta(days=364));out.append((start,end));days=[d for d in days if d>str(end)]
  return out
 
-def repair(e,db,api,target,budget=20,deadline_seconds=240,progress=None):
+def repair(e,db,api,target,budget=20,deadline_seconds=240,progress=None,exclude_symbols=None):
  db.batch([(SCHEMA,())]);t=e.now();start=time.monotonic();bench=e.pf.benchmark(e,db,target);dates=sorted(bench.trade_date.tolist())[-253:] if not bench.empty else []
  if not dates or dates[-1]!=str(target):return {'status':'benchmark_unavailable','requests':0}
- syms=e.universe();presence={s:set() for s in syms};earliest=coverage_extremes(db,syms,'MIN');invalid={}
+ # D12: the morning scan passes its expected-excluded (non-held,
+ # entry-blocked/excluded) symbols so repair spends no history
+ # request on bars that can never queue an entry. Default None
+ # keeps every other caller (evening sync_history, CLI) unchanged.
+ excluded=set(exclude_symbols or [])
+ syms=[s for s in e.universe() if s not in excluded];presence={s:set() for s in syms};earliest=coverage_extremes(db,syms,'MIN');invalid={}
  for i in range(0,len(syms),50):
   part=syms[i:i+50]
   for r in db.query(presence_sql(len(part)),part+[dates[0],str(target)]):
@@ -59,7 +64,7 @@ def repair(e,db,api,target,budget=20,deadline_seconds=240,progress=None):
  missing={s:sorted(set(dates)-presence[s]) for s in syms};todo={s:[d for d in days if (s,d) not in checks or checks[s,d]['retry_after']<=t.isoformat()] for s,days in missing.items()}
  # Repair established-stock internal gaps first, then possible short-history names.
  order=sorted(syms,key=lambda s:(earliest.get(s,'9999')>dates[0],-sum(d>=dates[-200] for d in todo[s]),s))
- report={'status':'running','target':str(target),'benchmark':e.pf.POLICY['benchmark'],'eligible_symbols':len(syms),'symbols_with_missing':sum(bool(x) for x in missing.values()),'missing_required_bars_before':sum(map(len,missing.values())),'requests':0,'symbols_requested':0,'provider_rows':0,'accepted_missing_rows':0,'corrected_invalid_rows':0,'rejected_rows':0,'no_provider_bar':0,'errors':[],'short_history_evidence':[],'budget':budget,'execution_calendar_unchanged':True,'writes':'Missing OHLC inserts / audited invalid-only corrections and repair checkpoints; never valid-bar overwrite'}
+ report={'status':'running','target':str(target),'benchmark':e.pf.POLICY['benchmark'],'eligible_symbols':len(syms),'expected_excluded_symbols':sorted(excluded),'symbols_with_missing':sum(bool(x) for x in missing.values()),'missing_required_bars_before':sum(map(len,missing.values())),'requests':0,'symbols_requested':0,'provider_rows':0,'accepted_missing_rows':0,'corrected_invalid_rows':0,'rejected_rows':0,'no_provider_bar':0,'errors':[],'short_history_evidence':[],'budget':budget,'execution_calendar_unchanged':True,'writes':'Missing OHLC inserts / audited invalid-only corrections and repair checkpoints; never valid-bar overwrite'}
  statements=[];consecutive_errors=0
  def flush():
   nonlocal statements
