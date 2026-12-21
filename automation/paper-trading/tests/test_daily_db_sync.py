@@ -576,6 +576,70 @@ class SyncTest(unittest.TestCase):
                 self.assertIsInstance(entry['cap'], int)
                 self.assertGreater(entry['cap'], 0)
 
+    # -- error-code preservation (2026-12-21 db_sync failure) -------------
+    def test_write_error_preserves_turso_code(self):
+        self._seed_signals()
+
+        class FailingTarget:
+            def batch(self, statements):
+                raise dds.TursoError('SQLITE_ERROR')
+
+        report, code = self._run(targets=[('db1', FailingTarget())])
+        self.assertEqual(code, 3)
+        reason = (report['targets']['db1']['tables']['paper_signals']
+                  ['reason'])
+        self.assertEqual(reason,
+                         'write failed: TursoError:SQLITE_ERROR')
+
+    def test_source_read_error_preserves_turso_code(self):
+        self._seed_signals()
+        real_query = self.source.query
+
+        def failing_query(sql, args=()):
+            if 'paper_signals' in sql and 'sqlite_master' not in sql:
+                raise dds.TursoError('HTTP_502')
+            return real_query(sql, args)
+
+        self.source.query = failing_query
+        report, code = self._run()
+        self.assertEqual(code, 3)
+        reason = (report['targets']['db1']['tables']['paper_signals']
+                  ['reason'])
+        self.assertEqual(reason, 'read failed: TursoError:HTTP_502')
+
+    def test_source_table_list_error_preserves_turso_code(self):
+        class DeadSource:
+            def query(self, sql, args=()):
+                raise dds.TursoError('HTTP_502')
+
+        report, code = self._run(source=DeadSource())
+        self.assertEqual(code, 1)
+        self.assertEqual(report['targets']['db1']['error'],
+                         'TursoError:HTTP_502')
+
+    def test_unsafe_turso_code_sanitised_never_leaks(self):
+        self.assertEqual(
+            dds._error_label(
+                dds.TursoError('libsql://secret-token@host')),
+            'TursoError:turso_operation_failed')
+        self.assertEqual(
+            dds._sanitised_code('x' * 65), 'turso_operation_failed')
+        self.assertEqual(dds._sanitised_code('HTTP_403'), 'HTTP_403')
+
+    def test_non_turso_error_keeps_type_name_only(self):
+        self.assertEqual(
+            dds._error_label(ValueError('secret detail')), 'ValueError')
+
+    def test_run_node_sanitises_stderr_code(self):
+        proc = mock.Mock(
+            returncode=1, stdout='',
+            stderr='{"code": "libsql://secret-token@host"}')
+        with mock.patch.object(dds.subprocess, 'run',
+                               return_value=proc):
+            with self.assertRaises(dds.TursoError) as ctx:
+                dds._run_node('.', {}, {}, timeout_s=1)
+        self.assertEqual(str(ctx.exception), 'turso_operation_failed')
+
     # -- schedule + engine wiring --------------------------------------------
     def test_schedule_has_19_00_db_sync_in_live_and_trial(self):
         data = json.loads(
