@@ -62,7 +62,7 @@ class ParseResult:
 def _parse_date(raw, line_no):
     text = (raw or '').strip()
     for fmt in ('%Y-%m-%d', '%d-%b-%Y', '%d-%b-%y', '%d/%m/%Y',
-                '%Y%m%d'):
+                '%Y%m%d', '%d-%m-%Y'):
         try:
             return datetime.strptime(text, fmt).date().isoformat()
         except ValueError:

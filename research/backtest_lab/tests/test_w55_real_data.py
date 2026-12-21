@@ -129,6 +129,17 @@ class IndexSeedTests(unittest.TestCase):
             parse_index_bhavcopy(index_csv('20-Nov-2025', '1'),
                                  display_name='Nifty 500')
 
+    def test_parse_index_real_dd_mm_yyyy_date(self):
+        # Real NSE ind_close_all files use DD-MM-YYYY (e.g.
+        # 'Nifty 50,20-11-2025,...'), not DD-Mon-YYYY.
+        real = (INDEX_HEAD
+                + 'Nifty Bank,20-11-2025,1,1,1,51000,0,0,0,0,0,0,0\n'
+                + 'Nifty 50,20-11-2025,26132.1,26246.65,26063.2,'
+                  '26192.15,139.5,.54,240425729,25000.17,22.8,3.56,'
+                  '1.28\n').encode()
+        self.assertEqual(parse_index_bhavcopy(real),
+                         ('2025-11-20', 26192.15))
+
     def test_index_range_idempotent_manifest_skip(self):
         files = {'ind_close_all_17112025':
                  index_csv('17-Nov-2025', '25900'),
