@@ -25,9 +25,18 @@ def zip_bytes(csv_text):
     return buf.getvalue()
 
 
+INDEX = ('Index Name,Index Date,Open Index Value,High Index Value,'
+         'Low Index Value,Closing Index Value,Points Change,'
+         'Change(%),Volume,Turnover (Rs. Cr.),P/E,P/B,Div Yield\n'
+         'Nifty 50,02-Jan-2020,12100,12200,12050,12150,10,0.08,'
+         '0,0,28,3,1.2\n')
+
+
 def partial_fetch(url, timeout_seconds=None, config=None):
     if 'cm02JAN2020' in url:
         return zip_bytes(LEGACY)
+    if 'ind_close_all_02012020' in url:
+        return INDEX.encode()
     raise IngestError('HTTP 403 fetching %s' % url)
 
 

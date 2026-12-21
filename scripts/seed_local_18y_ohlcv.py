@@ -17,7 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from research.backtest_lab import local_warehouse as warehouse
 from research.backtest_lab.bhavcopy_ingest import (
-    IngestError, file_transport, http_transport, ingest_range)
+    IngestError, file_transport, http_transport, ingest_index_range,
+    ingest_range)
 from research.backtest_lab.config import DEFAULT_CONFIG, resolve_local_db
 
 
@@ -37,6 +38,10 @@ def main(argv=None, transport=None, sleep=None):
                         help='abort after this many consecutive '
                              'ingest errors (default %d)'
                              % DEFAULT_CONFIG.max_consecutive_errors)
+    parser.add_argument('--skip-index', action='store_true',
+                        help='do not seed NIFTY50 index_bars')
+    parser.add_argument('--index-only', action='store_true',
+                        help='seed only NIFTY50 index_bars')
     parser.add_argument('--allow-partial', action='store_true',
                         help='exit 0 with errors listed in the JSON '
                              'summary when some days ingested; still '
@@ -65,9 +70,15 @@ def main(argv=None, transport=None, sleep=None):
         kwargs = {'transport': transport, 'config': config}
         if sleep is not None:
             kwargs['sleep'] = sleep
-        summary = ingest_range(conn, args.start, end,
-                               allow_partial=args.allow_partial,
-                               **kwargs)
+        summary = {}
+        if not args.index_only:
+            summary.update(ingest_range(
+                conn, args.start, end,
+                allow_partial=args.allow_partial, **kwargs))
+        if not args.skip_index:
+            summary['index'] = ingest_index_range(
+                conn, args.start, end,
+                allow_partial=args.allow_partial, **kwargs)
     except (IngestError, ValueError) as exc:
         print('seed failed: %s' % exc, file=sys.stderr)
         return 1

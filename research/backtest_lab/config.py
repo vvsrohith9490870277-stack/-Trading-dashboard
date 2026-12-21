@@ -40,6 +40,14 @@ LEGACY_BHAVCOPY_URL = (
 UDIFF_BHAVCOPY_URL = (
     'https://nsearchives.nseindia.com/content/cm/'
     'BhavCopy_NSE_CM_0_0_0_{yyyymmdd}_F_0000.csv.zip')
+# Daily index close file (all indices, one row each).  The Nifty 50
+# row feeds index_bars for benchmark scaling + regime labels; without
+# it both silently degrade to empty (W55 real-data bug).
+INDEX_BHAVCOPY_URL = (
+    'https://nsearchives.nseindia.com/content/indices/'
+    'ind_close_all_{ddmmyyyy}.csv')
+# index_bars.index_name -> display name in the index file.
+INDEX_DISPLAY_NAMES = {'NIFTY50': 'Nifty 50'}
 
 # The archive DB (paper_v1 / tradinghistory) must never be read from or
 # written to by any backtest-lab code.  Matched case-insensitively as
@@ -164,6 +172,10 @@ class BacktestConfig:
     max_snapshot_rows_per_run: int = 100
     max_candidate_signals: int = 49    # <50 Turso reads for candidates
     max_lab_symbols: int = 100          # bounded lab universe per run
+    min_lab_bars: int = 60              # EQ bars needed for universe
+    # A day where more than this fraction of equity rows are malformed
+    # is a column-mapping/header break, not isolated bad rows: raise.
+    max_skipped_bad_row_fraction: float = 0.5
     index_name: str = 'NIFTY50'
     windows: tuple = field(default=WINDOWS)
 
@@ -201,6 +213,11 @@ class BacktestConfig:
             raise ValueError('progress_every_weekdays must be >= 1')
         if self.http_throttle_seconds < 0:
             raise ValueError('http_throttle_seconds must be >= 0')
+        if self.min_lab_bars < 1:
+            raise ValueError('min_lab_bars must be >= 1')
+        if not 0 <= self.max_skipped_bad_row_fraction < 1:
+            raise ValueError(
+                'max_skipped_bad_row_fraction must be in [0, 1)')
 
     def charge_preset(self):
         return CHARGE_PRESETS[self.charges_model]

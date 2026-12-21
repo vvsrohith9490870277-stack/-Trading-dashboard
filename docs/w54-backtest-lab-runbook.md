@@ -16,7 +16,16 @@ to stdout. The seeder aborts after `--max-consecutive-errors`
 (default 10) consecutive ingest errors and throttles error paths
 too; `--allow-partial` exits 0 with errors listed when some days
 ingested (still fails if zero days). Adjusted bars are rebuilt
-even on partial progress.
+even on partial progress. The seed also populates NIFTY50
+`index_bars` from the daily `ind_close_all_DDMMYYYY.csv` file
+(benchmark scaling + regime labels need it; `--skip-index` opts
+out, `--index-only` seeds only the index). Pre-ISIN legacy days
+(blank/absent ISIN, e.g. 2008) ingest under `LEGACY:<SYMBOL>`
+keys; isolated malformed rows (DUMMY ISIN, bad OHLC) are skipped
+and counted as `skipped_bad_rows` in the JSON summary instead of
+rejecting the whole day (a mostly-malformed day still fails).
+The lab universe is liquid EQ-series ISINs only -- Bhavcopy debt
+rows (IN0... ISINs) never enter it.
 
 ```bash
 python3 scripts/seed_local_18y_ohlcv.py

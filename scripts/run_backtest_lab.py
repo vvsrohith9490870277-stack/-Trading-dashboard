@@ -60,9 +60,24 @@ def _universe(conn, symbols, config):
                 raise ValueError('no ISIN for %s' % symbol)
             isins.append(isin)
         return sorted(set(isins))
+    # Universe = liquid tradeable-series (EQ) ISINs only, most
+    # liquid first.  Bhavcopy also carries govt-debt/T-bill rows
+    # whose ISINs (IN0...) sort before equity INE... ISINs, so the
+    # old 'first N ISINs alphabetically' universe was mostly
+    # non-EQ debt that can never fill -- the trades=0 root cause
+    # on Junior Muse's real 2016-2025 warehouse (W55).
+    placeholders = ','.join('?' for _ in config.tradeable_series)
     rows = conn.execute(
-        'SELECT DISTINCT isin FROM adjusted_bars ORDER BY isin '
-        'LIMIT ?', (config.max_lab_symbols,)).fetchall()
+        'SELECT a.isin AS isin, COUNT(*) AS bars, '
+        'AVG(COALESCE(r.turnover, 0)) AS avg_turnover '
+        'FROM adjusted_bars a JOIN raw_bhavcopy r '
+        'ON r.trade_date = a.trade_date AND r.isin = a.isin '
+        'AND r.series = a.series '
+        'WHERE a.series IN (%s) AND r.volume > 0 '
+        'GROUP BY a.isin HAVING bars >= ? '
+        'ORDER BY avg_turnover DESC, a.isin LIMIT ?' % placeholders,
+        tuple(config.tradeable_series)
+        + (config.min_lab_bars, config.max_lab_symbols)).fetchall()
     return [r['isin'] for r in rows]
 
 
@@ -123,13 +138,22 @@ def run_lab(conn, store, strategy_id, symbols=None, publish=False,
         'strategy_id': sid, 'summary_hash': run_meta['summary_hash'],
         'data_snapshot_date': end_date})[:32]
     if not publish:
-        log('dry_run run_id=%s strategy=%s trades=%d windows=%d '
+        log('dry_run run_id=%s strategy=%s trades=%d open=%d '
+            'signals=%d entries=%d skipped_gap=%d skipped_qty=%d '
+            'blocked_series=%d index_bars=%d windows=%d '
             'equity_months=%d (nothing published)'
             % (run_meta['run_id'], sid, len(result.trades),
+               len(result.open_trades), result.counters['signals'],
+               result.counters['entries'],
+               result.counters['skipped_gap'],
+               result.counters['skipped_qty'],
+               result.counters['blocked_series'], len(index_bars),
                len(windows), len(equity_rows)))
         return {'status': 'dry_run', 'run': run_meta,
                 'windows': windows, 'equity': equity_rows,
-                'trades': len(result.trades)}
+                'trades': len(result.trades),
+                'counters': result.counters,
+                'index_bars': len(index_bars)}
     if store is None:
         raise ValueError('publish requires a store')
     if not schema_present(store):
@@ -143,6 +167,8 @@ def run_lab(conn, store, strategy_id, symbols=None, publish=False,
     return {'status': 'published', 'run': run_meta,
             'windows': windows, 'equity': equity_rows,
             'trades': len(result.trades),
+            'counters': result.counters,
+            'index_bars': len(index_bars),
             'rows_written': published['rows_written']}
 
 

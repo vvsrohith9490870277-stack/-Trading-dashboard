@@ -70,15 +70,18 @@ class ParserTests(unittest.TestCase):
         with self.assertRaises(ParseError):
             parse_bhavcopy('FOO,BAR\n1,2\n')
 
-    def test_bad_row_fails_closed_with_line(self):
+    def test_bad_row_skipped_counted_not_whole_day(self):
+        # W55 real-data: isolated bad-OHLC row quarantines alone.
         bad = LEGACY.replace('100,110,95,105', '100,90,95,105')
-        with self.assertRaises(ParseError) as ctx:
-            parse_bhavcopy(bad)
-        self.assertIn('line 2', str(ctx.exception))
+        result = parse_bhavcopy(bad)
+        self.assertEqual(len(result.bars), 1)
+        self.assertEqual(result.skipped_bad_rows, 1)
+        self.assertIn('line 2', result.skipped_bad_examples[0])
 
-    def test_bad_isin_fails_closed(self):
-        with self.assertRaises(ParseError):
-            parse_bhavcopy(LEGACY.replace('INE775A01035', 'XXXX'))
+    def test_bad_isin_skipped_counted_not_whole_day(self):
+        result = parse_bhavcopy(LEGACY.replace('INE775A01035', 'XXXX'))
+        self.assertEqual(len(result.bars), 1)
+        self.assertEqual(result.skipped_bad_rows, 1)
 
     def test_empty_file_fails_closed(self):
         with self.assertRaises(ParseError):

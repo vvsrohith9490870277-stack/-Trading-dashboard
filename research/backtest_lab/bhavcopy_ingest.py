@@ -22,8 +22,10 @@ from zoneinfo import ZoneInfo
 from . import local_warehouse as warehouse
 from .adjuster import rebuild_adjusted
 from .bhavcopy_parsers import (ParseError, bhavcopy_url,
-                               extract_csv_from_zip, parse_bhavcopy)
-from .config import DEFAULT_CONFIG
+                               extract_csv_from_zip,
+                               index_bhavcopy_url, parse_bhavcopy,
+                               parse_index_bhavcopy)
+from .config import DEFAULT_CONFIG, INDEX_DISPLAY_NAMES
 
 IST = ZoneInfo('Asia/Kolkata')
 
@@ -87,7 +89,7 @@ def ingest_day(conn, trade_date, transport=http_transport,
                 'skipped_manifest': True, 'sha256': sha}
     csv_bytes = extract_csv_from_zip(payload) \
         if url.endswith('.zip') else payload
-    result = parse_bhavcopy(csv_bytes)
+    result = parse_bhavcopy(csv_bytes, config)
     wrong = [b for b in result.bars
              if b.trade_date != trade_date.isoformat()]
     if wrong:
@@ -103,7 +105,10 @@ def ingest_day(conn, trade_date, transport=http_transport,
     return {'trade_date': trade_date.isoformat(), 'rows': rows,
             'skipped_manifest': False, 'sha256': sha,
             'format': result.format,
-            'skipped_non_equity': result.skipped_non_equity}
+            'skipped_non_equity': result.skipped_non_equity,
+            'skipped_bad_rows': result.skipped_bad_rows,
+            'skipped_bad_examples':
+                list(result.skipped_bad_examples)}
 
 
 def ingest_range(conn, start, end, transport=http_transport,
@@ -137,7 +142,7 @@ def ingest_range(conn, start, end, transport=http_transport,
     if end < start:
         raise ValueError('end before start')
     summary = {'days_ok': 0, 'days_skipped_manifest': 0, 'rows': 0,
-               'missing': [], 'errors': []}
+               'skipped_bad_rows': 0, 'missing': [], 'errors': []}
     weekdays = 0
     consecutive_errors = 0
     first_error = None
@@ -169,6 +174,8 @@ def ingest_range(conn, start, end, transport=http_transport,
                 else:
                     summary['days_ok'] += 1
                 summary['rows'] += result['rows']
+                summary['skipped_bad_rows'] += result.get(
+                    'skipped_bad_rows', 0)
                 consecutive_errors = 0
                 first_error = None
             except MissingDayError:
@@ -246,3 +253,114 @@ def ingest_delta(conn, today=None, max_days=None,
     return ingest_range(conn, start, today, transport, config,
                         sleep=sleep,
                         allow_all_missing=latest is not None)
+
+
+def ingest_index_day(conn, trade_date, transport=http_transport,
+                     config=DEFAULT_CONFIG, sleep=time.sleep,
+                     throttle=True):
+    """Ingest one session's NIFTY50 close into index_bars.
+
+    Manifested by URL+index name (idempotent rerun = zero writes);
+    the file's own index date must match the requested date.
+    """
+    if isinstance(trade_date, str):
+        trade_date = date.fromisoformat(trade_date)
+    display = INDEX_DISPLAY_NAMES.get(config.index_name)
+    if display is None:
+        raise IngestError('no index display name for %r'
+                          % (config.index_name,))
+    url = index_bhavcopy_url(trade_date)
+    payload = transport(url, config=config)
+    sha = hashlib.sha256(payload).hexdigest()
+    key = url + '#' + config.index_name
+    if warehouse.manifest_sha(conn, key) == sha:
+        return {'trade_date': trade_date.isoformat(), 'rows': 0,
+                'skipped_manifest': True, 'sha256': sha}
+    file_date, close = parse_index_bhavcopy(payload, display)
+    if file_date != trade_date.isoformat():
+        raise IngestError(
+            'index file for %s is dated %s' % (trade_date, file_date))
+    warehouse.upsert_index_bar(conn, config.index_name, file_date,
+                               close)
+    warehouse.record_manifest(conn, key, sha, file_date, 1,
+                              _now_iso())
+    if throttle and config.http_throttle_seconds > 0:
+        sleep(config.http_throttle_seconds)
+    return {'trade_date': file_date, 'rows': 1,
+            'skipped_manifest': False, 'sha256': sha, 'close': close}
+
+
+def ingest_index_range(conn, start, end, transport=http_transport,
+                       config=DEFAULT_CONFIG, sleep=time.sleep,
+                       allow_partial=False, progress_stream=None):
+    """Seed index_bars over [start, end] weekdays.
+
+    Same resilience contract as ingest_range: 404 holidays reported
+    as missing, error paths throttled, consecutive-error circuit
+    breaker, zero-days fails closed unless allow_partial with some
+    progress.  Progress to stderr; summary is JSON-safe.
+    """
+    if isinstance(start, str):
+        start = date.fromisoformat(start)
+    if isinstance(end, str):
+        end = date.fromisoformat(end)
+    if end < start:
+        raise ValueError('end before start')
+    summary = {'index_name': config.index_name, 'days_ok': 0,
+               'days_skipped_manifest': 0, 'rows': 0,
+               'missing': [], 'errors': []}
+    stream = sys.stderr if progress_stream is None else progress_stream
+    consecutive_errors = 0
+    first_error = None
+    day = start
+    while day <= end:
+        if day.weekday() < 5:
+            try:
+                result = ingest_index_day(conn, day, transport,
+                                          config, sleep=sleep)
+                if result['skipped_manifest']:
+                    summary['days_skipped_manifest'] += 1
+                else:
+                    summary['days_ok'] += 1
+                summary['rows'] += result['rows']
+                consecutive_errors = 0
+                first_error = None
+            except MissingDayError:
+                summary['missing'].append(day.isoformat())
+                consecutive_errors = 0
+                first_error = None
+            except (IngestError, ParseError) as exc:
+                summary['errors'].append(
+                    {'trade_date': day.isoformat(), 'error': str(exc)})
+                if consecutive_errors == 0:
+                    first_error = (day.isoformat(), str(exc))
+                consecutive_errors += 1
+                if config.http_throttle_seconds > 0:
+                    sleep(config.http_throttle_seconds)
+                if consecutive_errors >= config.max_consecutive_errors:
+                    if stream:
+                        print('[seed-index] %s abort=consecutive_'
+                              'errors' % day, file=stream)
+                    err = IngestError(
+                        'aborting index seed after %d consecutive '
+                        'errors (%s..%s), first: %s, last: %s'
+                        % (consecutive_errors, first_error[0],
+                           day.isoformat(), first_error[1], exc))
+                    err.summary = summary
+                    raise err
+        day += timedelta(days=1)
+    if summary['days_ok'] == 0 \
+            and summary['days_skipped_manifest'] == 0:
+        err = IngestError(
+            'no index days ingested in %s..%s (missing=%d errors=%d)'
+            % (start, end, len(summary['missing']),
+               len(summary['errors'])))
+        err.summary = summary
+        raise err
+    if summary['errors'] and not allow_partial:
+        err = IngestError(
+            'index ingest errors on %d day(s), first: %s'
+            % (len(summary['errors']), summary['errors'][0]))
+        err.summary = summary
+        raise err
+    return summary
