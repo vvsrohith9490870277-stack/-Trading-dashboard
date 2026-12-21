@@ -5,7 +5,7 @@ import {
   actionSheetMode, actionableBuys, daysHeld, distanceToStopPct,
   gttLimitPrice, maxEntryPrice, ntfyHealth, orderText, riskFirstQty,
 } from '../src/actionSheet';
-import {ActionSheetView} from '../src/ActionSheet';
+import ActionSheet, {ActionSheetView} from '../src/ActionSheet';
 import Sev1Banner from '../src/Sev1Banner';
 import {TopPicksPanel} from '../src/Beginner';
 import App from '../src/App';
@@ -180,5 +180,78 @@ describe('W55 live strategy edge', () => {
     fireEvent.click(screen.getByRole('button',{name:/Backtest: stock N=3/}));
     expect(screen.getByText(/Strategy edge: PF 1\.80/)).toBeInTheDocument();
     expect(screen.getByText(/Low sample/)).toBeInTheDocument();
+  });
+});
+
+// Container wiring: the default ActionSheet (not just the view) must fetch
+// view=signal_backtest for the picks bar_date and pass strategy_edges
+// through to the BuyCard badge. Every fetch is mocked; any unmocked path
+// throws, so these tests make zero live network calls.
+describe('W55 ActionSheet container strategy edge', () => {
+  const snapshot = {strategy_id: 7, symbol: 'AAA', runner_id: 'junior-muse', stock_trades_n: 3, low_sample_flag: 1, stock_listing_year: 2015};
+  const stubFetch = signalBacktest => {
+    const fetchMock = vi.fn(async url => {
+      const u = String(url);
+      if (u.includes('view=signal_backtest')) return signalBacktest(u);
+      if (u.includes('view=toppicks')) return {ok: true, json: async () => picksEnv([pick()])};
+      if (u.includes('view=positions')) return {ok: true, json: async () => ({rows: [], total: 0})};
+      if (u.includes('view=insights')) return {ok: true, json: async () => ({rows: [], summary: {open_sev1: 0}})};
+      if (u.includes('view=regime')) return {ok: true, json: async () => ({rows: [{trade_date: '2026-12-18', regime: 'bull', inputs: {}}]})};
+      throw new Error(`unexpected fetch ${u}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  };
+  const renderContainer = () => render(<ActionSheet refreshKey={0} now={new Date('2026-12-19T04:00:00Z')} />);
+
+  it('mocked signal_backtest strategy_edges reach the BuyCard as the live 5Y edge, not the fallback', async () => {
+    const fetchMock = stubFetch(async () => ({ok: true, json: async () => ({
+      ok: true, status: 'ready', view: 'signal_backtest', trade_date: '2026-12-18',
+      snapshots: [snapshot],
+      strategy_edges: [{strategy_id: '7', window: '5Y', profit_factor: 1.8, win_pct: 55, closed_trades: 120}],
+    })}));
+    renderContainer();
+    const badge = await screen.findByRole('button', {name: /Backtest: stock N=3/});
+    expect(fetchMock.mock.calls.map(([url]) => String(url)))
+      .toContain('/api/dashboard?view=signal_backtest&trade_date=2026-12-18');
+    fireEvent.click(badge);
+    expect(screen.getByText(/Strategy edge: PF 1\.80 · win 55\.0% · N=120\./)).toBeInTheDocument();
+    expect(screen.queryByText(/Strategy edge: see Backtest Lab/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Backtest pending')).not.toBeInTheDocument();
+  });
+
+  it('signal_backtest fetch failure degrades to Backtest pending and keeps the buy card', async () => {
+    stubFetch(async () => { throw new Error('network down'); });
+    renderContainer();
+    expect(await screen.findByText('Backtest pending')).toBeInTheDocument();
+    await act(async () => {}); // let the rejected read settle
+    expect(screen.getByText('Morning action sheet.')).toBeInTheDocument();
+    expect(screen.getByRole('heading', {name: 'AAA'})).toBeInTheDocument();
+    expect(screen.getByText('Backtest pending')).toBeInTheDocument();
+    expect(screen.queryByText(/Strategy edge: PF/)).not.toBeInTheDocument();
+  });
+
+  it('empty strategy_edges degrades to the see-Backtest-Lab fallback and keeps the buy card', async () => {
+    stubFetch(async () => ({ok: true, json: async () => ({
+      ok: true, status: 'ready', view: 'signal_backtest', trade_date: '2026-12-18',
+      snapshots: [snapshot], strategy_edges: [],
+    })}));
+    renderContainer();
+    const badge = await screen.findByRole('button', {name: /Backtest: stock N=3/});
+    fireEvent.click(badge);
+    expect(screen.getByText(/Strategy edge: see Backtest Lab\./)).toBeInTheDocument();
+    expect(screen.getByRole('heading', {name: 'AAA'})).toBeInTheDocument();
+    expect(screen.queryByText(/Strategy edge: PF/)).not.toBeInTheDocument();
+  });
+
+  it('empty signal_backtest payload degrades to Backtest pending and keeps the buy card', async () => {
+    stubFetch(async () => ({ok: true, json: async () => ({})}));
+    renderContainer();
+    expect(await screen.findByText('Backtest pending')).toBeInTheDocument();
+    await act(async () => {}); // let the empty read settle
+    expect(screen.getByText('Morning action sheet.')).toBeInTheDocument();
+    expect(screen.getByRole('heading', {name: 'AAA'})).toBeInTheDocument();
+    expect(screen.getByText('Backtest pending')).toBeInTheDocument();
+    expect(screen.queryByText(/Strategy edge: PF/)).not.toBeInTheDocument();
   });
 });
