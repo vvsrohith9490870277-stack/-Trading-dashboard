@@ -5,8 +5,10 @@ throttling, tests use an in-memory/file fake.  No test ever touches
 the network, and this module never reads Turso.
 
 Idempotency: every fetched file is SHA-256 manifested by source key
-(URL or file name).  A rerun whose manifest SHA matches skips the
-parse/upsert entirely; a changed file re-upserts by primary key.
+(URL or file name).  A rerun skips manifested days BEFORE any HTTP
+call (zero network for already-seeded days, so top-ups cannot trip
+upstream rate blocks); pass force_refetch=True to re-download and
+re-check the SHA explicitly.
 Missing days (holidays) are reported explicitly, never silently
 treated as success, and a range where every day is missing fails.
 """
@@ -73,15 +75,23 @@ def _now_iso():
 
 
 def ingest_day(conn, trade_date, transport=http_transport,
-               config=DEFAULT_CONFIG, sleep=time.sleep, throttle=True):
+               config=DEFAULT_CONFIG, sleep=time.sleep, throttle=True,
+               force_refetch=False):
     """Ingest one session.  Returns a result dict.
 
-    ``skipped_manifest`` is True when the file SHA already matches the
-    manifest (idempotent rerun, zero writes).
+    ``skipped_manifest`` is True when the day is already manifested:
+    by default that check happens BEFORE any transport call (zero
+    HTTP, zero sleep).  With ``force_refetch=True`` the file is
+    re-downloaded and skipped only when its SHA still matches.
     """
     if isinstance(trade_date, str):
         trade_date = date.fromisoformat(trade_date)
     url = bhavcopy_url(trade_date, config)
+    if not force_refetch:
+        manifested = warehouse.manifest_sha(conn, url)
+        if manifested is not None:
+            return {'trade_date': trade_date.isoformat(), 'rows': 0,
+                    'skipped_manifest': True, 'sha256': manifested}
     payload = transport(url, config=config)
     sha = hashlib.sha256(payload).hexdigest()
     if warehouse.manifest_sha(conn, url) == sha:
@@ -114,7 +124,8 @@ def ingest_day(conn, trade_date, transport=http_transport,
 def ingest_range(conn, start, end, transport=http_transport,
                  config=DEFAULT_CONFIG, sleep=time.sleep,
                  rebuild=True, allow_all_missing=False,
-                 allow_partial=False, progress_stream=None):
+                 allow_partial=False, progress_stream=None,
+                 force_refetch=False):
     """Ingest every weekday in [start, end] ascending.
 
     Weekends are skipped by calendar; weekday 404s are collected as
@@ -168,7 +179,8 @@ def ingest_range(conn, start, end, transport=http_transport,
             weekdays += 1
             try:
                 result = ingest_day(conn, day, transport, config,
-                                    sleep=sleep)
+                                    sleep=sleep,
+                                    force_refetch=force_refetch)
                 if result['skipped_manifest']:
                     summary['days_skipped_manifest'] += 1
                 else:
@@ -231,7 +243,7 @@ def ingest_range(conn, start, end, transport=http_transport,
 
 def ingest_delta(conn, today=None, max_days=None,
                  transport=http_transport, config=DEFAULT_CONFIG,
-                 sleep=time.sleep):
+                 sleep=time.sleep, force_refetch=False):
     """Nightly delta: from the day after the latest stored bar (or
     ``max_days`` back on an empty warehouse) through ``today`` IST."""
     if today is None:
@@ -252,16 +264,20 @@ def ingest_delta(conn, today=None, max_days=None,
     # nothing still fails loudly.
     return ingest_range(conn, start, today, transport, config,
                         sleep=sleep,
-                        allow_all_missing=latest is not None)
+                        allow_all_missing=latest is not None,
+                        force_refetch=force_refetch)
 
 
 def ingest_index_day(conn, trade_date, transport=http_transport,
                      config=DEFAULT_CONFIG, sleep=time.sleep,
-                     throttle=True):
+                     throttle=True, force_refetch=False):
     """Ingest one session's NIFTY50 close into index_bars.
 
-    Manifested by URL+index name (idempotent rerun = zero writes);
-    the file's own index date must match the requested date.
+    Manifested by URL+index name; manifested days skip BEFORE any
+    transport call unless ``force_refetch=True``.  The file's own
+    index date must match the requested date, except NSE's known
+    April 2023 month-first files (day/month swapped), which are
+    normalized to the requested date.
     """
     if isinstance(trade_date, str):
         trade_date = date.fromisoformat(trade_date)
@@ -270,16 +286,32 @@ def ingest_index_day(conn, trade_date, transport=http_transport,
         raise IngestError('no index display name for %r'
                           % (config.index_name,))
     url = index_bhavcopy_url(trade_date)
+    key = url + '#' + config.index_name
+    if not force_refetch:
+        manifested = warehouse.manifest_sha(conn, key)
+        if manifested is not None:
+            return {'trade_date': trade_date.isoformat(), 'rows': 0,
+                    'skipped_manifest': True, 'sha256': manifested}
     payload = transport(url, config=config)
     sha = hashlib.sha256(payload).hexdigest()
-    key = url + '#' + config.index_name
     if warehouse.manifest_sha(conn, key) == sha:
         return {'trade_date': trade_date.isoformat(), 'rows': 0,
                 'skipped_manifest': True, 'sha256': sha}
     file_date, close = parse_index_bhavcopy(payload, display)
+    normalized = False
     if file_date != trade_date.isoformat():
-        raise IngestError(
-            'index file for %s is dated %s' % (trade_date, file_date))
+        parsed = date.fromisoformat(file_date)
+        if (parsed.year == trade_date.year
+                and parsed.month == trade_date.day
+                and parsed.day == trade_date.month):
+            # NSE April 2023: file content is MM-DD-YYYY inside a
+            # DDMMYYYY-named file; the close belongs to trade_date.
+            file_date = trade_date.isoformat()
+            normalized = True
+        else:
+            raise IngestError(
+                'index file for %s is dated %s'
+                % (trade_date, file_date))
     warehouse.upsert_index_bar(conn, config.index_name, file_date,
                                close)
     warehouse.record_manifest(conn, key, sha, file_date, 1,
@@ -287,12 +319,14 @@ def ingest_index_day(conn, trade_date, transport=http_transport,
     if throttle and config.http_throttle_seconds > 0:
         sleep(config.http_throttle_seconds)
     return {'trade_date': file_date, 'rows': 1,
-            'skipped_manifest': False, 'sha256': sha, 'close': close}
+            'skipped_manifest': False, 'sha256': sha, 'close': close,
+            'date_normalized': normalized}
 
 
 def ingest_index_range(conn, start, end, transport=http_transport,
                        config=DEFAULT_CONFIG, sleep=time.sleep,
-                       allow_partial=False, progress_stream=None):
+                       allow_partial=False, progress_stream=None,
+                       force_refetch=False):
     """Seed index_bars over [start, end] weekdays.
 
     Same resilience contract as ingest_range: 404 holidays reported
@@ -316,8 +350,9 @@ def ingest_index_range(conn, start, end, transport=http_transport,
     while day <= end:
         if day.weekday() < 5:
             try:
-                result = ingest_index_day(conn, day, transport,
-                                          config, sleep=sleep)
+                result = ingest_index_day(
+                    conn, day, transport, config, sleep=sleep,
+                    force_refetch=force_refetch)
                 if result['skipped_manifest']:
                     summary['days_skipped_manifest'] += 1
                 else:

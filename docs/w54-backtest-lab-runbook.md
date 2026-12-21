@@ -25,7 +25,13 @@ keys; isolated malformed rows (DUMMY ISIN, bad OHLC) are skipped
 and counted as `skipped_bad_rows` in the JSON summary instead of
 rejecting the whole day (a mostly-malformed day still fails).
 The lab universe is liquid EQ-series ISINs only -- Bhavcopy debt
-rows (IN0... ISINs) never enter it.
+rows (IN0... ISINs) never enter it, ranked by average turnover
+over the most recent 365 calendar days (indexed single-table
+query; full-history ranking is never run). Top-up seeds are
+cheap: already-manifested days (equity and index) are skipped
+before any HTTP call, so re-running `--start 2016-01-01` only
+downloads missing days. `--force-refetch` re-downloads manifested
+days and re-checks their SHA explicitly.
 
 ```bash
 python3 scripts/seed_local_18y_ohlcv.py

@@ -42,6 +42,10 @@ def main(argv=None, transport=None, sleep=None):
                         help='do not seed NIFTY50 index_bars')
     parser.add_argument('--index-only', action='store_true',
                         help='seed only NIFTY50 index_bars')
+    parser.add_argument('--force-refetch', action='store_true',
+                        help='re-download already-manifested days '
+                             'and re-check their SHA (default: '
+                             'manifested days make zero HTTP calls)')
     parser.add_argument('--allow-partial', action='store_true',
                         help='exit 0 with errors listed in the JSON '
                              'summary when some days ingested; still '
@@ -67,7 +71,8 @@ def main(argv=None, transport=None, sleep=None):
             if args.source_dir else http_transport
     conn = warehouse.connect(resolve_local_db(args.local_db))
     try:
-        kwargs = {'transport': transport, 'config': config}
+        kwargs = {'transport': transport, 'config': config,
+                  'force_refetch': args.force_refetch}
         if sleep is not None:
             kwargs['sleep'] = sleep
         summary = {}

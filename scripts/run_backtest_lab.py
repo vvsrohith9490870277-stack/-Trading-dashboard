@@ -17,7 +17,7 @@ import argparse
 import dataclasses
 import os
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -49,6 +49,25 @@ def _index_bars(conn, config):
         (config.index_name,))]
 
 
+# Recent-window span for universe liquidity ranking.  Ranking over
+# the full 10-18y history joined adjusted_bars x raw_bhavcopy across
+# ~5M rows each (32+ min, 21 GB read on Junior Muse's warehouse);
+# the last 365 calendar days decide current liquidity just as well.
+UNIVERSE_WINDOW_DAYS = 365
+
+
+def _universe_query(config):
+    placeholders = ','.join('?' for _ in config.tradeable_series)
+    return (
+        'SELECT isin, COUNT(*) AS bars, '
+        'AVG(COALESCE(turnover, 0)) AS avg_turnover '
+        'FROM raw_bhavcopy '
+        'WHERE series IN (%s) AND trade_date >= ? '
+        'AND trade_date <= ? AND volume > 0 '
+        'GROUP BY isin HAVING bars >= ? '
+        'ORDER BY avg_turnover DESC, isin LIMIT ?' % placeholders)
+
+
 def _universe(conn, symbols, config):
     if symbols:
         isins = []
@@ -61,25 +80,30 @@ def _universe(conn, symbols, config):
             isins.append(isin)
         return sorted(set(isins))
     # Universe = liquid tradeable-series (EQ) ISINs only, most
-    # liquid first.  Bhavcopy also carries govt-debt/T-bill rows
-    # whose ISINs (IN0...) sort before equity INE... ISINs, so the
-    # old 'first N ISINs alphabetically' universe was mostly
-    # non-EQ debt that can never fill -- the trades=0 root cause
-    # on Junior Muse's real 2016-2025 warehouse (W55).
-    placeholders = ','.join('?' for _ in config.tradeable_series)
+    # liquid first, ranked on the recent window only (single-table
+    # indexed query on raw_bhavcopy; no adjusted_bars join).  Bhavcopy
+    # also carries govt-debt/T-bill rows whose ISINs (IN0...) sort
+    # before equity INE... ISINs, so an alphabetical universe was
+    # mostly non-EQ debt that can never fill (W55 trades=0).
+    latest = warehouse.latest_trade_date(conn)
+    if latest is None:
+        return []
+    latest_day = date.fromisoformat(latest)
+    window_start = latest_day - timedelta(
+        days=UNIVERSE_WINDOW_DAYS - 1)
+    earliest_row = conn.execute(
+        'SELECT MIN(trade_date) AS d FROM raw_bhavcopy').fetchone()
+    earliest = earliest_row['d'] if earliest_row is not None else None
+    if earliest is not None and date.fromisoformat(earliest) \
+            > window_start:
+        # Warehouse span shorter than the window: rank over all of it.
+        window_start = date.fromisoformat(earliest)
     rows = conn.execute(
-        'SELECT a.isin AS isin, COUNT(*) AS bars, '
-        'AVG(COALESCE(r.turnover, 0)) AS avg_turnover '
-        'FROM adjusted_bars a JOIN raw_bhavcopy r '
-        'ON r.trade_date = a.trade_date AND r.isin = a.isin '
-        'AND r.series = a.series '
-        'WHERE a.series IN (%s) AND r.volume > 0 '
-        'GROUP BY a.isin HAVING bars >= ? '
-        'ORDER BY avg_turnover DESC, a.isin LIMIT ?' % placeholders,
+        _universe_query(config),
         tuple(config.tradeable_series)
-        + (config.min_lab_bars, config.max_lab_symbols)).fetchall()
+        + (window_start.isoformat(), latest,
+           config.min_lab_bars, config.max_lab_symbols)).fetchall()
     return [r['isin'] for r in rows]
-
 
 def run_lab(conn, store, strategy_id, symbols=None, publish=False,
             host_role='senior-muse', created_at=None, code_sha='local',

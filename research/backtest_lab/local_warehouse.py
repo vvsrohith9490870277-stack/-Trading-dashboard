@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS raw_bhavcopy (
 );
 CREATE INDEX IF NOT EXISTS raw_bhavcopy_isin_date_idx
   ON raw_bhavcopy(isin, trade_date);
+CREATE INDEX IF NOT EXISTS raw_bhavcopy_series_date_idx
+  ON raw_bhavcopy(series, trade_date, isin, volume, turnover);
 CREATE TABLE IF NOT EXISTS symbol_alias (
   isin TEXT NOT NULL, symbol TEXT NOT NULL,
   valid_from TEXT NOT NULL, valid_to TEXT, source TEXT NOT NULL,
