@@ -11,6 +11,9 @@
 // do not exist yet and read as empty, not zero-filled performance.
 // Every query is a namespace/PK seek with an explicit LIMIT; each view
 // runs at most 2 statements here (+1 summary probe in server/data.mjs).
+// Overview reads trades aggregates + latest daily equity in one UNION
+// statement and reports a factual shadowStatus/emptyReason when the
+// shadow tables hold no rows for the evidence mode.
 import {ADAPTIVE_BOOK, ADAPTIVE_NAMESPACE, ADAPTIVE_STRATEGY_IDS, ADAPTIVE_REGISTRY_LIMIT} from './books.mjs';
 import {PUBLIC_LABELS} from './capped-ledger.mjs';
 import instruments from './instruments.json' with {type: 'json'};
@@ -32,10 +35,14 @@ const TRADES_AGG = `SELECT strategy,SUM(CASE WHEN exit_date IS NOT NULL THEN 1 E
 // Newest daily equity rows first (PK namespace seek), capped at a year
 // of book-level points after per-day aggregation in JS.
 const DAILY = `SELECT strategy,trade_date,equity_paise FROM adaptive_candidate_daily WHERE namespace=? AND mode=? ORDER BY trade_date DESC,strategy LIMIT 366`;
+// Overview needs trades aggregates AND latest daily equity within the
+// <=3-statement budget (incl. the data.mjs summary probe), so both are
+// read in one UNION ALL statement, split by the kind discriminator.
+const OVERVIEW_AGG_DAILY = `SELECT * FROM (SELECT 'trade' AS kind,strategy,SUM(CASE WHEN exit_date IS NOT NULL THEN 1 ELSE 0 END) AS closed_trades,SUM(CASE WHEN exit_date IS NOT NULL AND net_pnl_paise>0 THEN 1 ELSE 0 END) AS wins,COALESCE(SUM(CASE WHEN exit_date IS NOT NULL THEN net_pnl_paise ELSE 0 END),0) AS net_pnl_paise,SUM(CASE WHEN exit_date IS NULL THEN 1 ELSE 0 END) AS open_positions,AVG(CASE WHEN exit_date IS NOT NULL THEN julianday(exit_date)-julianday(entry_date) END) AS average_hold_days,NULL AS trade_date,NULL AS equity_paise FROM adaptive_candidate_trades WHERE namespace=? AND mode=? GROUP BY strategy ORDER BY strategy LIMIT ${ADAPTIVE_REGISTRY_LIMIT}) UNION ALL SELECT * FROM (SELECT 'daily' AS kind,strategy,NULL,NULL,NULL,NULL,NULL,trade_date,equity_paise FROM adaptive_candidate_daily WHERE namespace=? AND mode=? ORDER BY trade_date DESC,strategy LIMIT 366)`;
 const OPEN_WHERE = 'namespace=? AND mode=? AND exit_date IS NULL AND (? IS NULL OR strategy=?) AND (? IS NULL OR entry_date=?)';
 const CLOSED_WHERE = 'namespace=? AND mode=? AND exit_date IS NOT NULL AND (? IS NULL OR strategy=?) AND (? IS NULL OR exit_date=?)';
 export const ADAPTIVE_SQL = Object.freeze({
-  overviewTrades: TRADES_AGG,
+  overviewTrades: OVERVIEW_AGG_DAILY,
   overviewPositions: `SELECT strategy,symbol,qty,entry_price,entry_date FROM adaptive_candidate_trades WHERE ${OPEN_WHERE} ORDER BY strategy,symbol,entry_date LIMIT ? OFFSET ?`,
   analyticsTrades: TRADES_AGG,
   analyticsDaily: DAILY,
@@ -99,6 +106,18 @@ function dailyPoints(rows) {
   return [...byDay.entries()].sort((a, b) => a[0].localeCompare(b[0]))
     .map(([day, equityPaise]) => ({day, equity_paise: equityPaise}));
 }
+function latestEquityByStrategy(rows) {
+  // Rows arrive newest-first (DAILY order); first row per strategy is
+  // its latest equity. Strategies with no daily row stay absent (null
+  // downstream), never zero-filled.
+  const by = new Map();
+  for (const r of rows) {
+    const id = int(r.strategy), equity = int(r.equity_paise);
+    if (id === null || equity === null || typeof r.trade_date !== 'string') continue;
+    if (!by.has(id)) by.set(id, {equity_paise: equity, trade_date: r.trade_date});
+  }
+  return by;
+}
 async function readAggregates(select, mode) {
   const [tradeRows, dailyRows] = await Promise.all([
     safeSelect(select, TRADES_AGG, [NS, mode]),
@@ -124,16 +143,38 @@ export async function readAdaptiveView(options, select, now, market, day) {
   if (ADAPTIVE_NA_VIEWS.includes(options.view)) return notApplicable(options, now, market);
   const head = base(options, now, market);
   if (options.view === 'overview') {
-    const [tradeRows, openRows] = await Promise.all([
-      safeSelect(select, TRADES_AGG, [NS, mode]),
+    const [aggDailyRows, openRows] = await Promise.all([
+      safeSelect(select, OVERVIEW_AGG_DAILY, [NS, mode, NS, mode]),
       safeSelect(select, ADAPTIVE_SQL.overviewPositions, [NS, mode, null, null, null, null, 20, 0]),
     ]);
+    const tradeRows = aggDailyRows.filter(r => r.kind === 'trade');
+    const dailyRows = aggDailyRows.filter(r => r.kind === 'daily');
     const {per, totals, averageHoldDays} = aggregates(tradeRows);
-    // Daily equity history lives in the analytics view; overview stays
-    // within its statement budget and never invents a snapshot.
-    const history = [];
+    const latestEquity = latestEquityByStrategy(dailyRows);
+    const history = dailyPoints(dailyRows);
+    const hasShadowRows = dailyRows.length > 0 || totals.closed_trades > 0 || totals.open_positions > 0;
+    const shadowEquityPaise = latestEquity.size
+      ? [...latestEquity.values()].reduce((a, v) => a + v.equity_paise, 0) : null;
+    const latestTradeDate = dailyRows.reduce(
+      (a, r) => (typeof r.trade_date === 'string' && (a === null || r.trade_date > a) ? r.trade_date : a), null);
+    // Factual empty state: no daily/trade rows for this evidence mode
+    // means no shadow run has written yet (e.g. adaptive_eod blocked
+    // on the archive). The block reason itself is not stored in these
+    // tables, so it is not invented here.
+    const shadow = {
+      shadowStatus: hasShadowRows ? 'available' : 'empty',
+      emptyReason: hasShadowRows ? null
+        : 'No adaptive shadow rows yet — no shadow run has written results for this evidence yet.',
+      equity_paise: shadowEquityPaise,
+      equity: shadowEquityPaise === null ? null : shadowEquityPaise / 100,
+      net_pnl_paise: totals.net_pnl_paise,
+      open_positions: totals.open_positions,
+      closed_trades: totals.closed_trades,
+      latest_trade_date: latestTradeDate,
+    };
     return {
-      ...head, day, cappedLedger: null, publicLabels: PUBLIC_LABELS,
+      ...head, day, cappedLedger: null, publicLabels: PUBLIC_LABELS, shadow,
+      shadowStatus: shadow.shadowStatus, emptyReason: shadow.emptyReason,
       totals: {
         filledOrders: 0, closedTrades: totals.closed_trades, todayFills: 0,
         openPositions: totals.open_positions, realized: totals.net_pnl_paise / 100,
@@ -141,6 +182,7 @@ export async function readAdaptiveView(options, select, now, market, day) {
         total: totals.open_positions ? null : totals.net_pnl_paise / 100,
         daily: null, staleMarks: totals.open_positions, missingMarks: totals.open_positions,
         pendingSignals: 0,
+        equity: shadow.equity, equity_paise: shadow.equity_paise,
       },
       closedStats: {
         count: totals.closed_trades,
@@ -152,6 +194,10 @@ export async function readAdaptiveView(options, select, now, market, day) {
         strategy: p.strategy, closedTrades: p.closed_trades,
         winRate: p.closed_trades ? p.wins / p.closed_trades * 100 : null,
         realized: p.net_pnl_paise / 100, openPositions: p.open_positions,
+        netPnlPaise: p.net_pnl_paise,
+        equityPaise: latestEquity.get(p.strategy)?.equity_paise ?? null,
+        equity: latestEquity.has(p.strategy) ? latestEquity.get(p.strategy).equity_paise / 100 : null,
+        tradeDate: latestEquity.get(p.strategy)?.trade_date ?? null,
       })),
       dailyHistory: history, latestSnapshot: history.at(-1) ?? null,
       recentFills: [], recentSignals: [], lastRuns: [], quoteAudit: [],

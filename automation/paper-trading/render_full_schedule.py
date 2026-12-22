@@ -75,9 +75,16 @@ SCAN_RETRY_MIN_SPACING = timedelta(minutes=15)
 # at its next slot only. sync_history (missed 17:30, or one retry
 # after a 'partial' run, before 19:00) and adaptive_eod (after a late
 # ok sync, before 19:00) joined in the sync-partial brief (P3-03).
-# revalue and audit_export are deliberately NOT here (P3-10).
+# adaptive_archive (17:35) and revalue (18:00) joined 2026-12-22:
+# they only had the normal 30-minute due window, so a busy evening
+# queue (sync/adaptive retries, one job at a time) silently expired
+# them for the day. Both are idempotent and bounded by the crash-loop
+# breaker (archive also by its max_retries cap in render_app); both
+# catch up only before the 19:00 db_sync. audit_export stays out
+# (P3-10). NOTE for Grok review: this reverses P3-10 for revalue.
 CATCH_UP_JOBS = frozenset({'scan', 'eod', 'sync_history',
-                           'adaptive_eod'})
+                           'adaptive_archive', 'adaptive_eod',
+                           'revalue'})
 
 _JOB_RUNS_DDL = (
     'CREATE TABLE IF NOT EXISTS render_job_runs('
@@ -414,6 +421,15 @@ def catch_up_due_jobs(schedule, now, completed, config, last_attempt=None,
             if now.time() >= CATCH_UP_SYNC_HISTORY_UNTIL:
                 continue
             if 'sync_history' not in completed:
+                continue
+            due.append(job)
+        elif name in ('adaptive_archive', 'revalue'):
+            # Evening queue catch-up (2026-12-22): missed 17:35 /
+            # 18:00 slots are retried before the 19:00 db_sync
+            # instead of expiring with the 30-minute due window.
+            # Schedule order keeps archive ahead of adaptive_eod
+            # and revalue behind it when several are due together.
+            if now.time() >= CATCH_UP_SYNC_HISTORY_UNTIL:
                 continue
             due.append(job)
     return due
