@@ -591,6 +591,49 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(reason,
                          'write failed: TursoError:SQLITE_ERROR')
 
+    def test_summary_names_first_error_and_survives_tail(self):
+        self._seed_mixed()
+
+        class FailingTarget:
+            def batch(self, statements):
+                raise dds.TursoError('HTTP_403')
+
+        report, code = self._run(targets=[('db1', FailingTarget()),
+                                          ('db3', FailingTarget())])
+        self.assertEqual(code, 3)
+        summary = report['summary']
+        self.assertEqual(list(report.keys())[-1], 'summary')
+        for name in ('db1', 'db3'):
+            self.assertEqual(summary['targets'][name]['written'], 0)
+            self.assertEqual(
+                summary['targets'][name]['first_error'],
+                'TursoError:HTTP_403')
+            self.assertGreater(
+                summary['targets'][name]['failed_count'], 3)
+        line = json.dumps({'db_sync_summary': summary})
+        self.assertLess(len(line), 500)
+        # The tail the supervisor keeps must contain the error.
+        tail = (json.dumps(report) + '\n' + line)[-2000:]
+        self.assertIn('TursoError:HTTP_403', tail)
+
+    def test_dead_target_fails_fast_after_three_same_errors(self):
+        self._seed_mixed()
+        calls = []
+
+        class FailingTarget:
+            def batch(self, statements):
+                calls.append(1)
+                raise dds.TursoError('HTTP_401')
+
+        report, code = self._run(targets=[('db1', FailingTarget())])
+        self.assertEqual(code, 3)
+        # Not ~40 table attempts: stops after 3 same-error failures.
+        self.assertEqual(len(calls), 3)
+        reasons = [t.get('reason') or '' for t in
+                   report['targets']['db1']['tables'].values()]
+        self.assertTrue(any(r.startswith('target dead')
+                            for r in reasons))
+
     def test_source_read_error_preserves_turso_code(self):
         self._seed_signals()
         real_query = self.source.query
