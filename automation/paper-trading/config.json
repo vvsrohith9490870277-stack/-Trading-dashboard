@@ -5,6 +5,7 @@
   "position_mark_stale_seconds": 180,
   "max_signal_age_sessions": 1,
   "poll_seconds": 30,
+  "worker_lock_retry_seconds": 2,
   "holidays": [
     "2026-11-10",
     "2026-11-24",

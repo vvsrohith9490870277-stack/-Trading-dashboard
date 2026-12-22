@@ -91,6 +91,24 @@ class AutomationTests(unittest.TestCase):
  def test_worker_singleton_lock(self):
   with (e.ROOT/'monitor.lock').open('a+') as lock:
    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);self.assertEqual(a.worker(e,self.db,max_polls=1)['status'],'already_running')
+ def test_worker_lock_wait_retries_short_not_full_poll(self):
+  # 21/22 Dec: scan_finalise held engine.lock past 09:15; sleeping
+  # poll_seconds after each failed lock attempt pushed the first
+  # monitor check past the 120 s grace. Lock waits must retry on
+  # worker_lock_retry_seconds, then poll as soon as the lock frees.
+  delays=[]
+  lock=(a.rm.state_path(e.ROOT,'engine.lock')).open('a+')
+  fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+  def release_after_first_nap(seconds):
+   delays.append(seconds)
+   if len(delays)==1:lock.close()
+  try:
+   r=a.worker(e,self.db,sleep=release_after_first_nap,max_polls=1,api_factory=lambda:object())
+  finally:
+   if not lock.closed:lock.close()
+  self.assertEqual(delays[0],e.CFG['worker_lock_retry_seconds'])
+  self.assertLess(delays[0],e.CFG['poll_seconds'])
+  self.assertEqual(r['polls'],1)
  def test_worker_auth_pause_no_retry(self):
   with patch.object(e,'monitor',side_effect=RuntimeError('auth_circuit_open_30min')) as m:
    r=a.worker(e,self.db,sleep=lambda _:None,max_polls=4,api_factory=lambda:object());self.assertEqual(m.call_count,1);self.assertEqual(r['status'],'paused_auth');self.assertEqual(a.health(e,self.db)['heartbeat']['status'],'paused_auth')
