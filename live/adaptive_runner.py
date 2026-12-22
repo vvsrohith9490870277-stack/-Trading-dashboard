@@ -449,10 +449,16 @@ def _top_pick_inputs(day):
         cutoff = row[0] if row else None
         if cutoff is None:
             return {}, {}
-        bars = pd.read_sql(
+        # Chunked loader, not pd.read_sql: same fetchall-arena
+        # transient the daily step avoids (market_frame docstring);
+        # this runs in the resident runner, so its peak stacks on
+        # the engine+supervisor tree RSS.
+        import market_frame as mf
+        bars = mf.load_bars_frame(
+            conn,
             'SELECT symbol,trade_date,open,high,low,close,volume '
             'FROM daily_ohlcv WHERE trade_date>=? AND trade_date<=? '
-            'ORDER BY symbol,trade_date', conn, params=(cutoff, day))
+            'ORDER BY symbol,trade_date', (cutoff, day))
     finally:
         conn.close()
     frames, signals = {}, {}

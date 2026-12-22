@@ -284,12 +284,36 @@ class CatchUpTests(unittest.TestCase):
     def test_only_catch_up_jobs_are_caught_up(self):
         # At 18:30 the 17:30 sync_history slot has passed: it IS a
         # catch-up job now (sync-partial brief Task 3), so it is due
-        # alongside eod. revalue and audit_export are not catch-up
-        # jobs (P3-10 stays out of this brief) and are never due here.
+        # alongside eod. Since 2026-12-22 adaptive_archive (17:35)
+        # and revalue (18:00) are evening catch-up jobs too -- the
+        # busy one-at-a-time queue used to expire their 30-minute
+        # due windows silently. audit_export stays out (P3-10).
+        # adaptive_eod waits for an ok sync, so it is absent here.
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 18, 30), set(), self.cfg)
         self.assertEqual([j['name'] for j in due],
-                         ['eod', 'sync_history'])
+                         ['eod', 'sync_history', 'adaptive_archive',
+                          'revalue'])
+
+    def test_evening_archive_and_revalue_catch_up_until_1900(self):
+        # Missed 17:35/18:00 slots: still due at 18:59 (schedule
+        # order keeps archive ahead of revalue), gone at 19:00 when
+        # db_sync owns the evening.
+        done = {'eod', 'sync_history', 'adaptive_eod'}
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 18, 59), done, self.cfg)
+        self.assertEqual([j['name'] for j in due],
+                         ['adaptive_archive', 'revalue'])
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 19, 0), done, self.cfg)
+        self.assertEqual(due, [])
+
+    def test_evening_catch_up_skips_completed_archive_revalue(self):
+        done = {'eod', 'sync_history', 'adaptive_eod',
+                'adaptive_archive', 'revalue'}
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 18, 30), done, self.cfg)
+        self.assertEqual(due, [])
 
     def test_sync_history_caught_up_after_missed_1730_window(self):
         # P3-03: a missed 17:30 sync is caught up once before 19:00.
@@ -878,9 +902,18 @@ class SchedulerTests(_SupervisorMixin, unittest.TestCase):
         sup._manage_jobs(now=_at(FRI, 17, 46))
         self._join(sup)
         self.assertEqual(self.calls, ['sync_history'])
+        # 2026-12-22: adaptive_archive (17:35) is an evening
+        # catch-up job and sits between sync and adaptive_eod in
+        # schedule order, so it runs next, then adaptive_eod.
         sup._manage_jobs(now=_at(FRI, 17, 46))
         self._join(sup)
-        self.assertEqual(self.calls, ['sync_history', 'adaptive_eod'])
+        self.assertEqual(self.calls,
+                         ['sync_history', 'adaptive_archive'])
+        sup._manage_jobs(now=_at(FRI, 17, 46))
+        self._join(sup)
+        self.assertEqual(self.calls, ['sync_history',
+                                      'adaptive_archive',
+                                      'adaptive_eod'])
 
     def test_adaptive_eod_waits_when_sync_never_finished_ok(self):
         # Same restart, but the sync's 30-minute window has passed
@@ -913,9 +946,16 @@ class SchedulerTests(_SupervisorMixin, unittest.TestCase):
         sup._manage_jobs(now=_at(FRI, 18, 5))
         self._join(sup)
         self.assertEqual(self.calls, ['sync_history'])
+        # Archive catch-up (2026-12-22) runs before adaptive_eod.
         sup._manage_jobs(now=_at(FRI, 18, 5))
         self._join(sup)
-        self.assertEqual(self.calls, ['sync_history', 'adaptive_eod'])
+        self.assertEqual(self.calls,
+                         ['sync_history', 'adaptive_archive'])
+        sup._manage_jobs(now=_at(FRI, 18, 5))
+        self._join(sup)
+        self.assertEqual(self.calls, ['sync_history',
+                                      'adaptive_archive',
+                                      'adaptive_eod'])
 
     def test_breaker_blocked_eod_does_not_block_sync_history(self):
         # Grok review of the shadow fix: the breaker filter must be
