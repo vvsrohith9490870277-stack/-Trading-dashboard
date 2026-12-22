@@ -109,6 +109,17 @@ class AutomationTests(unittest.TestCase):
   self.assertEqual(delays[0],e.CFG['worker_lock_retry_seconds'])
   self.assertLess(delays[0],e.CFG['poll_seconds'])
   self.assertEqual(r['polls'],1)
+ def test_worker_preopen_waits_for_open_not_closed_exit(self):
+  # Supervisor starts worker 09:13 IST; it must wait to 09:15 open,
+  # not exit closed and burn supervisor crash backoff + 60s tick.
+  clock={'t':T.replace(hour=9,minute=13)};e.now=lambda:clock['t'];slept=[]
+  def fake_sleep(seconds):
+   slept.append(seconds);clock['t']+=timedelta(seconds=seconds)
+  r=a.worker(e,self.db,sleep=fake_sleep,max_polls=1,api_factory=lambda:object())
+  self.assertEqual(slept[0],120);self.assertEqual(r['polls'],1)
+ def test_worker_far_preopen_still_closed(self):
+  e.now=lambda:T.replace(hour=8,minute=0)
+  self.assertEqual(a.worker(e,self.db,sleep=lambda _:self.fail('no wait'),max_polls=1)['status'],'closed')
  def test_worker_auth_pause_no_retry(self):
   with patch.object(e,'monitor',side_effect=RuntimeError('auth_circuit_open_30min')) as m:
    r=a.worker(e,self.db,sleep=lambda _:None,max_polls=4,api_factory=lambda:object());self.assertEqual(m.call_count,1);self.assertEqual(r['status'],'paused_auth');self.assertEqual(a.health(e,self.db)['heartbeat']['status'],'paused_auth')
