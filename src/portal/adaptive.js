@@ -87,7 +87,8 @@ export function evidenceRows(catalogue, payload, kind = 'live_shadow') {
     const r = rowsById.get(id) ?? null;
     const closed = r ? Number(r.closedTrades ?? r.closed_trades ?? 0) : null;
     const open = r ? Number(r.openPositions ?? r.open_positions ?? 0) : null;
-    const active = r && (closed > 0 || open > 0);
+    const equityPaise = r ? (r.equityPaise ?? r.equity_paise ?? null) : null;
+    const active = r && (closed > 0 || open > 0 || equityPaise !== null);
     const row = active ? r : null;
     return {
       id, kind: 'candidate', evidence: kind,
@@ -98,8 +99,8 @@ export function evidenceRows(catalogue, payload, kind = 'live_shadow') {
       status: meta?.status ?? (id >= 200 ? 'replay_only' : 'shadow'),
       live: kind === 'live_shadow' ? row : null,
       row,
-      tradeDate: null,
-      equityPaise: null,
+      tradeDate: row ? (r.tradeDate ?? r.trade_date ?? null) : null,
+      equityPaise: row ? equityPaise : null,
       trades: row ? closed : null,
       openPositions: row ? open : null,
       winRate: row && closed > 0 ? (r.winRate ?? r.win_rate ?? (r.wins !== undefined ? Number(r.wins) / closed * 100 : null)) : null,

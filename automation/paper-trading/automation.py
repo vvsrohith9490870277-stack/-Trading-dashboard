@@ -656,7 +656,22 @@ def ensure_monitor(e,db,defer_stale_signal=False):
   if replaced is not None:return {'status':'stale_owned_worker_replaced','started':True,'pid':p.pid,'replaced_pid':replaced,'singleton_enforced_by_child':True}
   return {'status':'starting','started':True,'pid':p.pid,'singleton_enforced_by_child':True}
 
+def _preopen_wait_seconds(e,t):
+ # Seconds until today's session open when t is shortly before it,
+ # else 0. Supervisor starts worker 2 min pre-open; without waiting
+ # worker exited {'status':'closed'} and supervisor treated clean
+ # exit as crash (backoff 5/10/20/40/60s + 60s tick), restarting
+ # 09:15:32/09:16:17 IST on 21/22 Dec instead of at open.
+ sess=e.session(t.date())
+ if not sess:return 0
+ opens=datetime.combine(t.date(),sess[0],tzinfo=t.tzinfo)
+ wait=(opens-t).total_seconds()
+ limit=int(e.CFG.get('worker_preopen_wait_seconds') or 0)
+ return wait if 0<wait<=limit else 0
 def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
+ wait=_preopen_wait_seconds(e,e.now())
+ while wait>0:
+  sleep(wait);wait=_preopen_wait_seconds(e,e.now())
  if not active(e,e.now()):return {'status':'closed','polls':0}
  fd=os.environ.get('PAPER_MONITOR_LOCK_FD')
  if fd and os.fstat(int(fd)).st_ino!=(rm.state_path(e.ROOT,'monitor.lock')).stat().st_ino:raise RuntimeError('invalid_inherited_monitor_lease')
@@ -672,7 +687,7 @@ def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
    if not state['in_cycle']:raise SystemExit(0)
   previous=signal.signal(signal.SIGTERM,on_term) if threading.current_thread() is threading.main_thread() else None
   watch=WakeWatch(e,db,on_wake=(lambda:db.reset_helper('host_resume')) if hasattr(db,'reset_helper') else None) if e.CFG.get('worker_wake_watch') else None
-  nap=(watch.nap if watch is not None and sleep is time.sleep else sleep);reported=0
+  nap=(watch.nap if watch is not None and sleep is time.sleep else sleep);reported=0;lock_wait_reported_at=None
   if watch is not None:watch.__enter__()
   try:
    while active(e,e.now()) and (max_polls is None or polls<max_polls) and not state['stop']:
@@ -680,7 +695,21 @@ def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
     with (rm.state_path(e.ROOT,'engine.lock')).open('a+') as lock:
      try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
      except BlockingIOError:
-      heartbeat(e,db,'waiting_for_engine_lock');al.emit(e,db,'worker_waiting',reason='singleton_busy',poll_seconds=delay);nap(delay);continue
+      # A job holding engine.lock past the open (scan_finalise 09:10
+      # ran to 09:16:50/09:17:27 IST on 21/22 Dec) must not add a
+      # full poll_seconds sleep after the lock frees: that pushed
+      # the first monitor check to 09:17:04/09:18:06, past the
+      # 120 s grace. Retry the lock on the short configured
+      # interval; heartbeat/event stay on the poll cadence so a
+      # long lock hold does not spam DB writes.
+      retry=int(e.CFG.get('worker_lock_retry_seconds') or 0)
+      if retry<=0 or retry>delay:retry=delay
+      now_mono=time.monotonic()
+      if lock_wait_reported_at is None or now_mono-lock_wait_reported_at>=delay:
+       lock_wait_reported_at=now_mono
+       heartbeat(e,db,'waiting_for_engine_lock');al.emit(e,db,'worker_waiting',reason='singleton_busy',poll_seconds=delay)
+      nap(retry);continue
+     lock_wait_reported_at=None
      try:
       state['in_cycle']=True;heartbeat(e,db,'polling',polls=polls)
       with CycleHeartbeat(e,db,polls):

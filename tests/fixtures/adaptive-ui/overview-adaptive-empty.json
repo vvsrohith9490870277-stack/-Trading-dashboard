@@ -8,19 +8,7 @@
   "open": false,
   "label": "NSE session closed"
  },
- "cappedLedger": {
-  "available": true,
-  "master_capital_paise": 850000000,
-  "sleeve_capital_paise": 50000000,
-  "cash_paise": 833000000,
-  "market_value_paise": 17000000,
-  "equity_paise": 850000000,
-  "headline_net_pnl_paise": 0,
-  "capital_return_pct": 0,
-  "max_positions_per_sleeve": 9,
-  "sleeve_count": 17,
-  "sleeves": {}
- },
+ "cappedLedger": null,
  "totals": {
   "filledOrders": 17,
   "closedTrades": 0,
@@ -32,7 +20,9 @@
   "daily": null,
   "staleMarks": 0,
   "missingMarks": 0,
-  "pendingSignals": 0
+  "pendingSignals": 0,
+  "equity": null,
+  "equity_paise": null
  },
  "closedStats": {
   "count": 0,
@@ -47,119 +37,187 @@
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 102,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 103,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 104,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 105,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 106,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 107,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 108,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 109,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 201,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 202,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 203,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 204,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 205,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 206,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 207,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   },
   {
    "strategy": 208,
    "closedTrades": 0,
    "winRate": null,
    "realized": 0,
-   "openPositions": 0
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
   }
  ],
  "positions": [],
@@ -169,5 +227,17 @@
  "lastRuns": [],
  "quoteAudit": [],
  "demoTrades": [],
- "evidence": "live_shadow"
+ "evidence": "live_shadow",
+ "shadow": {
+  "shadowStatus": "empty",
+  "emptyReason": "No adaptive shadow rows yet \u2014 no shadow run has written results for this evidence yet.",
+  "equity_paise": null,
+  "equity": null,
+  "net_pnl_paise": 0,
+  "open_positions": 0,
+  "closed_trades": 0,
+  "latest_trade_date": null
+ },
+ "shadowStatus": "empty",
+ "emptyReason": "No adaptive shadow rows yet \u2014 no shadow run has written results for this evidence yet."
 }

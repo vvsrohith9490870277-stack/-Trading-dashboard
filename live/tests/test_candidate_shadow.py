@@ -197,7 +197,7 @@ class CandidateShadowTests(unittest.TestCase):
         for sql, args in self.spy.sql:
             tokens = [t.strip().lower() for t in sql.replace('(', ' ').split()]
             hits = [t for t in tokens if t in allowed]
-            if sql.strip().upper().startswith(('INSERT', 'REPLACE', 'CREATE')):
+            if sql.strip().upper().startswith(('INSERT', 'REPLACE', 'CREATE', 'DELETE')):
                 self.assertTrue(hits, sql)
             blob = json.dumps(args, default=str)
             for ns in ('paper_v1', 'paper_v2', 'paper_demo_v1'):
@@ -521,6 +521,62 @@ class TursoMirrorTests(unittest.TestCase):
             n = c.execute('SELECT COUNT(*) FROM adaptive_candidate_daily').fetchone()[0]
             c.close()
             self.assertEqual(n, len(mirrored_daily))
+
+
+class OpenPositionPersistenceTests(unittest.TestCase):
+    """Open shadow positions persist with exit_date NULL on both sinks;
+    a re-run after the position closes leaves no ghost open row."""
+
+    def _run(self, db, mirror, res):
+        orig_ctx, orig_sim = cs.ae._SimContext, cs.ae.simulate_track_window
+        cs.ae._SimContext = lambda stock, index: object()
+        cs.ae.simulate_track_window = lambda *a, **k: res
+        try:
+            return cs.run_shadow(db, 'adaptive_v1', None, None,
+                                 ['2026-12-01'], ['2026-12-02'],
+                                 strategies=[102], turso_db=mirror)
+        finally:
+            cs.ae._SimContext, cs.ae.simulate_track_window = orig_ctx, orig_sim
+
+    def test_open_rows_both_sinks_then_close_clears_ghost(self):
+        db = fresh_db(HERE.parent / 'automation' / 'paper-trading')
+        mirror_db = fresh_db(HERE.parent / 'automation' / 'paper-trading')
+        daily = [{'trade_date': '2026-12-02', 'equity_paise': 50_100_000}]
+        open_res = {'daily_records': daily, 'closed_trades': [],
+                    'open_positions': [{'symbol': 'ABB-EQ', 'qty': 10,
+                                        'entry_price': 100.0,
+                                        'entry_date': '2026-12-01'}]}
+        out = self._run(db, mirror_db, open_res)
+        self.assertEqual(out[102]['open_positions'], 1)
+        for sink in (db, mirror_db):
+            rows = sink.query(
+                'SELECT * FROM adaptive_candidate_trades WHERE strategy=102')
+            self.assertEqual(len(rows), 1)
+            self.assertIsNone(rows[0]['exit_date'])
+            self.assertIsNone(rows[0]['exit_price'])
+            self.assertEqual(rows[0]['net_pnl_paise'], 0)
+            self.assertEqual(rows[0]['mode'], 'shadow')
+            self.assertEqual(rows[0]['simulated'], 1)
+        # Re-run: the position has closed. The stale open row must be
+        # gone and exactly one closed row (same PK) remain, both sinks.
+        closed_res = {'daily_records': daily, 'open_positions': [],
+                      'closed_trades': [{'symbol': 'ABB-EQ', 'qty': 10,
+                                         'entry_price': 100.0,
+                                         'entry_date': '2026-12-01',
+                                         'exit_date': '2026-12-02',
+                                         'exit_price': 110.0,
+                                         'net_pnl_paise': 9000}]}
+        self._run(db, mirror_db, closed_res)
+        for sink in (db, mirror_db):
+            rows = sink.query(
+                'SELECT * FROM adaptive_candidate_trades WHERE strategy=102')
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['exit_date'], '2026-12-02')
+            self.assertEqual(rows[0]['net_pnl_paise'], 9000)
+            open_rows = sink.query(
+                'SELECT * FROM adaptive_candidate_trades '
+                'WHERE strategy=102 AND exit_date IS NULL')
+            self.assertEqual(open_rows, [])
 
 
 if __name__ == '__main__':

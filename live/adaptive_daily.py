@@ -93,17 +93,83 @@ def candidate_params(strategy):
     return out
 
 
-def market_frames(as_of):
-    c = sqlite3.connect(HERE.parent / 'state' / 'market.sqlite')
+def market_metadata(as_of, db_path=None):
+    """Cheap session/latest-bar metadata for the freshness gate.
+
+    The gate decision needs only dates, never prices: index sessions,
+    the latest stock bar and which excluded sessions are present.
+    Reading these with bounded SQL (distinct index dates + MAX) lets a
+    BLOCKED day finish without loading the ~400k-row stock frame at
+    all -- loading it first (plus an unused SELECT * over
+    paper_price_bands) is what pushed the 2026-12-22 adaptive_eod
+    tree to 634 MB against its 407 MB cap before the gate could even
+    record BLOCKED_PIT_SERIES_ARCHIVE_P1.
+    """
+    c = sqlite3.connect(db_path or (HERE.parent / 'state' / 'market.sqlite'))
+    try:
+        sessions = [str(r[0])[:10] for r in c.execute(
+            'SELECT DISTINCT trade_date FROM index_ohlcv'
+            ' WHERE symbol=? AND trade_date<=? ORDER BY trade_date',
+            (pf.POLICY['benchmark_db_symbol'], as_of))]
+        row = c.execute(
+            'SELECT MAX(trade_date) FROM daily_ohlcv WHERE trade_date<=?',
+            (as_of,)).fetchone()
+        latest_stock_bar = str(row[0])[:10] if row and row[0] else None
+        excluded_present = []
+        if EXCLUDED:
+            marks = ','.join('?' for _ in EXCLUDED)
+            excluded_present = sorted(str(r[0])[:10] for r in c.execute(
+                'SELECT DISTINCT trade_date FROM daily_ohlcv'
+                ' WHERE trade_date IN (%s) AND trade_date<=?' % marks,
+                (*sorted(EXCLUDED), as_of)))
+    finally:
+        c.close()
+    sessions = [d for d in sessions if d not in EXCLUDED]
+    return {'sessions': sessions,
+            'latest_stock_bar': latest_stock_bar,
+            'latest_index_bar': sessions[-1] if sessions else None,
+            'excluded_sessions_skipped': excluded_present}
+
+
+def warm_start_windows(db, sessions):
+    """{strategy: (warm_start_days, ws_dates)} or {'error': ...}.
+
+    Same window maths the spawn block always used (recorded
+    warm_start_end wins, else the latest session), split out so the
+    coverage gate's need_from is known before any frame is loaded.
+    """
+    out = {}
+    for s in sorted(ae.BASELINE_PARAMS):
+        ws = ae.default_warm_start_days(s)
+        if len(sessions) < ws:
+            out[s] = {'error': 'not_enough_sessions_for_warm_start'}
+            continue
+        rec_end = [json.loads(r['decision_inputs_json']).get('warm_start_end')
+                   for r in db.query(
+                       "SELECT decision_inputs_json FROM adaptive_spawns"
+                       " WHERE namespace=? AND strategy=? AND track='A'"
+                       " AND candidate_kind='BASELINE'"
+                       " ORDER BY spawned_at LIMIT 1", (NS, s))]
+        ws_end = rec_end[0] if rec_end and rec_end[0] else sessions[-1]
+        out[s] = (ws, [d for d in sessions if d <= ws_end][-ws:])
+    return out
+
+
+def market_frames(as_of, db_path=None):
+    c = sqlite3.connect(db_path or (HERE.parent / 'state' / 'market.sqlite'))
     # Chunked loader, not pd.read_sql: read_sql's fetchall transient
     # retains ~140 MB of allocator arenas on a 403k-row snapshot.
     stock = mf.load_stock_frame(c, as_of)
     idx = pd.read_sql('SELECT symbol,trade_date,open,high,low,close,volume FROM index_ohlcv WHERE symbol=? AND trade_date<=? ORDER BY trade_date',
                       c, params=(pf.POLICY['benchmark_db_symbol'], as_of))
     cas = pd.read_sql('SELECT symbol,ex_date,kind,ratio_num,ratio_den,cash_paise,source,recorded_at FROM paper_corporate_actions WHERE ex_date<=?', c, params=(as_of,))
-    bands = pd.read_sql('SELECT * FROM paper_price_bands WHERE trade_date<=?', c, params=(as_of,))
+    # NOTE: paper_price_bands is deliberately NOT loaded here. The old
+    # SELECT * over every band row up to as_of was unpacked as
+    # bands_df and never used (the simulator's bands come from
+    # circuit_bands.build_bands_by_date_symbol); it grew daily and
+    # was pure peak-RSS waste.
     c.close()
-    return stock, idx, cas.to_dict('records'), bands
+    return stock, idx, cas.to_dict('records')
 
 
 def snapshot_hash(stock, start):
@@ -284,63 +350,30 @@ def main():
                 'track_a_ledger_marks_gross_not_liquidation_net', src_hash, stamp)) for k, v in sleeves.items()])
     report['track_a_forward_arm'] = {k: {'equity_paise': v['equity_paise'], 'open_positions': v['open_positions']} for k, v in sorted(sleeves.items())}
 
-    # 2. Market inputs (local snapshot only) and the session list.
-    stock, idx, cas, bands_df = market_frames(day)
-    sessions = [d for d in sorted(idx['trade_date'].astype(str).unique()) if d not in EXCLUDED]
-    # R11: stock max and index max are computed separately — a fresh index
-    # must not mask stale stock bars.
-    stock_dates = sorted(stock['trade_date'].astype(str).unique()) if len(stock) else []
-    latest_stock_bar = stock_dates[-1] if stock_dates else None
-    latest_bar = sessions[-1] if sessions else None  # index max
+    # 2. Freshness + PIT coverage gate FIRST, from cheap metadata
+    # only (2026-12-22 memory fix): a BLOCKED day must record its
+    # verdict without loading the ~400k-row stock frame. Previously
+    # the frame (plus an unused bands SELECT *) loaded before the
+    # gate and the tree was memory-killed at 634 MB vs the 407 MB
+    # cap, so even the blocked verdict was lost and the evening
+    # queue behind it (revalue) expired. R11: stock max and index
+    # max are separate -- a fresh index must not mask stale bars.
+    meta = market_metadata(day)
+    sessions = meta['sessions']
+    latest_stock_bar = meta['latest_stock_bar']
+    latest_bar = meta['latest_index_bar']
     report['latest_completed_bar_in_snapshot'] = latest_stock_bar
     report['latest_index_bar'] = latest_bar
-    report['excluded_sessions_skipped'] = sorted(EXCLUDED & set(stock['trade_date'].astype(str).unique()))
+    report['excluded_sessions_skipped'] = meta['excluded_sessions_skipped']
     # Official NSE sec_list already on disk (state/circuit_bands); never fetch Fyers; never invent bands.
     raw_cir = HERE.parent / (CFG.get('circuit_bands') or {}).get('raw_dir', 'state/circuit_bands')
     report['circuit_ingest'] = cb.ingest_raw_dir(db, raw_cir, as_of=day)
 
-    # 3. Spawns: Track A replica arm + up to max_track_b_challengers Track B challengers per strategy (idempotent).
-    timer.start('spawn')
-    spawns = {}
-    for s in sorted(ae.BASELINE_PARAMS):
-        live = db.query("SELECT track,slot_index,spawn_id,params_json,status FROM adaptive_tracks WHERE namespace=? AND strategy=? AND status IN ('active','challenger','champion','probation') ORDER BY track,slot_index", (NS, s))
-        have_a = any(r['track'] == 'A' for r in live)
-        have_b = [json.loads(r['params_json']) for r in live if r['track'] == 'B']
-        ws = ae.default_warm_start_days(s)
-        if len(sessions) < ws:
-            spawns[s] = {'error': 'not_enough_sessions_for_warm_start'}; continue
-        # Warm-start end is fixed at spawn time (forward-only evaluation); later runs reuse the recorded value.
-        rec_end = [json.loads(r['decision_inputs_json']).get('warm_start_end') for r in db.query(
-            "SELECT decision_inputs_json FROM adaptive_spawns WHERE namespace=? AND strategy=? AND track='A' AND candidate_kind='BASELINE' ORDER BY spawned_at LIMIT 1", (NS, s))]
-        ws_end = rec_end[0] if rec_end and rec_end[0] else sessions[-1]
-        ws_dates = [d for d in sessions if d <= ws_end][-ws:]
-        d_hash = snapshot_hash(stock, ws_dates[0])
-        common = dict(warm_start_days=ws, data_snapshot_hash=d_hash, rng_seeds=[AP['base_seed']], spawned_at=stamp)
-        if not have_a:
-            ae.spawn_candidate(db, NS, s, dict(ae.BASELINE_PARAMS[s]), track='A', candidate_kind='BASELINE',
-                               decision_inputs={'role': 'track_a_replica_for_parity', 'warm_start_end': ws_dates[-1]}, **common)
-        for p in candidate_params(s):
-            if p in have_b or len(have_b) >= AP['max_track_b_challengers']:
-                continue
-            ae.spawn_candidate(db, NS, s, p, track='B', candidate_kind='CANDIDATE',
-                               decision_inputs={'rule': CFG['track_b_candidates']['rule'], 'status': CFG['track_b_candidates']['status'], 'warm_start_end': ws_dates[-1]}, **common)
-            have_b.append(p)
-        rows = db.query("SELECT track,slot_index,spawn_id,params_json,cash_paise,allocated_capital_paise,starting_equity_net_haircut_paise FROM adaptive_tracks WHERE namespace=? AND strategy=? AND status IN ('active','challenger','champion','probation') ORDER BY track,slot_index", (NS, s))
-        spawns[s] = {'warm_start_days': ws, 'warm_start': [ws_dates[0], ws_dates[-1]],
-                     'track_a_replica': [r['spawn_id'] for r in rows if r['track'] == 'A'],
-                     'track_b_challengers': [{'spawn_id': r['spawn_id'], 'params_changed': {k: v for k, v in json.loads(r['params_json']).items() if ae.BASELINE_PARAMS[s][k] != v}} for r in rows if r['track'] == 'B'],
-                     'track_c_champions': [r['spawn_id'] for r in rows if r['track'] == 'C'],
-                     'ledger': [{'track': r['track'], 'slot': r['slot_index'], 'cash_paise': r['cash_paise'], 'allocated_paise': r['allocated_capital_paise'],
-                                 'reconciled': int(r['cash_paise']) == int(r['allocated_capital_paise']) == int(r['starting_equity_net_haircut_paise'])} for r in rows]}
-    report['spawns'] = spawns
-    timer.stop('spawn')
-    report['track_c_note'] = 'No Track C champion can exist: promotion is locked (observation-only, calibration P7 and CI proof not done).'
-
-    # 4. Freshness + PIT Bhavcopy SERIES coverage gate (Task 5, P1). Without the
-    # gate every new entry is refused (EQ-only, never assumed). needed_sessions
-    # now comes from the expected trading calendar, not the snapshot's own index.
+    windows = warm_start_windows(db, sessions)
+    starts = [w[1][0] for w in windows.values()
+              if isinstance(w, tuple) and w[1]]
+    need_from = min(starts) if starts else (sessions[0] if sessions else day)
     timer.start('coverage_gate')
-    need_from = min(v['warm_start'][0] for v in spawns.values() if 'warm_start' in v)
     covered = covered_archive_dates(db, need_from)
     gate = evaluate_freshness(day, latest_stock_bar, covered, sessions, need_from,
                               no_session_dates=nsr.load_no_session_dates(),
@@ -348,6 +381,54 @@ def main():
     timer.stop('coverage_gate')
     report['input_freshness'] = gate['input_freshness']
     report['pit_series_coverage'] = gate['pit_series_coverage']
+
+    # 3. Spawns + frames only when the gate passes. On a BLOCKED day
+    # no track is spawned and no frame is loaded; spawning resumes
+    # on the first SIMULATED day (warm_start_end then fixes at that
+    # day's latest session, forward-only as designed). This is the
+    # one behaviour change vs the old order, where spawns were
+    # recorded even on blocked days -- flagged for Grok review.
+    spawns = {}
+    stock = idx = cas = None
+    if gate['simulation_status'] == 'SIMULATED':
+        stock, idx, cas = market_frames(day)
+        timer.start('spawn')
+        for s in sorted(ae.BASELINE_PARAMS):
+            win = windows[s]
+            if isinstance(win, dict):
+                spawns[s] = win; continue
+            ws, ws_dates = win
+            live = db.query("SELECT track,slot_index,spawn_id,params_json,status FROM adaptive_tracks WHERE namespace=? AND strategy=? AND status IN ('active','challenger','champion','probation') ORDER BY track,slot_index", (NS, s))
+            have_a = any(r['track'] == 'A' for r in live)
+            have_b = [json.loads(r['params_json']) for r in live if r['track'] == 'B']
+            d_hash = snapshot_hash(stock, ws_dates[0])
+            common = dict(warm_start_days=ws, data_snapshot_hash=d_hash, rng_seeds=[AP['base_seed']], spawned_at=stamp)
+            if not have_a:
+                ae.spawn_candidate(db, NS, s, dict(ae.BASELINE_PARAMS[s]), track='A', candidate_kind='BASELINE',
+                                   decision_inputs={'role': 'track_a_replica_for_parity', 'warm_start_end': ws_dates[-1]}, **common)
+            for p_ in candidate_params(s):
+                if p_ in have_b or len(have_b) >= AP['max_track_b_challengers']:
+                    continue
+                ae.spawn_candidate(db, NS, s, p_, track='B', candidate_kind='CANDIDATE',
+                                   decision_inputs={'rule': CFG['track_b_candidates']['rule'], 'status': CFG['track_b_candidates']['status'], 'warm_start_end': ws_dates[-1]}, **common)
+                have_b.append(p_)
+            rows = db.query("SELECT track,slot_index,spawn_id,params_json,cash_paise,allocated_capital_paise,starting_equity_net_haircut_paise FROM adaptive_tracks WHERE namespace=? AND strategy=? AND status IN ('active','challenger','champion','probation') ORDER BY track,slot_index", (NS, s))
+            spawns[s] = {'warm_start_days': ws, 'warm_start': [ws_dates[0], ws_dates[-1]],
+                         'track_a_replica': [r['spawn_id'] for r in rows if r['track'] == 'A'],
+                         'track_b_challengers': [{'spawn_id': r['spawn_id'], 'params_changed': {k: v for k, v in json.loads(r['params_json']).items() if ae.BASELINE_PARAMS[s][k] != v}} for r in rows if r['track'] == 'B'],
+                         'track_c_champions': [r['spawn_id'] for r in rows if r['track'] == 'C'],
+                         'ledger': [{'track': r['track'], 'slot': r['slot_index'], 'cash_paise': r['cash_paise'], 'allocated_paise': r['allocated_capital_paise'],
+                                     'reconciled': int(r['cash_paise']) == int(r['allocated_capital_paise']) == int(r['starting_equity_net_haircut_paise'])} for r in rows]}
+        timer.stop('spawn')
+    else:
+        for s in sorted(ae.BASELINE_PARAMS):
+            win = windows[s]
+            spawns[s] = win if isinstance(win, dict) else {
+                'warm_start_days': win[0],
+                'warm_start': [win[1][0], win[1][-1]],
+                'status': 'deferred_until_simulated'}
+    report['spawns'] = spawns
+    report['track_c_note'] = 'No Track C champion can exist: promotion is locked (observation-only, calibration P7 and CI proof not done).'
 
     sims = {}
     report['parity'] = {}
