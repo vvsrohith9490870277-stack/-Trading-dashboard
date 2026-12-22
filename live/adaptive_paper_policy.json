@@ -1,0 +1,36 @@
+{
+ "version": "adaptive_paper_v1",
+ "note": "Separate paper book, simulated only, never broker. Env ADAPTIVE_PAPER_LIVE must be exactly 1. Frozen Track A capital unchanged.",
+ "namespace": "adaptive_paper_v1",
+ "strategies": [
+  101,
+  102,
+  103,
+  104,
+  105,
+  106,
+  107,
+  108,
+  109,
+  201,
+  202,
+  203,
+  204,
+  205,
+  206,
+  207,
+  208
+ ],
+ "sleeve_capital_inr_current_simulator": 500000,
+ "total_if_all_sleeves_inr": 8500000,
+ "capital_decision_required": "VVS must choose total paper capital before live enable; simulator currently sizes at frozen Rs5L/sleeve",
+ "morning_fill": "IMPLEMENTED gated: live/adaptive_morning_fill.py fills pending signals at session quote into adaptive_paper_v1 mode=paper simulated=1; requires ADAPTIVE_PAPER_LIVE=1 AND capital decision (ADAPTIVE_PAPER_CAPITAL_INR env or total_paper_capital_inr); stale/missing quote skipped; idempotent",
+ "total_paper_capital_inr": null,
+ "morning_fill_max_slots_per_sleeve": 5,
+ "morning_fill_job_proposal": {
+  "name": "adaptive_paper_morning_fill",
+  "time_ist": "09:16",
+  "enabled": false,
+  "note": "NOT in render_schedule.json; adding/enabling needs VVS yes + signal source wiring (pending adaptive signals) + quote source; do not enable before capital chosen"
+ }
+}

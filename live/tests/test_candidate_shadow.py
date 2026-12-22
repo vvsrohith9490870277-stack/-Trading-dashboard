@@ -579,5 +579,18 @@ class OpenPositionPersistenceTests(unittest.TestCase):
             self.assertEqual(open_rows, [])
 
 
+class PaperBookGateTest(unittest.TestCase):
+    def test_paper_strategies_all_17_and_env_gate(self):
+        self.assertEqual(cs.paper_strategies(), list(range(101,110))+list(range(201,209)))
+        self.assertFalse(cs.paper_enabled({}))
+        self.assertFalse(cs.paper_enabled({'ADAPTIVE_PAPER_LIVE':'true'}))
+        self.assertTrue(cs.paper_enabled({'ADAPTIVE_PAPER_LIVE':'1'}))
+    def test_paper_mode_refuses_wrong_namespace(self):
+        with self.assertRaises(ValueError):
+            cs.run_shadow(None,'adaptive_v1',None,None,[],[],mode='paper')
+    def test_paper_mode_refuses_protected(self):
+        with self.assertRaises(ValueError):
+            cs.run_shadow(None,'paper_v2',None,None,[],[],mode='paper')
+
 if __name__ == '__main__':
     unittest.main()
