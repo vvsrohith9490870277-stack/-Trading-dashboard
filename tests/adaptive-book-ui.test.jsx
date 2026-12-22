@@ -171,6 +171,26 @@ describe('adaptive book screens', () => {
     expect(document.body.textContent).not.toMatch(/NaN|undefined|Infinity/);
   });
 
+  it('paper desk adaptive populated: real shadow equity/net, no capped-ledger N/A', async () => {
+    mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive.json')}});
+    window.history.replaceState(null, '', '/paper?book=adaptive');
+    render(<Portal/>);
+    await screen.findByText('Shadow net P&L (realized)');
+    expect(screen.getByText('Shadow equity')).toBeInTheDocument();
+    expect(document.body.textContent).toMatch(/10,00,112/);
+    expect(document.body.textContent).not.toMatch(/no adaptive capped ledger/);
+    expect(document.body.textContent).not.toMatch(/0 \/ -/);
+  });
+
+  it('paper desk adaptive empty: clear factual empty state, no capped-ledger N/A', async () => {
+    mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive-empty.json')}});
+    window.history.replaceState(null, '', '/paper?book=adaptive');
+    render(<Portal/>);
+    await screen.findByText('17 strategy sleeves', {selector: 'h2'});
+    expect(screen.getAllByText(/No adaptive shadow rows yet/).length).toBeGreaterThanOrEqual(1);
+    expect(document.body.textContent).not.toMatch(/no adaptive capped ledger/);
+  });
+
   it('evidence toggle on paper desk: Replay vs Live shadow labelled, never summed', async () => {
     mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive.json')}});
     window.history.replaceState(null, '', '/paper?book=adaptive');

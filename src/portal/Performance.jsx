@@ -226,7 +226,10 @@ export default function Performance({overview, refreshKey, regime}) {
   const t = live.totals ?? {}, c = live.cappedLedger, cs = live.closedStats ?? {};
   const book = bookFromSearch(window.location.search);
   const adaptive = book === ADAPTIVE_BOOK;
-  const subsetNa = (book === TOP_PICKS_BOOK || adaptive) && !c;
+  const subsetNa = book === TOP_PICKS_BOOK && !c;
+  const shadow = live.shadow ?? null;
+  const shadowEmpty = adaptive && (shadow?.shadowStatus === 'empty' || live.shadowStatus === 'empty');
+  const shadowEquity = shadow?.equity ?? t.equity ?? null;
   const days = (live.dailyHistory ?? []).filter(d => d.daily !== null || d.total !== null);
   const closedTrades = tradesRead.data?.rows ?? [];
   const gn = grossNetSummary(closedTrades);
@@ -246,7 +249,9 @@ export default function Performance({overview, refreshKey, regime}) {
     </div>
     <div className="ad-tiles">
       <Tile label="Today (stored snapshot)" value={signedInr(t.daily)} tone={tone(t.daily)} hint={t.daily === null ? 'No snapshot for today yet' : 'Daily mark-to-market'}/>
-      <Tile label="Capital return (capped)" value={subsetNa ? 'N/A' : pct(c?.capital_return_pct, 3, true)} tone={tone(c?.capital_return_pct)} hint={subsetNa ? (adaptive ? 'N/A — no adaptive capped ledger read yet' : 'Not applicable to Top Picks (filtered subset)') : `Net ${signedInr(paiseToInr(c?.headline_net_pnl_paise))}`}/>
+      {adaptive
+        ? <Tile label="Shadow equity" value={shadowEmpty || shadowEquity === null ? 'N/A' : inr(shadowEquity, 0)} hint={shadowEmpty ? (shadow?.emptyReason ?? 'No adaptive shadow rows yet.') : `Shadow net P&L ${signedInr(t.realized)}${shadow?.latest_trade_date ? ` · latest ${shadow.latest_trade_date}` : ''}`}/>
+        : <Tile label="Capital return (capped)" value={subsetNa ? 'N/A' : pct(c?.capital_return_pct, 3, true)} tone={tone(c?.capital_return_pct)} hint={subsetNa ? 'Not applicable to Top Picks (filtered subset)' : `Net ${signedInr(paiseToInr(c?.headline_net_pnl_paise))}`}/>}
       <Tile label="Closed trades" value={fmt(cs.count, 0)} hint={`${cs.matchedClosures ?? 0} matched to entries`}/>
       <Tile label="Closed P&L (gross)" value={tradesState ?? signedInr(gn.grossPnl)} tone={tradesState ? 'warn' : tone(gn.grossPnl)} hint={tradesState ? 'Closed-trades read ' + (tradesRead.error ? 'failed' : 'pending') : 'Before charges'}/>
       <Tile label="Closed P&L (net, after charges)" value={tradesState ?? signedInr(gn.netPnl)} tone={tradesState ? 'warn' : tone(gn.netPnl)} hint={tradesState ? 'Closed-trades read ' + (tradesRead.error ? 'failed' : 'pending') : gn.netPnl === null ? (gn.closedTrades ? `${gn.netMissing} trades missing charge rows` : 'No closed trades yet') : `Charges ${inr(gn.charges)}`}/>
@@ -271,17 +276,20 @@ export default function Performance({overview, refreshKey, regime}) {
         const p = (live.performance ?? []).find(r => Number(r.strategy) === id);
         return {strategy: id, openPositions: p?.openPositions ?? null, closedTrades: p?.closedTrades ?? null,
           winRate: p?.winRate ?? null, realized: p?.realized ?? null,
-          slots: c?.sleeves?.[id]?.slots_max ?? null, equity: paiseToInr(c?.sleeves?.[id]?.equity_paise),
-          net: paiseToInr(c?.sleeves?.[id]?.net_pnl_paise), missing: !p && !c?.sleeves?.[id]};
+          slots: c?.sleeves?.[id]?.slots_max ?? null,
+          equity: paiseToInr(c?.sleeves?.[id]?.equity_paise ?? p?.equityPaise),
+          net: paiseToInr(c?.sleeves?.[id]?.net_pnl_paise ?? p?.netPnlPaise),
+          missing: shadowEmpty || (!p && !c?.sleeves?.[id])};
       })} rowKey={r => r.strategy} columns={[
         {key: 'strategy', title: 'Strategy', render: strat},
         {key: 'fitness', title: 'Market fit', render: (v, r) => <FitnessBadge strategyId={r.strategy} regime={regime}/>},
-        {key: 'openPositions', title: 'Open / slots', align: 'right', render: (v, r) => r.missing ? 'N/A' : <span className={r.slots && v > r.slots ? 'ad-down' : ''}>{v ?? 'N/A'} / {r.slots ?? 'N/A'}</span>},
+        {key: 'openPositions', title: 'Open / slots', align: 'right', render: (v, r) => r.missing ? 'N/A' : <span className={r.slots && v > r.slots ? 'ad-down' : ''}>{v ?? 'N/A'}{r.slots ? ` / ${r.slots}` : ''}</span>},
         {key: 'closedTrades', title: 'Closed', align: 'right', render: v => v === null || v === undefined ? 'N/A' : fmt(v, 0)}, {key: 'winRate', title: 'Win (gross)', align: 'right', render: v => v === null || v === undefined ? 'N/A' : pct(v)},
         {key: 'realized', title: 'Realized (gross)', align: 'right', render: v => v === null || v === undefined ? 'N/A' : money(v)}, {key: 'equity', title: 'Sleeve equity', align: 'right', render: v => v === null || v === undefined ? 'N/A' : inr(v, 0)},
         {key: 'net', title: 'Sleeve net', align: 'right', render: v => v === null || v === undefined ? 'N/A' : money(v)},
       ]}/>
-      {subsetNa && <p className="ad-muted ad-fine">{adaptive ? 'Sleeve equity and sleeve net: N/A until the adaptive capped ledger read lands.' : 'Sleeve equity and sleeve net: not applicable to filtered subset.'}</p>}
+      {subsetNa && <p className="ad-muted ad-fine">Sleeve equity and sleeve net: not applicable to filtered subset.</p>}
+      {shadowEmpty && <p className="ad-muted ad-fine" role="note">No adaptive shadow rows yet — {shadow?.emptyReason ?? live.emptyReason ?? 'no shadow run has written results yet.'}</p>}
     </Section>
     <Section eyebrow="After charges" title="Net-of-cost book"><CostBook refreshKey={refreshKey} book={book} regime={regime}/></Section>
     {book === TOP_PICKS_BOOK && <TopPicksEodBook/>}

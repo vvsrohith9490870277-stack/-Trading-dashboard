@@ -230,6 +230,35 @@ def _trade_statements(namespace, strategy, stamp, trades):
     ) for t in trades]
 
 
+def _open_position_statements(namespace, strategy, stamp, positions):
+    """Statements persisting currently-open shadow positions.
+
+    Open rows carry exit_date/exit_price NULL (the schema allows both
+    NULL; server/adaptive-analytics.mjs OPEN_WHERE keys on
+    exit_date IS NULL) and net_pnl_paise 0 — unrealised P&L is not
+    stored, never invented. _clear_open_statement() deletes stale open
+    rows for this (namespace, strategy, mode) in the same atomic
+    batch, so a position that closed since the last run cannot linger
+    as a ghost open row; closed-trade INSERT OR REPLACE statements in
+    the same batch then write its closed row under the same PK."""
+    return [(
+        'INSERT OR REPLACE INTO adaptive_candidate_trades'
+        '(namespace,strategy,symbol,entry_date,exit_date,qty,entry_price,exit_price,net_pnl_paise,mode,simulated,recorded_at) '
+        'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+        (str(namespace), int(strategy), str(p['symbol']), str(p['entry_date']), None,
+         int(p['qty']), float(p['entry_price']), None,
+         0, MODE, 1, stamp),
+    ) for p in positions]
+
+
+def _clear_open_statement(namespace, strategy):
+    return (
+        'DELETE FROM adaptive_candidate_trades '
+        'WHERE namespace=? AND strategy=? AND mode=? AND exit_date IS NULL',
+        (str(namespace), int(strategy), MODE),
+    )
+
+
 def run_shadow(db, namespace, stock_df, index_df, warm_start_dates, eval_dates,
                strategies=None, session_day=None, sector_map=None, turso_db=None):
     """Evaluate candidates in shadow mode and persist the results.
@@ -269,7 +298,12 @@ def run_shadow(db, namespace, stock_df, index_df, warm_start_dates, eval_dates,
             '(namespace,strategy,trade_date,equity_paise,mode,simulated,recorded_at) VALUES(?,?,?,?,?,?,?)',
             (str(namespace), int(s), str(r['trade_date']), int(r['equity_paise']), MODE, 1, stamp),
         ) for r in res['daily_records']]
-        trade_stmts = _trade_statements(namespace, s, stamp, res['closed_trades'])
+        # One atomic batch: clear stale open rows, write closed trades,
+        # then the current open positions (exit_date NULL).
+        trade_stmts = ([_clear_open_statement(namespace, s)]
+                       + _trade_statements(namespace, s, stamp, res['closed_trades'])
+                       + _open_position_statements(namespace, s, stamp,
+                                                   res['open_positions']))
         db.batch(daily_stmts)
         db.batch(trade_stmts)
         if turso_db is not None:

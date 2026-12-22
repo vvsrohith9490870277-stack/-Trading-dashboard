@@ -10,6 +10,7 @@ import {Blank, EvidenceToggle, Loading, Meter, Section, SortTable, Tag, Tile} fr
 
 function SleeveBoard({live}) {
   const capped = live.cappedLedger;
+  const shadowEmpty = live.shadow?.shadowStatus === 'empty' || live.shadowStatus === 'empty';
   const book = bookFromSearch(window.location.search);
   const topPicks = book === TOP_PICKS_BOOK;
   const adaptive = book === ADAPTIVE_BOOK;
@@ -18,16 +19,18 @@ function SleeveBoard({live}) {
   return <Section eyebrow="Capital sleeves" title={adaptive ? '17 strategy sleeves' : 'Seven strategy sleeves'}>
     <div className="ad-sleeves">{ids.map(id => {
       const s = capped?.sleeves?.[id], p = perf.find(r => Number(r.strategy) === id);
-      const missing = adaptive && !s && !p;
+      const missing = adaptive && (shadowEmpty || (!s && !p));
       const used = s?.open_positions ?? p?.openPositions ?? 0, max = s?.slots_max ?? capped?.max_positions_per_sleeve ?? 0;
+      const equityPaise = s?.equity_paise ?? p?.equityPaise ?? null;
+      const netPaise = s?.net_pnl_paise ?? p?.netPnlPaise ?? (p?.realized !== null && p?.realized !== undefined ? Math.round(p.realized * 100) : null);
       return <article key={id} className="ad-sleeve" style={{'--ad-accent': strategyHue(id)}}>
         <header><span className="ad-sleeve-id">{strategyCode(id)}</span><h3>{strategyName(id)}</h3></header>
-        <div className="ad-sleeve-row"><span>Slots</span><strong className={max && used > max ? 'ad-down' : ''}>{missing ? 'N/A' : `${used} / ${max || '—'}`}</strong></div>
+        <div className="ad-sleeve-row"><span>{adaptive ? 'Open positions' : 'Slots'}</span><strong className={max && used > max ? 'ad-down' : ''}>{missing ? 'N/A' : adaptive && !max ? `${used}` : `${used} / ${max || '—'}`}</strong></div>
         <Meter value={used} max={max} label={`${strategyName(id)} slots used`}/>
-        <div className="ad-sleeve-row"><span>Equity</span><strong>{missing || s?.equity_paise === null || s?.equity_paise === undefined ? (adaptive ? 'N/A' : inr(paiseToInr(s?.equity_paise), 0)) : inr(paiseToInr(s.equity_paise), 0)}</strong></div>
-        <div className="ad-sleeve-row"><span>Net P&amp;L</span><strong className={`ad-${tone(s?.net_pnl_paise)}`}>{missing || (adaptive && (s?.net_pnl_paise === null || s?.net_pnl_paise === undefined)) ? 'N/A' : signedInr(paiseToInr(s?.net_pnl_paise))}</strong></div>
+        <div className="ad-sleeve-row"><span>Equity</span><strong>{missing || equityPaise === null || equityPaise === undefined ? 'N/A' : inr(paiseToInr(equityPaise), 0)}</strong></div>
+        <div className="ad-sleeve-row"><span>Net P&amp;L</span><strong className={`ad-${tone(netPaise)}`}>{missing || netPaise === null || netPaise === undefined ? 'N/A' : signedInr(paiseToInr(netPaise))}</strong></div>
         <div className="ad-sleeve-row"><span>Closed · win</span><strong>{missing ? 'N/A' : `${p?.closedTrades ?? 0} · ${pct(p?.winRate)}`}</strong></div>
-        {missing && <Tag tone="neutral">N/A — no sleeve row yet</Tag>}
+        {missing && <Tag tone="neutral">{shadowEmpty ? 'No shadow rows yet' : 'N/A — no sleeve row yet'}</Tag>}
         {adaptive && !missing && <Tag tone="neutral">{id >= 200 ? 'replay only' : 'shadow only'}</Tag>}
         {max > 0 && used > max && <Tag tone="bad">Over slot limit — no new buys</Tag>}
       </article>;
@@ -71,8 +74,11 @@ export default function PaperDesk({overview, refreshKey}) {
   const t = live.totals ?? {}, c = live.cappedLedger;
   const book = bookFromSearch(window.location.search);
   const adaptive = book === ADAPTIVE_BOOK;
-  const subsetNa = (book === TOP_PICKS_BOOK || adaptive) && !c;
-  const net = paiseToInr(c?.headline_net_pnl_paise);
+  const subsetNa = book === TOP_PICKS_BOOK && !c;
+  const shadow = live.shadow ?? null;
+  const shadowEmpty = adaptive && (shadow?.shadowStatus === 'empty' || live.shadowStatus === 'empty');
+  const shadowEquity = shadow?.equity ?? t.equity ?? null;
+  const net = adaptive ? (shadowEmpty ? null : t.realized ?? null) : paiseToInr(c?.headline_net_pnl_paise);
   // No live.positions fallback (capped at 20, no exit_plan): a failed or
   // pending positions read shows Unavailable / Loading…, never ₹0 risk.
   const positionsState = positionsRead.error ? 'Unavailable' : !positionsRead.data ? 'Loading…' : null;
@@ -81,17 +87,18 @@ export default function PaperDesk({overview, refreshKey}) {
     <div className="ad-hero">
       <div><span className="ad-eyebrow">Paper desk · {live.day} IST</span><h1>What the engine is holding right now</h1>
         <p>{adaptive ? 'Research only: shadow/replay results, never orders. This desk is read-only — there is no order ticket and no broker connection.' : 'Orders are placed only by the scheduled paper engine. This desk is read-only — there is no order ticket and no broker connection.'}</p></div>
-      <div className="ad-hero-figure"><span>Capped-ledger net P&amp;L</span><strong className={`ad-${tone(net)}`}>{subsetNa ? 'N/A' : signedInr(net)}</strong>
-        <small>{subsetNa ? (adaptive ? 'N/A — no adaptive capped ledger read yet' : 'Not applicable to filtered subset') : c?.capital_return_pct !== null && c?.capital_return_pct !== undefined ? `${pct(c.capital_return_pct, Math.abs(c.capital_return_pct) < 0.01 ? 4 : 2, true)} of ${inr(paiseToInr(c.master_capital_paise), 0)} paper capital` : c?.marks_missing ? 'Unavailable: some marks or fee rows are missing' : 'Unavailable'}</small></div>
+      <div className="ad-hero-figure"><span>{adaptive ? 'Shadow net P&L (realized)' : 'Capped-ledger net P&L'}</span><strong className={`ad-${tone(net)}`}>{subsetNa ? 'N/A' : shadowEmpty ? 'No shadow rows yet' : signedInr(net)}</strong>
+        <small>{subsetNa ? 'Not applicable to filtered subset' : adaptive ? (shadowEmpty ? (shadow?.emptyReason ?? live.emptyReason ?? 'No adaptive shadow rows yet.') : `Shadow equity ${shadowEquity === null ? 'N/A' : inr(shadowEquity, 0)}${shadow?.latest_trade_date ? ` · latest ${shadow.latest_trade_date}` : ''} · ${t.openPositions ?? 0} open`) : c?.capital_return_pct !== null && c?.capital_return_pct !== undefined ? `${pct(c.capital_return_pct, Math.abs(c.capital_return_pct) < 0.01 ? 4 : 2, true)} of ${inr(paiseToInr(c.master_capital_paise), 0)} paper capital` : c?.marks_missing ? 'Unavailable: some marks or fee rows are missing' : 'Unavailable'}</small></div>
     </div>
+    {shadowEmpty && <p className="ad-muted" role="note">No adaptive shadow rows yet — {shadow?.emptyReason ?? live.emptyReason ?? 'no shadow run has written results yet.'}</p>}
     <div className="ad-tiles">
-      <Tile label="Equity (capped book)" value={subsetNa ? 'N/A' : inr(paiseToInr(c?.equity_paise), 0)} hint={subsetNa ? (adaptive ? 'N/A — no adaptive capped ledger read yet' : 'Not applicable to Top Picks (filtered subset)') : `Cash ${inr(paiseToInr(c?.cash_paise), 0)}`}/>
+      <Tile label={adaptive ? 'Shadow equity' : 'Equity (capped book)'} value={subsetNa || shadowEmpty || (adaptive && shadowEquity === null) ? 'N/A' : adaptive ? inr(shadowEquity, 0) : inr(paiseToInr(c?.equity_paise), 0)} hint={subsetNa ? 'Not applicable to Top Picks (filtered subset)' : adaptive ? (shadowEmpty ? 'No shadow rows yet' : `Latest shadow equity${shadow?.latest_trade_date ? ` · ${shadow.latest_trade_date}` : ''}`) : `Cash ${inr(paiseToInr(c?.cash_paise), 0)}`}/>
       <Tile label="Open positions" value={adaptive && t.openPositions === undefined ? 'N/A' : fmt(t.openPositions, 0)} hint={`${t.staleMarks ?? 0} stale · ${t.missingMarks ?? 0} missing marks`} tone={t.staleMarks ? 'warn' : 'flat'}/>
       <Tile label="Unrealized (gross)" value={adaptive && (t.unrealized === null || t.unrealized === undefined) ? 'N/A' : signedInr(t.unrealized)} tone={tone(t.unrealized)} hint="Before charges, from last marks"/>
       <Tile label="Realized (gross)" value={adaptive && (t.realized === null || t.realized === undefined) ? 'N/A' : signedInr(t.realized)} tone={tone(t.realized)} hint={`${t.closedTrades} closed trades, before charges`}/>
       <Tile label="Open risk to stop / rule level" value={positionsState ?? inr(risk.riskToStop)} tone={positionsState || risk.unpriced ? 'warn' : 'flat'} hint={positionsState ? 'Open-positions read ' + (positionsRead.error ? 'failed' : 'pending') : risk.positions === 0 ? 'No open positions' : `${risk.priced} of ${risk.positions} positions priced${risk.unpriced ? ` · ${risk.unpriced} without a downside stop level (${inr(risk.unpricedValue, 0)} deployed, not counted as 0)` : ''}${positionsRead.data && !positionsRead.data.complete ? ' · partial read' : ''}`}/>
-      <Tile label="Today’s fills" value={fmt(t.todayFills, 0)} hint={`${t.filledOrders} fills all-time`}/>
-      <Tile label="Pending signals" value={fmt(t.pendingSignals, 0)} hint={`${live.signalsToday ?? 0} detected today`}/>
+      <Tile label="Today’s fills" value={adaptive ? 'N/A' : fmt(t.todayFills, 0)} hint={adaptive ? 'Shadow book has no orders or fills' : `${t.filledOrders} fills all-time`}/>
+      <Tile label="Pending signals" value={adaptive ? 'N/A' : fmt(t.pendingSignals, 0)} hint={adaptive ? 'Shadow book has no live signals' : `${live.signalsToday ?? 0} detected today`}/>
     </div>
     <SleeveBoard live={live}/>
     {adaptive && <AdaptiveEvidence live={live}/>}
