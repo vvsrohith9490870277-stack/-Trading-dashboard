@@ -676,7 +676,9 @@ def sync_targets(source, targets, now, window_days=WINDOW_DAYS,
     date_bound, ts_bound = window_bounds(now, window_days)
     states = [{'name': name, 'store': store, 'tables': {},
                'written_total': 0, 'capped': [], 'failed': [],
-               'total_cap_hit': False, 'total_cap_stop': False}
+               'total_cap_hit': False, 'total_cap_stop': False,
+               'write_fail_streak': 0, 'write_fail_error': None,
+               'dead_error': None}
               for name, store in targets]
     try:
         source_tables = set(discover_source_tables(source))
@@ -691,7 +693,18 @@ def sync_targets(source, targets, now, window_days=WINDOW_DAYS,
         table = entry['table']
         active = []
         for st in states:
-            if st['total_cap_stop']:
+            if st['dead_error'] is not None and entry['mode'] != 'skip':
+                # Fail-fast (2026-12-22): every planned table failed
+                # to write with the same error and 0 written, yet the
+                # run kept trying all ~40 tables for 8 minutes. After
+                # 3 same-error failures with nothing written the
+                # target is dead (auth/URL/scope), not table-specific.
+                st['tables'][table] = {
+                    'read': 0, 'written': 0, 'skipped': 0,
+                    'reason': 'target dead, earlier write failed: %s'
+                              % st['dead_error']}
+                st['failed'].append(table)
+            elif st['total_cap_stop']:
                 st['tables'][table] = {'read': 0, 'written': 0,
                                        'skipped': 0,
                                        'reason': 'total cap reached'}
@@ -789,6 +802,14 @@ def sync_targets(source, targets, now, window_days=WINDOW_DAYS,
                     'reason': 'write failed: %s' % a['write_error']}
                 st['failed'].append(table)
                 st['written_total'] += a['wrote']
+                if st['write_fail_error'] == a['write_error']:
+                    st['write_fail_streak'] += 1
+                else:
+                    st['write_fail_error'] = a['write_error']
+                    st['write_fail_streak'] = 1
+                if (st['write_fail_streak'] >= 3
+                        and st['written_total'] == 0):
+                    st['dead_error'] = a['write_error']
                 continue
             if read_error is not None:
                 st['tables'][table] = {
@@ -817,6 +838,9 @@ def sync_targets(source, targets, now, window_days=WINDOW_DAYS,
                 st['total_cap_stop'] = True
             # Dry-run counts what WOULD be written against the same
             # total cap, so a dry-run reports a total-cap hit too.
+            if a['wrote'] > 0:
+                st['write_fail_streak'] = 0
+                st['write_fail_error'] = None
             st['written_total'] += a['intended'] if dry_run else a['wrote']
             st['tables'][table] = {
                 'read': a['fetched'],
@@ -936,11 +960,47 @@ def run_sync(now=None, window_days=WINDOW_DAYS, dry_run=True,
     status = ('partial' if worst == 3 else
               ('failed' if worst == 1 else
                ('dry_run' if dry_run else 'ok')))
-    return ({'status': status, 'window_days': window_days,
-             'window_start': date_bound,
-             'window_start_ts': ts_bound,
-             'dry_run': dry_run, 'targets': reports,
-             'half_configured': half}, worst)
+    report = {'status': status, 'window_days': window_days,
+              'window_start': date_bound,
+              'window_start_ts': ts_bound,
+              'dry_run': dry_run, 'targets': reports,
+              'half_configured': half}
+    # Summary LAST (2026-12-22): the full report is far longer than
+    # the supervisor's 2000-char stdout tail, so the per-table
+    # 'write failed: TursoError:<code>' reasons at the start were
+    # truncated away and two failed nights named no error at all.
+    # The compact summary at the end survives the tail.
+    report['summary'] = report_summary(report)
+    return (report, worst)
+
+
+def report_summary(report):
+    """Compact per-target outcome (<500 chars for two targets):
+    status, read/written, failed count, first failed table and its
+    sanitised error. Safe to print as the last stdout line."""
+    out = {'status': report.get('status'),
+           'dry_run': report.get('dry_run'), 'targets': {}}
+    for name, rep in (report.get('targets') or {}).items():
+        first_table = None
+        first_error = rep.get('error')
+        for table in rep.get('failed') or []:
+            reason = ((rep.get('tables') or {}).get(table)
+                      or {}).get('reason') or ''
+            if 'failed:' in reason:
+                first_table = table
+                first_error = reason.split('failed:', 1)[1].strip()
+                break
+            if first_table is None:
+                first_table = table
+        out['targets'][name] = {
+            'status': rep.get('status'), 'read': rep.get('read'),
+            'written': rep.get('written'),
+            'failed_count': len(rep.get('failed') or []),
+            'first_failed_table': first_table,
+            'first_error': first_error}
+    if report.get('error'):
+        out['error'] = report['error']
+    return out
 
 
 # -- CLI ------------------------------------------------------------------

@@ -1984,6 +1984,10 @@ def main():
      _sync_argv.append('--live')
     report, code = dds.run_cli(argv=_sync_argv, env=os.environ)
     print(js(report))
+    # Last line = compact summary: survives the supervisor's
+    # 2000-char stdout tail that truncated the error code away
+    # on 21-22 Dec 2026 (see daily_db_sync.report_summary).
+    print(js({'db_sync_summary': dds.report_summary(report)}))
     if code:
      sys.exit(code)
    elif args.command=='adaptive-eod':
