@@ -90,6 +90,16 @@ def with_sector_column(stock_df, sector_map):
 
 PROTECTED_NAMESPACES = frozenset({'paper_v1', 'paper_demo_v1', 'paper_v2'})
 MODE = 'shadow'
+PAPER_MODE = 'paper'
+PAPER_NAMESPACE = 'adaptive_paper_v1'
+PAPER_ENV = 'ADAPTIVE_PAPER_LIVE'
+
+def paper_strategies():
+    return sorted(ac.CANDIDATE_STRATEGIES)
+
+def paper_enabled(env=None):
+    import os
+    return (env or os.environ).get(PAPER_ENV) == '1'
 
 # WP-52.8 schema additions, CODE ONLY: these are not applied by init(),
 # run_shadow() or the CLI, so no DDL runs against a real database from
@@ -218,7 +228,7 @@ def make_evaluator(strategy, stock_df, sector_map=None):
     return evaluator
 
 
-def _trade_statements(namespace, strategy, stamp, trades):
+def _trade_statements(namespace, strategy, stamp, trades, mode=MODE):
     """INSERT OR REPLACE statements for adaptive_candidate_trades rows."""
     return [(
         'INSERT OR REPLACE INTO adaptive_candidate_trades'
@@ -226,11 +236,11 @@ def _trade_statements(namespace, strategy, stamp, trades):
         'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
         (str(namespace), int(strategy), str(t['symbol']), str(t['entry_date']), str(t['exit_date']),
          int(t['qty']), float(t['entry_price']), float(t['exit_price']),
-         int(t['net_pnl_paise']), MODE, 1, stamp),
+         int(t['net_pnl_paise']), mode, 1, stamp),
     ) for t in trades]
 
 
-def _open_position_statements(namespace, strategy, stamp, positions):
+def _open_position_statements(namespace, strategy, stamp, positions, mode=MODE):
     """Statements persisting currently-open shadow positions.
 
     Open rows carry exit_date/exit_price NULL (the schema allows both
@@ -247,20 +257,20 @@ def _open_position_statements(namespace, strategy, stamp, positions):
         'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
         (str(namespace), int(strategy), str(p['symbol']), str(p['entry_date']), None,
          int(p['qty']), float(p['entry_price']), None,
-         0, MODE, 1, stamp),
+         0, mode, 1, stamp),
     ) for p in positions]
 
 
-def _clear_open_statement(namespace, strategy):
+def _clear_open_statement(namespace, strategy, mode=MODE):
     return (
         'DELETE FROM adaptive_candidate_trades '
         'WHERE namespace=? AND strategy=? AND mode=? AND exit_date IS NULL',
-        (str(namespace), int(strategy), MODE),
+        (str(namespace), int(strategy), mode),
     )
 
 
 def run_shadow(db, namespace, stock_df, index_df, warm_start_dates, eval_dates,
-               strategies=None, session_day=None, sector_map=None, turso_db=None):
+               strategies=None, session_day=None, sector_map=None, turso_db=None, mode=MODE):
     """Evaluate candidates in shadow mode and persist the results.
 
     Returns {strategy: {'status': 'SHADOW_SIMULATED', 'closed_trades': n,
@@ -272,10 +282,14 @@ def run_shadow(db, namespace, stock_df, index_df, warm_start_dates, eval_dates,
     Turso. Never writes to a paper namespace.
     """
     _check_namespace(namespace)
+    if mode not in (MODE, PAPER_MODE):
+        raise ValueError(f'unknown_mode:{mode}')
+    if mode == PAPER_MODE and str(namespace) != PAPER_NAMESPACE:
+        raise ValueError(f'paper_namespace_required:{PAPER_NAMESPACE}')
     init(db)
     if turso_db is not None:
         init(turso_db)
-    strategies = sorted(strategies) if strategies else default_strategies()
+    strategies = sorted(strategies) if strategies else (paper_strategies() if mode == PAPER_MODE else default_strategies())
     out = {}
     # One shared _SimContext for all shadow sims in this run: the frame
     # scans, lagged ADV, PIT lookups and candidate signals are computed
@@ -296,20 +310,20 @@ def run_shadow(db, namespace, stock_df, index_df, warm_start_dates, eval_dates,
         daily_stmts = [(
             'INSERT OR REPLACE INTO adaptive_candidate_daily'
             '(namespace,strategy,trade_date,equity_paise,mode,simulated,recorded_at) VALUES(?,?,?,?,?,?,?)',
-            (str(namespace), int(s), str(r['trade_date']), int(r['equity_paise']), MODE, 1, stamp),
+            (str(namespace), int(s), str(r['trade_date']), int(r['equity_paise']), mode, 1, stamp),
         ) for r in res['daily_records']]
         # One atomic batch: clear stale open rows, write closed trades,
         # then the current open positions (exit_date NULL).
-        trade_stmts = ([_clear_open_statement(namespace, s)]
-                       + _trade_statements(namespace, s, stamp, res['closed_trades'])
+        trade_stmts = ([_clear_open_statement(namespace, s, mode)]
+                       + _trade_statements(namespace, s, stamp, res['closed_trades'], mode)
                        + _open_position_statements(namespace, s, stamp,
-                                                   res['open_positions']))
+                                                   res['open_positions'], mode))
         db.batch(daily_stmts)
         db.batch(trade_stmts)
         if turso_db is not None:
             turso_db.batch(daily_stmts)
             turso_db.batch(trade_stmts)
-        out[int(s)] = {'status': 'SHADOW_SIMULATED', 'mode': MODE, 'simulated': True,
+        out[int(s)] = {'status': 'PAPER_SIMULATED' if mode == PAPER_MODE else 'SHADOW_SIMULATED', 'mode': mode, 'simulated': True,
                        'registry_status': c.get('status'),
                        'closed_trades': len(res['closed_trades']),
                        'open_positions': len(res['open_positions']),

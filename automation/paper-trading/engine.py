@@ -1801,7 +1801,7 @@ def migrate(db):
  # startup, so a deployed C6 gets its table even before any
  # untradeable.ensure() call in that process. Idempotent.
  db.batch([(ut.SCHEMA,())])
-SUPERVISION_COMMANDS = ('worker', 'ensure-monitor', 'health', 'preflight', 'ensure-session', 'guardian', 'replay-audit', 'export-logs', 'support', 'sessiond', 'ensure-sessiond', 'record-outages', 'adaptive-eod', 'retention', 'db-sync')
+SUPERVISION_COMMANDS = ('worker', 'ensure-monitor', 'health', 'preflight', 'ensure-session', 'guardian', 'replay-audit', 'export-logs', 'support', 'sessiond', 'ensure-sessiond', 'record-outages', 'adaptive-eod', 'adaptive-paper-fill', 'retention', 'db-sync')
 # The engine worker exits with this code when it stopped for auth
 # (paused_auth), so the supervisor can tell an auth loop from any
 # other exit; every other worker status exits 0 exactly as before.
@@ -1941,7 +1941,7 @@ def adaptive_eod_cli(session_day=None):
 
 def main():
  parser=argparse.ArgumentParser(description='Paper-only Fyers-data/Turso-ledger engine; never broker orders.')
- parser.add_argument('command',choices=['init','probe','bootstrap','scan','scan-finalise','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','retention','db-sync','signal-digest','evening-digest']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--send-digest',action='store_true',help='signal-digest/evening-digest only: actually send the digest (default dry-run; SIGNAL_DIGEST_SEND=1 also enables; the schedule passes neither)');parser.add_argument('--live',action='store_true',help='db-sync only: actually write to the sync target DB (default is dry-run)');parser.add_argument('--window-days',type=int,default=3,help='db-sync only: how many days back to copy (1-7, default 3)');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
+ parser.add_argument('command',choices=['init','probe','bootstrap','scan','scan-finalise','monitor-once','positions','trades-today','pnl','status','worker','ensure-monitor','health','preflight','screen-only','finance','charges','overlap','funnel','eod','weekly','repair-history','ensure-session','guardian','replay-audit','export-logs','support','reference-feeds','sync-history','exit-selftest','sessiond','ensure-sessiond','record-outages','revalue-eod','adaptive-eod','adaptive-paper-fill','retention','db-sync','signal-digest','evening-digest']);parser.add_argument('--dry-run',action='store_true');parser.add_argument('--send-digest',action='store_true',help='signal-digest/evening-digest only: actually send the digest (default dry-run; SIGNAL_DIGEST_SEND=1 also enables; the schedule passes neither)');parser.add_argument('--live',action='store_true',help='db-sync only: actually write to the sync target DB (default is dry-run)');parser.add_argument('--window-days',type=int,default=3,help='db-sync only: how many days back to copy (1-7, default 3)');parser.add_argument('--ignore-weekly',action='store_true');parser.add_argument('--sync',action='store_true');parser.add_argument('--max-history-requests',type=int,default=20);parser.add_argument('--max-history-seconds',type=int,default=240);parser.add_argument('--session',default=None);parser.add_argument('--historical',action='store_true',help='Revalue a past session from official closes using the ledger as of that day; later fills are excluded, not a reason to refuse.');parser.add_argument('--replace-complete',action='store_true',help='With --historical only: replace an already-complete EOD snapshot when official NSE closes exist for every open symbol. The scheduled 18:00 revalue job does not pass this flag.');parser.add_argument('--format',choices=['jsonl','csv'],default='jsonl');parser.add_argument('--max-events',type=int,default=200000);parser.add_argument('--max-files',type=int,default=20);parser.add_argument('--cleanup-only',action='store_true');parser.add_argument('--keep',action='store_true');parser.add_argument('--max-seconds',type=int,default=1200);parser.add_argument('--max-quotes',type=int,default=40);args=parser.parse_args()
  if not 1<=args.max_history_requests<=1100 or not 1<=args.max_history_seconds<=1080:parser.error('historical repair budget outside safe bounds')
  # retention --dry-run only reads, so the runner guard treats it as read-only.
  # db-sync is the same: a dry run only reads the source, so the guard
@@ -1995,6 +1995,14 @@ def main():
     print(js(report))
     if code:
      sys.exit(1)
+   elif args.command=='adaptive-paper-fill':
+    # Adaptive paper morning fill (VVS 2026-12-23, Rs15k/stock x17,
+    # simulated only, namespace adaptive_paper_v1, never broker/paper_v2).
+    # Gate ADAPTIVE_PAPER_LIVE=1 checked in wiring; schedule enabled.
+    sys.path.insert(0, str(ROOT.parent.parent / 'live'))
+    import adaptive_paper_wiring as _apw
+    _api = MarketData()
+    print(js(_apw.run_wired_fill(db, args.session or now().date().isoformat(), _api.quotes)))
    else:
     if rm.is_render() and args.command in ('guardian', 'sessiond',
                                            'ensure-session', 'ensure-sessiond'):
