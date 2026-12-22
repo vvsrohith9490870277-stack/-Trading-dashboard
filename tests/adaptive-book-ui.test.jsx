@@ -250,6 +250,70 @@ describe('adaptive book screens', () => {
     expect(container.querySelectorAll('.ad-sleeve')).toHaveLength(7);
     expect(screen.queryByText(/Research only: shadow\/replay/)).toBeNull();
   });
+
+  const sleeveRow = (sleeve, label) => [...sleeve.querySelectorAll('.ad-sleeve-row')]
+    .find(r => r.querySelector('span')?.textContent === label)?.querySelector('strong')?.textContent.trim();
+  const tileValue = (container, label) => [...container.querySelectorAll('.ad-tile')]
+    .find(t => t.querySelector('.ad-tile-label')?.textContent === label)?.querySelector('.ad-tile-value')?.textContent.trim();
+
+  it('nit: paper_v2 / Top Picks sleeves show — (not N/A) for missing sleeve equity and net', async () => {
+    const v2 = fixture('overview-paper-v2.json');
+    v2.cappedLedger.sleeves['3'].equity_paise = null;
+    v2.cappedLedger.sleeves['3'].net_pnl_paise = null;
+    const perf3 = v2.performance.find(r => r.strategy === 3);
+    if (perf3) { perf3.realized = null; perf3.netPnlPaise = null; }
+    mockNetwork({overviewByBook: {paper_v2: v2, top_picks: fixture('overview-top-picks.json')}});
+    window.history.replaceState(null, '', '/paper');
+    const first = render(<Portal/>);
+    await screen.findByText('Seven strategy sleeves', {selector: 'h2'});
+    let sleeves = [...first.container.querySelectorAll('.ad-sleeve')];
+    expect(sleeveRow(sleeves[2], 'Equity')).toBe('—');
+    expect(sleeveRow(sleeves[2], 'Net P&L')).toBe('—');
+    expect(sleeveRow(sleeves[0], 'Equity')).toMatch(/^₹/);
+    first.unmount(); cleanup();
+    window.history.replaceState(null, '', '/paper?book=top_picks');
+    const second = render(<Portal/>);
+    await screen.findByText('Top Picks · 1/strategy (filtered paper_v2)');
+    sleeves = [...second.container.querySelectorAll('.ad-sleeve')];
+    expect(sleeves).toHaveLength(7);
+    for (const s of sleeves) expect(sleeveRow(s, 'Equity')).toBe('—');
+  });
+
+  it('nit: empty adaptive Paper Desk shows N/A (not 0 / ₹0) for Open positions and Realized', async () => {
+    mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive-empty.json')}});
+    window.history.replaceState(null, '', '/paper?book=adaptive');
+    const {container} = render(<Portal/>);
+    await screen.findByText('17 strategy sleeves', {selector: 'h2'});
+    expect(tileValue(container, 'Open positions')).toBe('N/A');
+    expect(tileValue(container, 'Realized (gross)')).toBe('N/A');
+  });
+
+  it('nit: populated adaptive Paper Desk still shows numeric Open positions and Realized', async () => {
+    mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive.json')}});
+    window.history.replaceState(null, '', '/paper?book=adaptive');
+    const {container} = render(<Portal/>);
+    await screen.findByText('Shadow net P&L (realized)');
+    expect(tileValue(container, 'Open positions')).toMatch(/^\d/);
+    expect(tileValue(container, 'Realized (gross)')).toMatch(/₹/);
+  });
+
+  it('nit: empty-state message prints "No adaptive shadow rows yet" once (Paper Desk + Performance)', async () => {
+    mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive-empty.json')}});
+    window.history.replaceState(null, '', '/paper?book=adaptive');
+    const first = render(<Portal/>);
+    await screen.findByText('17 strategy sleeves', {selector: 'h2'});
+    const notes = [...first.container.querySelectorAll('[role="note"]')].map(n => n.textContent);
+    expect(notes.length).toBeGreaterThanOrEqual(1);
+    for (const n of notes) expect((n.match(/No adaptive shadow rows yet/g) ?? [])).toHaveLength(n.includes('No adaptive shadow rows yet') ? 1 : 0);
+    expect(document.body.textContent).not.toMatch(/No adaptive shadow rows yet — No adaptive shadow rows yet/);
+    first.unmount(); cleanup();
+    window.history.replaceState(null, '', '/performance?book=adaptive');
+    const second = render(<Portal/>);
+    await screen.findByText('By strategy');
+    const pnotes = [...second.container.querySelectorAll('[role="note"]')].map(n => n.textContent);
+    expect(pnotes.length).toBeGreaterThanOrEqual(1);
+    for (const n of pnotes) expect((n.match(/No adaptive shadow rows yet/g) ?? [])).toHaveLength(n.includes('No adaptive shadow rows yet') ? 1 : 0);
+  });
 });
 
 describe('AdaptiveEngine analytics pin + evidence toggle', () => {

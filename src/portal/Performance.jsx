@@ -289,7 +289,7 @@ export default function Performance({overview, refreshKey, regime}) {
         {key: 'net', title: 'Sleeve net', align: 'right', render: v => v === null || v === undefined ? 'N/A' : money(v)},
       ]}/>
       {subsetNa && <p className="ad-muted ad-fine">Sleeve equity and sleeve net: not applicable to filtered subset.</p>}
-      {shadowEmpty && <p className="ad-muted ad-fine" role="note">No adaptive shadow rows yet — {shadow?.emptyReason ?? live.emptyReason ?? 'no shadow run has written results yet.'}</p>}
+      {shadowEmpty && <p className="ad-muted ad-fine" role="note">{shadow?.emptyReason ?? live.emptyReason ?? 'No adaptive shadow rows yet — no shadow run has written results yet.'}</p>}
     </Section>
     <Section eyebrow="After charges" title="Net-of-cost book"><CostBook refreshKey={refreshKey} book={book} regime={regime}/></Section>
     {book === TOP_PICKS_BOOK && <TopPicksEodBook/>}
