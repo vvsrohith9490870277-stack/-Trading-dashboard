@@ -23,14 +23,16 @@
  ],
  "sleeve_capital_inr_current_simulator": 500000,
  "total_if_all_sleeves_inr": 8500000,
- "capital_decision_required": "VVS must choose total paper capital before live enable; simulator currently sizes at frozen Rs5L/sleeve",
+ "capital_decision": "VVS 2026-12-23 option A less risk: Rs15000 per stock x 17 strategies = Rs255000 total paper capital, 1 slot per sleeve; simulator sleeve sizing above is unchanged and is not the paper-book capital",
  "morning_fill": "IMPLEMENTED gated: live/adaptive_morning_fill.py fills pending signals at session quote into adaptive_paper_v1 mode=paper simulated=1; requires ADAPTIVE_PAPER_LIVE=1 AND capital decision (ADAPTIVE_PAPER_CAPITAL_INR env or total_paper_capital_inr); stale/missing quote skipped; idempotent",
- "total_paper_capital_inr": null,
- "morning_fill_max_slots_per_sleeve": 5,
+ "total_paper_capital_inr": 255000,
+ "per_stock_cap_inr": 15000,
+ "sleeve_capital_inr": 15000,
+ "morning_fill_max_slots_per_sleeve": 1,
  "morning_fill_job_proposal": {
   "name": "adaptive_paper_morning_fill",
   "time_ist": "09:16",
   "enabled": false,
-  "note": "NOT in render_schedule.json; adding/enabling needs VVS yes + signal source wiring (pending adaptive signals) + quote source; do not enable before capital chosen"
+  "note": "NOT in render_schedule.json; adding/enabling needs separate VVS yes + signal source wiring (pending adaptive signals) + quote source; capital chosen Rs255000 does not enable the job"
  }
 }
