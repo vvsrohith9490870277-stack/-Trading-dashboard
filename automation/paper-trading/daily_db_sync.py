@@ -430,6 +430,25 @@ class TursoError(RuntimeError):
     """A Turso call failed; the message is the sanitised code only."""
 
 
+_SAFE_CODE_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,64}$')
+
+
+def _sanitised_code(code):
+    """Allowlisted short error-code token only; anything else (URLs,
+    tokens, raw stderr) collapses to the generic failure code."""
+    code = str(code)
+    return code if _SAFE_CODE_RE.match(code) else 'turso_operation_failed'
+
+
+def _error_label(ex):
+    """Report label for a failure: TursoError keeps its sanitised
+    code (root cause visible); any other exception keeps only its
+    type name, never raw str(ex) which could carry secrets."""
+    if isinstance(ex, TursoError):
+        return 'TursoError:%s' % _sanitised_code(str(ex))
+    return type(ex).__name__
+
+
 def _run_node(root, payload, env, timeout_s):
     """One `node db.mjs` call (the engine's existing per-call path):
     the request JSON on stdin, the response JSON on stdout. Raises
@@ -445,7 +464,7 @@ def _run_node(root, payload, env, timeout_s):
             err = json.loads((proc.stderr or '').strip()
                              .splitlines()[-1])
             if isinstance(err, dict) and err.get('code'):
-                code = str(err['code'])
+                code = _sanitised_code(err['code'])
         except Exception:
             pass
         raise TursoError(code)
@@ -663,7 +682,7 @@ def sync_targets(source, targets, now, window_days=WINDOW_DAYS,
         source_tables = set(discover_source_tables(source))
     except Exception as ex:  # noqa: BLE001 - a dead source fails all
         return {st['name']: {'status': 'failed',
-                             'error': type(ex).__name__,
+                             'error': _error_label(ex),
                              'tables': {}, 'read': 0, 'written': 0,
                              'skipped': 0, 'capped': [],
                              'failed': ['<source tables>']}
@@ -724,7 +743,7 @@ def sync_targets(source, targets, now, window_days=WINDOW_DAYS,
             try:
                 page = source.query(sql, args)
             except Exception as ex:  # noqa: BLE001 - per-table
-                read_error = type(ex).__name__
+                read_error = _error_label(ex)
                 break
             if not page:
                 break
@@ -751,7 +770,7 @@ def sync_targets(source, targets, now, window_days=WINDOW_DAYS,
                         st['store'].batch(statements)
                         a['wrote'] += n
                     except Exception as ex:  # noqa: BLE001 - per-target
-                        a['write_error'] = type(ex).__name__
+                        a['write_error'] = _error_label(ex)
                         a['done'] = True
                 statements = None
             page = None
@@ -947,7 +966,7 @@ def run_cli(argv=None, env=None, now=None, source=None, targets=None):
                         dry_run=not live, source=source,
                         targets=targets, env=env)
     except Exception as ex:  # noqa: BLE001 - CLI fails closed
-        return ({'status': 'failed', 'error': type(ex).__name__}, 1)
+        return ({'status': 'failed', 'error': _error_label(ex)}, 1)
 
 
 if __name__ == '__main__':
