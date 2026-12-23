@@ -19,6 +19,13 @@ if (!BOOKS.includes(ACTIVE_BOOK)) throw new Error('ACTIVE_BOOK_NOT_IN_BOOKS');
 export const ADAPTIVE_BOOK = 'adaptive';
 export const ADAPTIVE_BOOK_LABEL = 'Adaptive Engine · 17 strategies (shadow + replay)';
 export const ADAPTIVE_NAMESPACE = 'adaptive_v1';
+// Simulated adaptive paper book (2026-12-23): morning fills write
+// adaptive_candidate_trades under this namespace with mode 'paper'
+// (live/adaptive_morning_fill.py + live/adaptive_paper_policy.json).
+// It is read only as evidence=live_paper, never summed with
+// shadow/replay and never part of paper_v2.
+export const ADAPTIVE_PAPER_NAMESPACE = 'adaptive_paper_v1';
+export const ADAPTIVE_PAPER_MODE = 'paper';
 export const ADAPTIVE_STRATEGY_IDS = Object.freeze([
   101, 102, 103, 104, 105, 106, 107, 108, 109,
   201, 202, 203, 204, 205, 206, 207, 208,

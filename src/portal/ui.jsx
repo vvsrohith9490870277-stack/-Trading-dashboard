@@ -99,14 +99,13 @@ export function SortTable({rows = [], columns, pageSize = 12, empty, caption, ro
   </div>;
 }
 
-// Replay / Live-shadow evidence toggle (J6). One kind at a time,
-// labelled, and the two are never summed or blended.
+// Live-paper / live-shadow / replay evidence toggle (J6). One kind at
+// a time, labelled, and the kinds are never summed or blended.
 export function EvidenceToggle({value, onChange}) {
-  const other = value === 'replay' ? 'live_shadow' : 'replay';
   return <div className="ad-evidence-toggle">
     <Tabs label="Evidence kind" value={value} onChange={onChange}
       items={EVIDENCE_KINDS.map(k => [k.id, k.label])}/>
-    <p className="ad-muted ad-fine">{evidenceLabel(value)} evidence — never summed with {evidenceLabel(other).toLowerCase()} evidence. Research only, never orders.</p>
+    <p className="ad-muted ad-fine">{evidenceLabel(value)} evidence — never summed with the other evidence kinds. Simulated only, never broker orders.</p>
   </div>;
 }
 

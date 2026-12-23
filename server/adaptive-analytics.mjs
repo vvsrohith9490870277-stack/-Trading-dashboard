@@ -1,10 +1,13 @@
 // WP-52.7a Adaptive analytics API (contract C4): book=adaptive returns
 // the same JSON shape as book=paper_v2 for every view used by
 // Performance / Strategy Compare / Paper desk, plus top-level
-// evidence: 'replay' | 'live_shadow' (query evidence=, default
-// live_shadow). The two evidence sources are NEVER summed: each read
-// filters exactly one stored mode ('shadow' for live_shadow, 'replay'
-// for replay) in namespace 'adaptive_v1' only. Views that need orders,
+// evidence: 'replay' | 'live_shadow' | 'live_paper' (query evidence=,
+// default live_shadow). The evidence sources are NEVER summed: each
+// read filters exactly one stored mode in exactly one namespace
+// ('shadow'/'replay' in 'adaptive_v1'; 'paper' in the simulated
+// adaptive paper book 'adaptive_paper_v1', written by the morning
+// fill job). Paper fills are simulated only, never broker/paper_v2.
+// Views that need orders,
 // fills, quotes or engine runs are explicit N/A — the shadow book has
 // no orders, so nothing is invented for them. A1-A8 (201-208) are
 // replay_only in W52 and never started; their live_shadow rows simply
@@ -14,7 +17,7 @@
 // Overview reads trades aggregates + latest daily equity in one UNION
 // statement and reports a factual shadowStatus/emptyReason when the
 // shadow tables hold no rows for the evidence mode.
-import {ADAPTIVE_BOOK, ADAPTIVE_NAMESPACE, ADAPTIVE_STRATEGY_IDS, ADAPTIVE_REGISTRY_LIMIT} from './books.mjs';
+import {ADAPTIVE_BOOK, ADAPTIVE_NAMESPACE, ADAPTIVE_PAPER_NAMESPACE, ADAPTIVE_PAPER_MODE, ADAPTIVE_STRATEGY_IDS, ADAPTIVE_REGISTRY_LIMIT} from './books.mjs';
 import {PUBLIC_LABELS} from './capped-ledger.mjs';
 import instruments from './instruments.json' with {type: 'json'};
 
@@ -26,7 +29,8 @@ export const ADAPTIVE_NA_VIEWS = Object.freeze([
   'costs', 'credits', 'dataaudit', 'events',
   'toppicks', 'toppicks-performance', 'results-2week',
 ]);
-export const EVIDENCE_MODES = Object.freeze({live_shadow: 'shadow', replay: 'replay'});
+export const EVIDENCE_MODES = Object.freeze({live_shadow: 'shadow', replay: 'replay', live_paper: ADAPTIVE_PAPER_MODE});
+export const EVIDENCE_NAMESPACES = Object.freeze({live_shadow: ADAPTIVE_NAMESPACE, replay: ADAPTIVE_NAMESPACE, live_paper: ADAPTIVE_PAPER_NAMESPACE});
 const NS = ADAPTIVE_NAMESPACE;
 const COUNT_CAP = 5000;
 // Per-strategy closed/open aggregates over the whole evidence window.
@@ -65,11 +69,16 @@ async function safeSelect(select, sql, args) {
   catch (e) { if (missingTable(e)) return []; throw e; }
 }
 const base = (options, now, market) => ({
-  readAt: now.toISOString(), namespace: NS, book: ADAPTIVE_BOOK,
+  readAt: now.toISOString(),
+  namespace: EVIDENCE_NAMESPACES[options.evidence ?? 'live_shadow'] ?? NS,
+  book: ADAPTIVE_BOOK,
   evidence: options.evidence ?? 'live_shadow', isArchive: false, market,
 });
 export function notApplicable(options, now, market) {
-  return {...base(options, now, market), view: options.view, not_applicable: true, reason: NOT_APPLICABLE_REASON};
+  const reason = (options.evidence ?? 'live_shadow') === 'live_paper'
+    ? 'N/A for Adaptive paper evidence (simulated fills are shown on the paper desk evidence read)'
+    : NOT_APPLICABLE_REASON;
+  return {...base(options, now, market), view: options.view, not_applicable: true, reason};
 }
 function aggregates(rows) {
   const byStrategy = new Map(rows.map(r => [int(r.strategy), r]));
@@ -118,10 +127,10 @@ function latestEquityByStrategy(rows) {
   }
   return by;
 }
-async function readAggregates(select, mode) {
+async function readAggregates(select, ns, mode) {
   const [tradeRows, dailyRows] = await Promise.all([
-    safeSelect(select, TRADES_AGG, [NS, mode]),
-    safeSelect(select, DAILY, [NS, mode]),
+    safeSelect(select, TRADES_AGG, [ns, mode]),
+    safeSelect(select, DAILY, [ns, mode]),
   ]);
   return {...aggregates(tradeRows), daily: dailyPoints(dailyRows)};
 }
@@ -139,13 +148,15 @@ const positionRow = r => ({
 export async function readAdaptiveView(options, select, now, market, day) {
   const evidence = options.evidence ?? 'live_shadow';
   const mode = EVIDENCE_MODES[evidence];
-  if (!mode) throw new Error('BAD_REQUEST');
+  const ns = EVIDENCE_NAMESPACES[evidence];
+  if (!mode || !ns) throw new Error('BAD_REQUEST');
+  const isPaper = evidence === 'live_paper';
   if (ADAPTIVE_NA_VIEWS.includes(options.view)) return notApplicable(options, now, market);
   const head = base(options, now, market);
   if (options.view === 'overview') {
     const [aggDailyRows, openRows] = await Promise.all([
-      safeSelect(select, OVERVIEW_AGG_DAILY, [NS, mode, NS, mode]),
-      safeSelect(select, ADAPTIVE_SQL.overviewPositions, [NS, mode, null, null, null, null, 20, 0]),
+      safeSelect(select, OVERVIEW_AGG_DAILY, [ns, mode, ns, mode]),
+      safeSelect(select, ADAPTIVE_SQL.overviewPositions, [ns, mode, null, null, null, null, 20, 0]),
     ]);
     const tradeRows = aggDailyRows.filter(r => r.kind === 'trade');
     const dailyRows = aggDailyRows.filter(r => r.kind === 'daily');
@@ -164,7 +175,9 @@ export async function readAdaptiveView(options, select, now, market, day) {
     const shadow = {
       shadowStatus: hasShadowRows ? 'available' : 'empty',
       emptyReason: hasShadowRows ? null
-        : 'No adaptive shadow rows yet — no shadow run has written results for this evidence yet.',
+        : isPaper
+          ? 'No adaptive paper fills yet — the simulated paper book holds no fills for this evidence yet.'
+          : 'No adaptive shadow rows yet — no shadow run has written results for this evidence yet.',
       equity_paise: shadowEquityPaise,
       equity: shadowEquityPaise === null ? null : shadowEquityPaise / 100,
       net_pnl_paise: totals.net_pnl_paise,
@@ -176,7 +189,9 @@ export async function readAdaptiveView(options, select, now, market, day) {
       ...head, day, cappedLedger: null, publicLabels: PUBLIC_LABELS, shadow,
       shadowStatus: shadow.shadowStatus, emptyReason: shadow.emptyReason,
       totals: {
-        filledOrders: 0, closedTrades: totals.closed_trades, todayFills: 0,
+        filledOrders: isPaper ? totals.closed_trades + totals.open_positions : 0,
+        closedTrades: totals.closed_trades,
+        todayFills: isPaper ? openRows.filter(r => r.entry_date === day).length : 0,
         openPositions: totals.open_positions, realized: totals.net_pnl_paise / 100,
         unrealized: totals.open_positions ? null : 0,
         total: totals.open_positions ? null : totals.net_pnl_paise / 100,
@@ -200,12 +215,19 @@ export async function readAdaptiveView(options, select, now, market, day) {
         tradeDate: latestEquity.get(p.strategy)?.trade_date ?? null,
       })),
       dailyHistory: history, latestSnapshot: history.at(-1) ?? null,
-      recentFills: [], recentSignals: [], lastRuns: [], quoteAudit: [],
+      // Paper evidence: the open rows ARE the simulated entry fills
+      // (bounded to the 20 overview positions above); shadow/replay
+      // have no fills and stay empty, never invented.
+      recentFills: isPaper ? openRows.map(r => ({
+        id: null, strategy: int(r.strategy), symbol: r.symbol, side: 'BUY',
+        qty: int(r.qty), price: num(r.entry_price), filled_at: r.entry_date,
+      })) : [],
+      recentSignals: [], lastRuns: [], quoteAudit: [],
       coverage: {watermarks: 0, excluded_bars: 0, pending_signals: 0, signals_today: 0},
     };
   }
   if (options.view === 'analytics') {
-    const {per, totals, daily} = await readAggregates(select, mode);
+    const {per, totals, daily} = await readAggregates(select, ns, mode);
     const empty = () => ({gross_paise: 0, accrued_cost_paise: 0, open_entry_cost_paise: 0, missing_costs: 0, missing_marks: 0, stale_marks: 0, fills: 0, closed_trades: 0, wins: 0, open_positions: 0, gross_total_paise: 0, net_total_accrued_paise: 0, win_rate: null});
     const finish = (g, p) => ({
       ...g, gross_paise: p.net_pnl_paise, closed_trades: p.closed_trades, wins: p.wins,
@@ -277,7 +299,7 @@ export async function readAdaptiveView(options, select, now, market, day) {
     const isPositions = options.view === 'positions';
     const strategy = options.strategy ?? null;
     const scopeDay = options.scope === 'today' ? day : null;
-    const args = [NS, mode, strategy, strategy, scopeDay, scopeDay];
+    const args = [ns, mode, strategy, strategy, scopeDay, scopeDay];
     const [count, rows] = await Promise.all([
       safeSelect(select, isPositions ? ADAPTIVE_SQL.positionsCount : ADAPTIVE_SQL.tradesCount, args),
       safeSelect(select, isPositions ? ADAPTIVE_SQL.positionsRows : ADAPTIVE_SQL.tradesRows,
@@ -290,7 +312,9 @@ export async function readAdaptiveView(options, select, now, market, day) {
     }
     return {
       ...pageHead, totalCapped: total >= COUNT_CAP, costsAvailable: false, stopEventsAvailable: false,
-      pairing: 'Shadow round trips are stored as one row per entry/exit pair; charges are embedded in net P&L and are not split out.',
+      pairing: isPaper
+        ? 'Adaptive paper round trips are stored as one row per entry/exit pair in the simulated paper book; charges are not split out.'
+        : 'Shadow round trips are stored as one row per entry/exit pair; charges are embedded in net P&L and are not split out.',
       rows: rows.map(r => {
         const entry = num(r.entry_price), exit = num(r.exit_price), qty = int(r.qty);
         const netPaise = int(r.net_pnl_paise);
