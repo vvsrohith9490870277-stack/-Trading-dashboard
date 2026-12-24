@@ -1,5 +1,5 @@
 // Isolated local libSQL only. Never connects to Turso or creates production fills.
-import {beforeEach,afterEach,it,expect} from 'vitest';import {createClient} from '@libsql/client/node';import {readFileSync,rmSync,existsSync} from 'node:fs';import {randomUUID} from 'node:crypto';import {execFileSync} from 'node:child_process';import {readDashboard,parseOptions} from '../server/data.mjs';import {estimate,policy,paise} from '../automation/paper-trading/fees.mjs';import {groupFinance,weeklySummary,trimPerformance} from '../server/automation-read.mjs';
+import {beforeEach,afterEach,it,expect} from 'vitest';import {createClient} from '@libsql/client/node';import {readFileSync,rmSync,existsSync} from 'node:fs';import {randomUUID} from 'node:crypto';import {execFileSync} from 'node:child_process';import {readDashboard,parseOptions} from '../server/data.mjs';import {estimate,policy,paise} from '../automation/paper-trading/fees.mjs';import {expectedPrefilterTotal,groupFinance,weeklySummary,trimPerformance} from '../server/automation-read.mjs';
 let db,path,select;const PY='/workspace/sahil-fyers-turso/.venv/bin/python',NS='paper_v2',now=new Date('2026-11-11T10:00:00+05:30');
 beforeEach(async()=>{path=process.cwd()+'/automation/paper-trading/tests/test_dashboard_'+randomUUID().replaceAll('-','')+'.sqlite';db=createClient({url:'file:'+path});await db.batch(readFileSync('automation/paper-trading/schema.sql','utf8').split(';').filter(x=>x.trim()).map(sql=>({sql,args:[]})),'write');await db.execute({sql:'INSERT INTO paper_charge_policies VALUES(?,?)',args:[policy.version,JSON.stringify(policy)]});select=async(sql,args=[])=>{expect(sql).toMatch(/^SELECT\s/i);return (await db.execute({sql,args})).rows;};});
 afterEach(()=>{db.close();for(const suffix of ['','-wal','-shm'])rmSync(path+suffix,{force:true});});
@@ -83,4 +83,12 @@ it('unsafe performance integers fail closed and non-finite ratios degrade to nul
  const ok={...bad,expectancy:{closed_trades:1,expectancy_gross_paise:100,expectancy_net_paise:50}};
  await db.execute({sql:'UPDATE paper_eod SET report_json=?',args:[JSON.stringify({gross_total_paise:1000,net_total_accrued_paise:800,daily_gross_paise:1000,daily_net_accrued_paise:800,closing_valuation_complete:true,daily_baseline_known:true,performance:ok})]});
  const r=await analytics();expect(r.eods[0].performance.cost_to_gross).toBeNull();expect(r.eods[0].performance.implementation_shortfall_bps_vs_signal_close).toBeNull();expect(r.eods[0].performance.implementation_shortfall_bps_vs_session_open).toBeNull();
+});
+
+it('751-vs-749: D12 excluded/blocked symbols reduce expected prefilter total from effective date',()=>{
+ expect(expectedPrefilterTotal('2026-12-10')).toBe(751);
+ expect(expectedPrefilterTotal('2026-12-11')).toBe(749);
+ expect(expectedPrefilterTotal('2026-12-23')).toBe(749);
+ expect(expectedPrefilterTotal('not-a-date')).toBe(751);
+ expect(expectedPrefilterTotal('2026-12-23',751,{excluded:[{symbol:'X',effective_from:'2026-12-01'}],quote_symbol_overrides:[{symbol:'X',block_new_entries:true,effective_from:'2026-12-01'},{symbol:'Y',block_new_entries:false,effective_from:'2026-12-01'}]})).toBe(750);
 });

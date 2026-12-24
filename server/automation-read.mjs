@@ -7,6 +7,7 @@ import gatePolicy from '../automation/paper-trading/prefilter_policy.json' with 
 import instruments from './instruments.json' with {type:'json'};
 import calendar from '../automation/paper-trading/config.json' with {type:'json'};
 import adaptivePolicy from '../automation/paper-trading/adaptive_policy.json' with {type:'json'};
+import seriesOverrides from '../automation/paper-trading/symbol_series_overrides.json' with {type:'json'};
 import {estimate,paise,policy as bundledPolicy} from '../automation/paper-trading/fees.mjs';
 
 const DEFAULT_NS=ACTIVE_BOOK,buckets=['single','exactly_2','exactly_3','4_plus','unavailable'];
@@ -48,6 +49,19 @@ export function weeklySummary(eods,day,calendar,now=new Date(day+'T23:59:00+05:3
  for(let d=new Date(start);d<=end;d.setUTCDate(d.getUTCDate()+1)){const s=d.toISOString().slice(0,10);if(d.getUTCDay()>0&&d.getUTCDay()<6&&!calendar.holidays.includes(s)&&(s<day||clock>='16:00'))expected.push(s);}
  const complete=day>=calendar.calendar_valid_from&&day<=calendar.calendar_valid_through&&expected.length>0&&expected.every(d=>rows.some(r=>r.day===d&&r.daily_gross_paise!==null&&r.daily_net_accrued_paise!==null));
  return {week_start:first,through:rows.at(-1)?.day??null,complete,expected_sessions:expected,gross_paise:complete?safe(rows.reduce((s,r)=>s+r.daily_gross_paise,0)):null,net_paise:complete?safe(rows.reduce((s,r)=>s+r.daily_net_accrued_paise,0)):null,reason:complete?'Verified daily changes only':'Awaiting complete, verified daily baselines and closing marks. Today is not finalized before EOD.'};
+}
+
+// D12 (2026-12-17): HINDWAREAP excluded and RAYMOND blocked for new
+// entries effective 2026-12-11, so the engine writes 749 prefilter
+// states, not the original 751 audit universe. Ready must compare
+// against the expected total for the bar date, derived from the
+// overrides file, or qualified counts are zeroed forever (751-vs-749).
+export function expectedPrefilterTotal(barDate,originalUniverse=751,overrides=seriesOverrides){
+ const day=dayStr(barDate);if(!day)return originalUniverse;
+ const excluded=new Set();
+ for(const row of overrides?.excluded??[])if(row?.symbol&&dayStr(row.effective_from)&&row.effective_from<=day)excluded.add(String(row.symbol).toUpperCase());
+ for(const row of overrides?.quote_symbol_overrides??[])if(row?.symbol&&row.block_new_entries===true&&dayStr(row.effective_from)&&row.effective_from<=day)excluded.add(String(row.symbol).toUpperCase());
+ return originalUniverse-excluded.size;
 }
 
 // Adaptive (Tracks A/B/C) read model. Column names below are the real schema.sql / adaptive_logging.py columns,
@@ -111,7 +125,7 @@ export async function readAutomation(o,select,now){
    const overlap=await select(`SELECT symbol,GROUP_CONCAT(strategy) AS strategies FROM paper_qualifier_states WHERE namespace=? AND bar_date=? AND qualified=1 AND EXISTS(SELECT 1 FROM paper_prefilter_states pg WHERE pg.namespace=paper_qualifier_states.namespace AND pg.bar_date=paper_qualifier_states.bar_date AND pg.symbol=paper_qualifier_states.symbol AND pg.status='PASS' AND pg.observed_at=paper_qualifier_states.scanned_at AND pg.policy_version='beta_momentum_v1') AND json_extract(checklist_json,'$.input_policy.version')='${inputPolicy.version}' GROUP BY symbol ORDER BY symbol LIMIT 751`,[NS,latest.bar_date]);
    const stocks=overlap.map(x=>({symbol:x.symbol,name:instruments[x.symbol]?.name??x.symbol,strategies:String(x.strategies).split(',').map(Number).sort((a,b)=>a-b)}));
    let prefilter;
-   try{const r=(await select(`SELECT COUNT(*) total,SUM(status='PASS') passed,SUM(status='FAIL') failed,SUM(status='UNAVAILABLE') unavailable,SUM(status IN ('PASS','FAIL')) data_usable,SUM(json_extract(metrics_json,'$.checks.beta_at_least_1_2')=1) beta_pass FROM paper_prefilter_states WHERE namespace=? AND bar_date=? AND policy_version=?`,[NS,latest.bar_date,gatePolicy.version]))[0];prefilter={...r,policy:gatePolicy,ready:Number(r.total)===751&&inputValidation?.policy?.version===inputPolicy.version};}catch{prefilter={ready:false,policy:gatePolicy};}
+   try{const r=(await select(`SELECT COUNT(*) total,SUM(status='PASS') passed,SUM(status='FAIL') failed,SUM(status='UNAVAILABLE') unavailable,SUM(status IN ('PASS','FAIL')) data_usable,SUM(json_extract(metrics_json,'$.checks.beta_at_least_1_2')=1) beta_pass FROM paper_prefilter_states WHERE namespace=? AND bar_date=? AND policy_version=?`,[NS,latest.bar_date,gatePolicy.version]))[0];prefilter={...r,policy:gatePolicy,expected_total:expectedPrefilterTotal(latest.bar_date),ready:Number(r.total)===expectedPrefilterTotal(latest.bar_date)&&inputValidation?.policy?.version===inputPolicy.version};}catch{prefilter={ready:false,policy:gatePolicy};}
    return {...base,...latest,counts:prefilter.ready?counts:counts.map(r=>({...r,qualified:0})),stocks:prefilter.ready?stocks:[],prefilter,inputValidation,inputEvidence,excludedAudit:59,originalUniverse:751};
   }
   const args=[NS,latest.bar_date,o.strategy],like=o.q?`%${o.q.toUpperCase().replace(/[_%\\]/g,'\\$&')}%`:null;let where=`namespace=? AND bar_date=? AND strategy=? AND qualified=1 AND EXISTS(SELECT 1 FROM paper_prefilter_states pg WHERE pg.namespace=paper_qualifier_states.namespace AND pg.bar_date=paper_qualifier_states.bar_date AND pg.symbol=paper_qualifier_states.symbol AND pg.status='PASS' AND pg.observed_at=paper_qualifier_states.scanned_at AND pg.policy_version='beta_momentum_v1') AND json_extract(checklist_json,'$.input_policy.version')='${inputPolicy.version}'`;
