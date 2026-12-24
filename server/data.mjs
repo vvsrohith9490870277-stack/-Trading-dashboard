@@ -79,7 +79,7 @@ export function parseOptions(query={}){
   }
  }else if(query.day!==undefined)throw new Error('BAD_REQUEST');
  const evidence=query.evidence;
- if(evidence!==undefined&&(query.book!==ADAPTIVE_BOOK||!['replay','live_shadow'].includes(evidence)))throw new Error('BAD_REQUEST');
+ if(evidence!==undefined&&(query.book!==ADAPTIVE_BOOK||!['replay','live_shadow','live_paper'].includes(evidence)))throw new Error('BAD_REQUEST');
  if(view==='regime'&&(strategy!==null||scope!=='all'))throw new Error('BAD_REQUEST');
  if(view==='adaptive-toppicks'&&(query.book!==ADAPTIVE_BOOK||strategy!==null||scope!=='all'))throw new Error('BAD_REQUEST');
  const broker=query.broker,tradeDate=query.trade_date;

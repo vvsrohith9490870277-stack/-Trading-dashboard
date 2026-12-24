@@ -40,10 +40,12 @@ function SleeveBoard({live}) {
   </Section>;
 }
 
-// Adaptive evidence (J6, aligned 19 Dec): Replay vs Live-shadow, one
-// kind at a time, labelled and never summed. Switching refetches
+// Adaptive evidence (J6, aligned 19 Dec; live paper 23 Dec): live
+// paper (simulated adaptive_paper_v1 fills) vs replay vs live-shadow,
+// one kind at a time, labelled and never summed. Switching refetches
 // view=overview&book=adaptive&evidence=<kind>; payload evidence is a
 // string and metrics live in performance[] (Senior adaptive-analytics).
+// Live-paper open fills ride payload.positions / recentFills.
 function AdaptiveEvidence({live}) {
   const [kind, setKind] = useState('live_shadow');
   const catalogue = useStatic('/data/adaptive-candidates.json');
@@ -51,16 +53,24 @@ function AdaptiveEvidence({live}) {
   const payload = read.data ?? (kind === 'live_shadow' ? live : null);
   const rows = evidenceRows(catalogue.data, payload, kind);
   const na = <span className="ad-muted">N/A</span>;
-  return <Section eyebrow="Adaptive evidence" title="Shadow and replay evidence">
+  const paperFills = kind === 'live_paper' ? (payload?.positions ?? []) : [];
+  return <Section eyebrow="Adaptive evidence" title="Live paper, shadow and replay evidence">
     <EvidenceToggle value={kind} onChange={setKind}/>
+    {kind === 'live_paper' && (paperFills.length
+      ? <ul className="ad-feed" aria-label="Adaptive paper fills">{paperFills.map((f, i) => <li key={`${f.strategy}-${f.symbol}-${i}`}>
+          <Tag tone="good">PAPER BUY</Tag>
+          <div><span className="ad-sym">{ticker(f.symbol)}</span><small>{strategyCode(f.strategy)} · {strategyName(f.strategy)} · {f.qty} @ {inr(f.entry_price)} · entry {f.entry_at}</small></div>
+        </li>)}</ul>
+      : <p className="ad-muted" role="note">{payload?.emptyReason ?? 'No adaptive paper fills yet — the simulated paper book holds no open fills.'}</p>)}
     <SortTable caption="adaptive evidence by strategy" rows={rows} rowKey={r => r.id} pageSize={rows.length} columns={[
       {key: 'id', title: 'Strategy', render: (v, r) => <span><strong>{strategyCode(v)}</strong> · {r.name}</span>},
+      {key: 'openPositions', title: 'Open positions', align: 'right', render: v => v === null || v === undefined ? na : fmt(v, 0)},
       {key: 'trades', title: 'Closed trades', align: 'right', render: v => v === null || v === undefined ? na : fmt(v, 0)},
       {key: 'winRate', title: 'Win rate', align: 'right', render: v => v === null || v === undefined ? na : pct(v)},
       {key: 'netPnlPaise', title: 'Net P&L', align: 'right', render: v => v === null || v === undefined ? na : signedInr(v / 100)},
       {key: 'equityPaise', title: 'Equity', align: 'right', render: v => v === null || v === undefined ? na : inr(v / 100, 0)},
       {key: 'missingReason', title: 'Why N/A', render: (v, r) => v ? <span className="ad-muted ad-fine">{v}</span> : <span className="ad-muted ad-fine">{r.tradeDate ?? ''}</span>},
-      {key: 'status', title: 'Status', render: v => <Tag tone="neutral">{v === 'replay_only' ? 'replay only' : 'shadow only'}</Tag>},
+      {key: 'status', title: 'Status', render: v => <Tag tone="neutral">{v === 'replay_only' ? 'replay only' : kind === 'live_paper' ? 'live paper (simulated)' : 'shadow only'}</Tag>},
     ]}/>
   </Section>;
 }

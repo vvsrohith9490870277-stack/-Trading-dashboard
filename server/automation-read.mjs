@@ -3,6 +3,8 @@ import {cappedLedger,PUBLIC_LABELS} from './capped-ledger.mjs';
 import inputEvidence from '../automation/paper-trading/session_input_evidence.json' with {type:'json'};
 import inputPolicy from '../automation/paper-trading/session_input_policy.json' with {type:'json'};
 import gatePolicy from '../automation/paper-trading/prefilter_policy.json' with {type:'json'};
+import auditExclusions from '../automation/paper-trading/prefilter_exclusions.json' with {type:'json'};
+import symbolSeriesOverrides from '../automation/paper-trading/symbol_series_overrides.json' with {type:'json'};
 // Server-only SELECT analytics. No CLI execution, migrations or broker access.
 import instruments from './instruments.json' with {type:'json'};
 import calendar from '../automation/paper-trading/config.json' with {type:'json'};
@@ -92,6 +94,30 @@ export async function readAdaptiveSummary(select,ns=DEFAULT_NS){
  }
 }
 
+// Prefilter completeness expectation, derived from config/universe
+// (never a hard-coded count): eligible universe symbols
+// (server/instruments.json, the same set as universe.csv db_symbol)
+// plus the retained original-audit exclusions, minus D12
+// expected-excluded symbols active on asOf (excluded, or quote
+// override blocking new entries; mirrors symbol_series.py
+// expected_excluded). A HELD D12 symbol stays expected: the scan
+// keeps it for exit evaluation and writes its prefilter row.
+// Malformed asOf fails closed (throws) rather than guessing.
+const SERIES_SUFFIXES=['-EQ','-BE','-BZ','-SM','-ST'];
+const baseSymbol=s=>{if(typeof s!=='string')return null;let t=s.trim().toUpperCase();if(t.includes(':'))t=t.slice(t.lastIndexOf(':')+1);for(const suf of SERIES_SUFFIXES)if(t.endsWith(suf)&&t.length>suf.length){t=t.slice(0,-suf.length);break;}return t||null;};
+export function expectedPrefilterTotal({asOf,heldSymbols=[]}={}){
+ if(typeof asOf!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(asOf)||Number.isNaN(Date.parse(asOf+'T00:00:00Z'))||new Date(asOf+'T00:00:00Z').toISOString().slice(0,10)!==asOf)throw Error('BAD_AS_OF');
+ const universeSymbols=Object.keys(instruments);
+ const auditSymbols=auditExclusions.map(r=>r.symbol).filter(s=>typeof s==='string'&&s);
+ const original=new Set([...universeSymbols,...auditSymbols]);
+ const held=new Set((heldSymbols??[]).filter(s=>typeof s==='string'));
+ const activeBase=new Set();
+ for(const e of symbolSeriesOverrides.excluded??[])if(typeof e?.effective_from==='string'&&e.effective_from<=asOf&&baseSymbol(e.symbol))activeBase.add(baseSymbol(e.symbol));
+ for(const e of symbolSeriesOverrides.quote_symbol_overrides??[])if(e?.block_new_entries&&typeof e?.effective_from==='string'&&e.effective_from<=asOf&&baseSymbol(e.symbol))activeBase.add(baseSymbol(e.symbol));
+ const d12ExpectedExcluded=[...original].filter(sym=>activeBase.has(baseSymbol(sym))&&!held.has(sym)).sort();
+ return {expected_total:original.size-d12ExpectedExcluded.length,original_universe:original.size,eligible_universe:universeSymbols.length,excluded_audit:auditSymbols.length,d12_expected_excluded:d12ExpectedExcluded};
+}
+
 export async function readAutomation(o,select,now){
  const NS=o.book??DEFAULT_NS;
  const readAt=now.toISOString(),base={readAt,namespace:NS,available:true};
@@ -107,12 +133,21 @@ export async function readAutomation(o,select,now){
    return {...base,...latest,policy:gatePolicy,total,page:o.page,limit:o.limit,rows:rows.map(r=>({symbol:r.symbol,name:instruments[r.symbol]?.name??r.symbol,status:r.status,metrics:parse(r.metrics_json)}))};
   }
   if(o.view==='scan'){
+   // Held symbols keep their prefilter row even when D12-expected-
+   // excluded, so the expectation needs the open-position symbols:
+   // one bounded DISTINCT read (LIMIT = eligible universe size).
+   let expectation=null;
+   try{
+    const heldRows=await select('SELECT DISTINCT symbol FROM paper_positions WHERE namespace=? AND qty>0 LIMIT ?',[NS,Object.keys(instruments).length]);
+    const asOf=typeof latest.scanned_at==='string'&&/^\d{4}-\d{2}-\d{2}/.test(latest.scanned_at)?latest.scanned_at.slice(0,10):latest.bar_date;
+    expectation=expectedPrefilterTotal({asOf,heldSymbols:heldRows.map(r=>r.symbol)});
+   }catch{expectation=null;}
    const counts=await select(`SELECT strategy,COUNT(*) AS screened,SUM(CASE WHEN qualified=1 AND EXISTS(SELECT 1 FROM paper_prefilter_states pg WHERE pg.namespace=paper_qualifier_states.namespace AND pg.bar_date=paper_qualifier_states.bar_date AND pg.symbol=paper_qualifier_states.symbol AND pg.status='PASS' AND pg.observed_at=paper_qualifier_states.scanned_at AND pg.policy_version='beta_momentum_v1') AND json_extract(checklist_json,'$.input_policy.version')='${inputPolicy.version}' THEN 1 ELSE 0 END) AS qualified FROM paper_qualifier_states WHERE namespace=? AND bar_date=? GROUP BY strategy ORDER BY strategy LIMIT 7`,[NS,latest.bar_date]);
-   const overlap=await select(`SELECT symbol,GROUP_CONCAT(strategy) AS strategies FROM paper_qualifier_states WHERE namespace=? AND bar_date=? AND qualified=1 AND EXISTS(SELECT 1 FROM paper_prefilter_states pg WHERE pg.namespace=paper_qualifier_states.namespace AND pg.bar_date=paper_qualifier_states.bar_date AND pg.symbol=paper_qualifier_states.symbol AND pg.status='PASS' AND pg.observed_at=paper_qualifier_states.scanned_at AND pg.policy_version='beta_momentum_v1') AND json_extract(checklist_json,'$.input_policy.version')='${inputPolicy.version}' GROUP BY symbol ORDER BY symbol LIMIT 751`,[NS,latest.bar_date]);
+   const overlap=await select(`SELECT symbol,GROUP_CONCAT(strategy) AS strategies FROM paper_qualifier_states WHERE namespace=? AND bar_date=? AND qualified=1 AND EXISTS(SELECT 1 FROM paper_prefilter_states pg WHERE pg.namespace=paper_qualifier_states.namespace AND pg.bar_date=paper_qualifier_states.bar_date AND pg.symbol=paper_qualifier_states.symbol AND pg.status='PASS' AND pg.observed_at=paper_qualifier_states.scanned_at AND pg.policy_version='beta_momentum_v1') AND json_extract(checklist_json,'$.input_policy.version')='${inputPolicy.version}' GROUP BY symbol ORDER BY symbol LIMIT ?`,[NS,latest.bar_date,expectation?.original_universe??Object.keys(instruments).length]);
    const stocks=overlap.map(x=>({symbol:x.symbol,name:instruments[x.symbol]?.name??x.symbol,strategies:String(x.strategies).split(',').map(Number).sort((a,b)=>a-b)}));
    let prefilter;
-   try{const r=(await select(`SELECT COUNT(*) total,SUM(status='PASS') passed,SUM(status='FAIL') failed,SUM(status='UNAVAILABLE') unavailable,SUM(status IN ('PASS','FAIL')) data_usable,SUM(json_extract(metrics_json,'$.checks.beta_at_least_1_2')=1) beta_pass FROM paper_prefilter_states WHERE namespace=? AND bar_date=? AND policy_version=?`,[NS,latest.bar_date,gatePolicy.version]))[0];prefilter={...r,policy:gatePolicy,ready:Number(r.total)===751&&inputValidation?.policy?.version===inputPolicy.version};}catch{prefilter={ready:false,policy:gatePolicy};}
-   return {...base,...latest,counts:prefilter.ready?counts:counts.map(r=>({...r,qualified:0})),stocks:prefilter.ready?stocks:[],prefilter,inputValidation,inputEvidence,excludedAudit:59,originalUniverse:751};
+   try{const r=(await select(`SELECT COUNT(*) total,SUM(status='PASS') passed,SUM(status='FAIL') failed,SUM(status='UNAVAILABLE') unavailable,SUM(status IN ('PASS','FAIL')) data_usable,SUM(json_extract(metrics_json,'$.checks.beta_at_least_1_2')=1) beta_pass FROM paper_prefilter_states WHERE namespace=? AND bar_date=? AND policy_version=?`,[NS,latest.bar_date,gatePolicy.version]))[0];prefilter={...r,policy:gatePolicy,expected_total:expectation?.expected_total??null,d12_expected_excluded:expectation?.d12_expected_excluded??[],ready:expectation!==null&&Number(r.total)===expectation.expected_total&&inputValidation?.policy?.version===inputPolicy.version};}catch{prefilter={ready:false,policy:gatePolicy,expected_total:expectation?.expected_total??null,d12_expected_excluded:expectation?.d12_expected_excluded??[]};}
+   return {...base,...latest,counts:prefilter.ready?counts:counts.map(r=>({...r,qualified:0})),stocks:prefilter.ready?stocks:[],prefilter,inputValidation,inputEvidence,excludedAudit:expectation?.excluded_audit??auditExclusions.length,originalUniverse:expectation?.original_universe??null,eligibleUniverse:expectation?.eligible_universe??Object.keys(instruments).length};
   }
   const args=[NS,latest.bar_date,o.strategy],like=o.q?`%${o.q.toUpperCase().replace(/[_%\\]/g,'\\$&')}%`:null;let where=`namespace=? AND bar_date=? AND strategy=? AND qualified=1 AND EXISTS(SELECT 1 FROM paper_prefilter_states pg WHERE pg.namespace=paper_qualifier_states.namespace AND pg.bar_date=paper_qualifier_states.bar_date AND pg.symbol=paper_qualifier_states.symbol AND pg.status='PASS' AND pg.observed_at=paper_qualifier_states.scanned_at AND pg.policy_version='beta_momentum_v1') AND json_extract(checklist_json,'$.input_policy.version')='${inputPolicy.version}'`;
   if(o.symbol){where+=' AND symbol=?';args.push(o.symbol);}if(like){where+=" AND symbol LIKE ? ESCAPE '\\'";args.push(like);}

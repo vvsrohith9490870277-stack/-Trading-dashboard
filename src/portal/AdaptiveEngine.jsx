@@ -23,7 +23,7 @@ import {useStatic} from './data';
 import {fmt, inr, pct, signedInr, strategyCode, strategyHue, strategyName} from './format';
 import {Blank, Callout, EvidenceToggle, KeyValues, Loading, Section, SortTable, Tag, Tile} from './ui';
 import {Columns, Lines, MonthGrid} from './charts';
-import {adaptiveHealth, evidenceRows, fullMonths, mainAnalyticsRows, mainHealth, MAIN_IDS, CANDIDATE_IDS, NOT_AVAILABLE, NOT_AVAILABLE_YET, PROMOTION_NOT_EVALUATED, promotionLabel, PROPOSED_PROMOTION, shadowState} from './adaptive';
+import {adaptiveHealth, evidenceLabel, evidenceRows, fullMonths, mainAnalyticsRows, mainHealth, MAIN_IDS, CANDIDATE_IDS, NOT_AVAILABLE, NOT_AVAILABLE_YET, PROMOTION_NOT_EVALUATED, promotionLabel, PROPOSED_PROMOTION, shadowState} from './adaptive';
 
 const na = <span className="ad-muted">{NOT_AVAILABLE}</span>;
 const naCell = <span className="ad-muted">N/A</span>;
@@ -94,7 +94,7 @@ export default function AdaptiveEngine({refreshKey = 0} = {}) {
       <Tile label="Main strategies" value="7" hint="Frozen · run paper_v2, not in adaptive book"/>
       <Tile label="Forward shadow days" value={aHealth.daysObserved === undefined ? 'N/A' : String(aHealth.daysObserved)} hint={aHealth.available ? 'Observed live shadow, not replay' : NOT_AVAILABLE_YET}/>
       <Tile label="Shadow candidates with a live row" value={`${cands.filter(c => c.live).length} / 9`} hint="A1–A8 live-shadow is N/A (replay-only)"/>
-      <Tile label="Evidence shown" value={evidenceKind === 'replay' ? 'Replay' : 'Live shadow'} hint="One kind at a time, never summed"/>
+      <Tile label="Evidence shown" value={evidenceLabel(evidenceKind)} hint="One kind at a time, never summed"/>
       <Tile label="Research export" value={history.data.asOf ?? 'N/A'} hint={`${history.data.coverage?.current ?? '?'} of ${history.data.coverage?.universe ?? '?'} symbols current`}/>
     </div>
 
@@ -114,24 +114,27 @@ export default function AdaptiveEngine({refreshKey = 0} = {}) {
 
     <Section eyebrow="17 candidates · C101–C109 shadow + A1–A8 replay-only" title="Adaptive candidates">
       <EvidenceToggle value={evidenceKind} onChange={setEvidenceKind}/>
-      {evidenceKind === 'replay'
+      {evidenceKind === 'live_paper'
+        ? <p className="ad-muted">Live paper evidence only: simulated fills from the adaptive paper book (adaptive_paper_v1), otherwise explicit N/A. A1–A8 are replay-only and hold no live paper fills until a promotion policy decision. Paper figures are never summed with shadow or replay figures, and never touch Paper V2.</p>
+        : evidenceKind === 'replay'
         ? <p className="ad-muted">Replay evidence only: historical simulation rows from the adaptive analytics read, otherwise explicit N/A. Replay figures are never summed with live-shadow figures.</p>
         : liveState === 'live'
         ? <p className="ad-muted">Live shadow rows as of {aHealth.latestTradeDate}, read from the live shadow tables. Simulated shadow equity and closed trades only; candidates never trade the paper book. A1–A8 are replay-only, so their live-shadow cells are N/A.</p>
         : <p className="ad-muted">Live shadow results are “{NOT_AVAILABLE_YET}”: the live shadow tables hold no candidate rows yet, so every live metric below is N/A (“{NOT_AVAILABLE_YET}”). No synthetic or fixture numbers are shown instead.</p>}
       <SortTable caption="adaptive candidates, evidence metrics" rows={cands} rowKey={r => r.id} pageSize={cands.length} columns={[
         {key: 'id', title: 'Candidate', render: (v, r) => <span><strong>{strategyCode(v)}</strong> · {r.name}</span>},
+        {key: 'openPositions', title: 'Open positions', align: 'right', render: v => v === null || v === undefined ? naCell : fmt(v, 0)},
         {key: 'trades', title: 'Closed trades', align: 'right', render: v => v === null || v === undefined ? naCell : fmt(v, 0)},
         {key: 'winRate', title: 'Win rate', align: 'right', render: v => v === null || v === undefined ? naCell : pct(v)},
         {key: 'netPnlPaise', title: 'Net shadow P&L', align: 'right', render: v => v === null || v === undefined ? naCell : signedInr(v / 100, 0)},
         {key: 'equityPaise', title: 'Shadow equity', align: 'right', render: v => v === null || v === undefined ? naCell : inr(v / 100, 0)},
         {key: 'missingReason', title: 'Why N/A', render: (v, r) => v ? <span className="ad-muted ad-fine">{v}</span> : <span className="ad-muted ad-fine">live row {r.tradeDate ?? ''}</span>},
         {key: 'promotion', title: 'Promotion', render: (v, r) => {
-          if (evidenceKind === 'replay' || r.id >= 200) return <span className="ad-muted ad-fine">N/A — promotion is judged on live shadow only</span>;
+          if (evidenceKind !== 'live_shadow' || r.id >= 200) return <span className="ad-muted ad-fine">N/A — promotion is judged on live shadow only</span>;
           const p = promotionLabel(shadow, r.id);
           return <span><Tag tone={p.verdict === 'yes' ? 'good' : p.verdict === 'no' ? 'warn' : 'neutral'}>{p.verdict}</Tag>{' '}<span className="ad-muted ad-fine">{p.reasons[0] ?? ''}</span></span>;
         }},
-        {key: 'status', title: 'Status', render: v => <Tag tone="neutral">{v === 'replay_only' ? 'replay only' : 'shadow only'}</Tag>},
+        {key: 'status', title: 'Status', render: v => <Tag tone="neutral">{v === 'replay_only' ? 'replay only' : evidenceKind === 'live_paper' ? 'live paper (simulated)' : 'shadow only'}</Tag>},
       ]}/>
       <KeyValues items={cands.map(c => [`${strategyCode(c.id)} · ${c.name}`, c.source ?? 'N/A', c.tier ? `tier ${c.tier} · warm-up ${c.warmStartDays ?? 'N/A'} days` : undefined])}/>
     </Section>

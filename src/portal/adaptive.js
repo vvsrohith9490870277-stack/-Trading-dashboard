@@ -17,8 +17,10 @@ export const CANDIDATE_IDS = strategiesFor(ADAPTIVE_BOOK);
 export const SHADOW_IDS = CANDIDATE_IDS.filter(id => id < 200);
 export const REPLAY_ONLY_IDS = CANDIDATE_IDS.filter(id => id >= 200);
 // Evidence kinds are always shown one at a time and never summed:
+// live paper (simulated adaptive paper book fills, adaptive_paper_v1),
 // live-shadow (forward, observed) vs replay (historical simulation).
 export const EVIDENCE_KINDS = [
+  {id: 'live_paper', label: 'Live paper'},
   {id: 'live_shadow', label: 'Live shadow'},
   {id: 'replay', label: 'Replay'},
 ];
@@ -97,7 +99,7 @@ export function evidenceRows(catalogue, payload, kind = 'live_shadow') {
       family: meta?.family ?? null, regimeFit: meta?.regime_fit ?? null,
       warmStartDays: meta?.warm_start_days ?? null,
       status: meta?.status ?? (id >= 200 ? 'replay_only' : 'shadow'),
-      live: kind === 'live_shadow' ? row : null,
+      live: kind === 'live_shadow' || kind === 'live_paper' ? row : null,
       row,
       tradeDate: row ? (r.tradeDate ?? r.trade_date ?? null) : null,
       equityPaise: row ? equityPaise : null,
@@ -108,6 +110,8 @@ export function evidenceRows(catalogue, payload, kind = 'live_shadow') {
       meanReturn: null, avgHoldDays: null,
       sampleLabel: row ? (closed >= MIN_TRADES_FOR_SAMPLE ? 'sufficient' : 'insufficient_sample') : null,
       missingReason: row ? null
+        : kind === 'live_paper' && id >= 200 ? 'replay-only — no live paper fill (promotion policy decision pending)'
+        : kind === 'live_paper' ? 'no live paper fill for this strategy yet — N/A'
         : kind === 'live_shadow' && id >= 200 ? 'replay-only — no live shadow evidence (N/A)'
         : !matches ? `${label} evidence not available — N/A`
         : `no ${label.toLowerCase()} activity for this strategy yet — N/A`,
