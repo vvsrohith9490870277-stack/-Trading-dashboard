@@ -127,6 +127,10 @@
     "scan_retry_reserve_requests": 856,
     "scan_retry_reserve_requests_note": "I23 on Render, measured 2026-11-27 from the code (no guessing): one Render scan uses 0 Fyers calls (engine.py scan reads stored bars only), one EOD uses 0 (the official close is an NSE bhavcopy download, not a Fyers call), one sync_history uses up to 713 (692 universe symbols + 1 benchmark + 20 history-repair budget). Reserve = (0 + 713) x 1.2 = 855.6, rounded up to 856. Rework 2026-11-30 (Grok review): the reserve is alert-only — a scan retry costs 0 calls, so a low budget never blocks it; when the remaining day budget is below this reserve the supervisor writes one ERROR scan_retry_budget_warning audit event for the day and still runs the retry, so EOD and sync_history are warned about, not protected by abandoning a free scan.",
     "budget_state_path": "fyers_request_budget.json",
+    "restart_safety_latch_seconds": 5,
+    "restart_safety_wait_max_seconds": 20,
+    "restart_safety_wait_step_seconds": 1,
+    "restart_safety_note": "A cold-start child (e.g. adaptive_paper_morning_fill) loads stored budget state older than 10 s and latches requests for restart_safety_latch_seconds. One-shot morning jobs wait the latch out in-process, bounded by restart_safety_wait_max_seconds in restart_safety_wait_step_seconds steps, instead of exiting 1 and re-latching on every supervisor retry; the latch itself is never weakened.",
     "quotes_max_symbols_per_request": 50,
     "quotes_freshness": "exchange_ltt_or_session_observation",
     "depth_when": [
@@ -145,10 +149,20 @@
     "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
     "nse_headers": {
       "Accept": "application/json, text/plain, */*",
-      "Accept-Language": "en-US,en;q=0.9"
+      "Accept-Language": "en-US,en;q=0.9",
+      "Accept-Encoding": "gzip, deflate, br",
+      "Connection": "keep-alive",
+      "X-Requested-With": "XMLHttpRequest",
+      "Sec-Fetch-Dest": "empty",
+      "Sec-Fetch-Mode": "cors",
+      "Sec-Fetch-Site": "same-origin",
+      "sec-ch-ua": "\"Chromium\";v=\"130\", \"Google Chrome\";v=\"130\", \"Not?A_Brand\";v=\"99\"",
+      "sec-ch-ua-mobile": "?0",
+      "sec-ch-ua-platform": "\"Linux\""
     },
     "nse_session_host": "www.nseindia.com",
-    "nse_warmup_url": "https://www.nseindia.com/api/marketStatus",
+    "nse_archive_host": "nsearchives.nseindia.com",
+    "nse_warmup_url": "https://www.nseindia.com/",
     "nse_default_referer": "https://www.nseindia.com/",
     "nse_referers": {
       "corporates-corporateActions": "https://www.nseindia.com/companies-listing/corporate-filings-actions",
@@ -167,9 +181,11 @@
       "https://nsearchives.nseindia.com/invest/content/GSM.csv"
     ],
     "max_attempts": 6,
+    "archive_max_attempts": 2,
+    "max_sessions_per_refresh": 10,
     "backoff_seconds": 2,
     "backoff_max_seconds": 15,
-    "fetch_note": "NSE refuses non-browser user agents and refuses whole sessions at random (403). Each refused session is replaced after exponential backoff (backoff_seconds doubling, capped at backoff_max_seconds) for up to max_attempts; HTML pages are never parsed as data. ASM and GSM fall back to the nsearchives CSVs only when every listed file loads. Corporate actions fall back first to the same range API fetched with curl --http2 and a cookie warmup, then to the Bc*.csv corporate-action file inside the latest completed-session NSE PR zip on nsearchives; a failure never deletes retained rows. The reference-feed refresh uses reference_feeds.lock, not engine.lock.",
+    "fetch_note": "NSE refuses non-browser user agents and refuses whole sessions at random (403). The cookie warm-up hits the homepage (nse_warmup_url); a non-200 warm-up does not discard the session, because the homepage can set cookies while refusing, so the data request itself decides. Each refused session is replaced after exponential backoff (backoff_seconds doubling, capped at backoff_max_seconds) for up to max_attempts per source and max_sessions_per_refresh sessions across one whole refresh, so a blocked host cannot burn 18 sessions / 31 requests (23-24 Dec 2026) retrying every source independently; archive CSVs on nsearchives get archive_max_attempts. HTML pages are never parsed as data. ASM and GSM fall back to the nsearchives CSVs only when every listed file loads. Corporate actions fall back first to the same range API fetched with curl --http2 and a cookie warmup, then to the Bc*.csv corporate-action file inside the latest completed-session NSE PR zip on nsearchives; a failure never deletes retained rows. The reference-feed refresh uses reference_feeds.lock, not engine.lock.",
     "corporate_action_lookahead_days": 7,
     "nse_pr_zip_url_template": "https://nsearchives.nseindia.com/archives/equities/bhavcopy/pr/PR{ddmmyy}.zip",
     "nse_pr_ca_lookback_sessions": 3

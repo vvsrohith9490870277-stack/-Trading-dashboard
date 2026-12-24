@@ -283,15 +283,18 @@ class NseFetcher:
     """Browser-like, session-based reader for NSE's public pages.
 
     NSE's CDN refuses non-browser user agents outright and refuses whole sessions at random (HTTP 403 for every
-    request in the session, roughly 4 in 10 fresh sessions observed 11 Nov 2026). A refused session is discarded
-    and a fresh one tried after a bounded backoff; a session that passes the warm-up is reused for every NSE
-    source. HTML error pages are never parsed as data. Non-NSE URLs get the same bounded retries.
+    request in the session, roughly 4 in 10 fresh sessions observed 11 Nov 2026). The homepage cookie warm-up
+    never discards a session by itself (it can 403 while setting cookies); a session whose data request is
+    refused is discarded and a fresh one tried after a bounded backoff, up to max_sessions_per_refresh across
+    the whole refresh. A working session is reused for every NSE source. HTML error pages are never parsed
+    as data. Archive-host CSVs get archive_max_attempts; other non-NSE URLs get the same bounded retries.
     """
     RETRY_STATUS = {401, 403, 429, 500, 502, 503, 504}
 
     def __init__(self, cfg, session_factory=requests.Session, sleep=time.sleep):
         self.cfg, self.session_factory, self.sleep = cfg, session_factory, sleep
         self.session = None; self.attempts = 0; self.sessions = 0
+        self.warmup_status = None
 
     def _headers(self, url):
         h = dict(self.cfg['nse_headers']); h['User-Agent'] = self.cfg['user_agent']
@@ -304,20 +307,49 @@ class NseFetcher:
             try: self.session.close()
             except Exception: pass
         self.session = self.session_factory(); self.sessions += 1
+        self.warmup_status = None
         if self.cfg.get('nse_warmup_url'):
+            # Cookie warm-up only: the homepage can answer 403 while
+            # still setting the cookies the API checks (the curl path
+            # already relies on this). A non-200 warm-up must not
+            # discard the session before the data request is tried --
+            # doing so burned one fresh session per attempt per source
+            # (18 sessions / 31 requests on 23-24 Dec 2026, vs 1/4 on
+            # a good day). The data response decides refusal.
             r = self.session.get(self.cfg['nse_warmup_url'], headers=self._headers(self.cfg['nse_warmup_url']), timeout=self.cfg['timeout_seconds'])
-            if r.status_code != 200:
-                raise RuntimeError('http_' + str(r.status_code))
+            self.warmup_status = r.status_code
+
+    def _attempts_for(self, url):
+        archive_host = self.cfg.get('nse_archive_host')
+        if archive_host and archive_host in url:
+            return max(1, int(self.cfg.get('archive_max_attempts') or self.cfg['max_attempts']))
+        return int(self.cfg['max_attempts'])
+
+    def _session_cap_reached(self, url):
+        cap = self.cfg.get('max_sessions_per_refresh')
+        return (cap is not None and self.session is None
+                and self.cfg['nse_session_host'] in url
+                and self.sessions >= int(cap))
 
     def __call__(self, url, as_json=True):
         last = 'request_failed'
-        for attempt in range(self.cfg['max_attempts']):
+        for attempt in range(self._attempts_for(url)):
+            if attempt and self._session_cap_reached(url):
+                break
             if attempt:
                 self.sleep(min(self.cfg['backoff_seconds'] * 2 ** (attempt - 1), self.cfg['backoff_max_seconds']))
             self.attempts += 1
             try:
                 if self.cfg['nse_session_host'] in url:
                     if self.session is None:
+                        # One fetcher serves one whole refresh: cap the
+                        # sessions it may burn across all sources, so a
+                        # host refusing this IP fails the remaining
+                        # sources fast (fail-closed, pre-open alert)
+                        # instead of retrying each source from scratch.
+                        cap = self.cfg.get('max_sessions_per_refresh')
+                        if cap is not None and self.sessions >= int(cap):
+                            raise RuntimeError(last if last != 'request_failed' else 'http_403')
                         self._new_session()
                     r = self.session.get(url, headers=self._headers(url), timeout=self.cfg['timeout_seconds'])
                 else:

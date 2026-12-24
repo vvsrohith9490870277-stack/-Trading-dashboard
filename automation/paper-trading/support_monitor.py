@@ -269,6 +269,7 @@ def check(snapshot):
             'ERROR', 'fill_without_decision', fill.get('symbol'),
             {'signal_id': fill.get('signal_id'),
              'strategy': fill.get('strategy'),
+             'side': fill.get('side'),
              'filled_at': fill.get('filled_at')}))
     return findings
 
@@ -353,15 +354,19 @@ def fetch_snapshot(store, namespace_configured, namespace_effective,
     if rows is not None:
         snapshot['negative_equity'] = rows
 
-    # (e) fills today with no matching ENTRY decision.
+    # (e) fills today with no matching decision: ENTRY for a BUY,
+    # EXIT for a SELL. Joining ENTRY only false-alarmed every exit
+    # fill (its decision is EXIT), burying real gaps. Any other side
+    # still requires ENTRY, so an unknown side alarms, never passes.
     rows = _select(
         'fills_without_decision',
-        'SELECT f.signal_id, f.strategy, f.symbol, f.filled_at'
+        'SELECT f.signal_id, f.strategy, f.symbol, f.side, f.filled_at'
         ' FROM paper_fills f'
         ' LEFT JOIN paper_decisions d'
         ' ON d.namespace = f.namespace'
         ' AND d.signal_id = f.signal_id'
-        " AND d.decision_type = 'ENTRY'"
+        " AND d.decision_type = CASE WHEN f.side='SELL'"
+        " THEN 'EXIT' ELSE 'ENTRY' END"
         ' WHERE f.namespace=? AND f.filled_at>=? AND f.filled_at<?'
         ' AND d.signal_id IS NULL LIMIT 10',
         (namespace_effective, today, tomorrow))
