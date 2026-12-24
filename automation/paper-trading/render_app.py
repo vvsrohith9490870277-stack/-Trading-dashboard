@@ -182,6 +182,86 @@ def job_rss_cap_mb():
         return 350
 
 
+# A failed scheduled child's stderr tail is the diagnosis (traceback,
+# missing module, budget latch); the supervisor used to keep it only
+# in memory, so Render logs showed child_exit_1 with no cause. Emit
+# it to stdout, sanitized and capped. Cap is env-tunable within hard
+# bounds; the streaming drain already keeps only the last 2000 chars.
+CHILD_STDERR_TAIL_CHARS_DEFAULT = 1200
+CHILD_STDERR_TAIL_CHARS_MAX = 2000
+import re as _re
+_CHILD_SECRET_PATTERNS = (
+    # URLs with credentials: scheme://user:pass@host -> scheme://[redacted]@host
+    (_re.compile(r'([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/\'"<>@]+:[^\s/\'"<>@]+@'),
+     r'\1[redacted]@'),
+    # libsql/turso URLs whole (host + optional auth in one string).
+    (_re.compile(r'(?:libsql|turso)://[^\s\'"<>]+'), '[redacted-db-url]'),
+    # Authorization / Bearer values.
+    (_re.compile(r'(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)\S+'),
+     r'\1[redacted]'),
+    (_re.compile(r'(?i)\bbearer\s+[A-Za-z0-9._\-~+/=]+'), 'Bearer [redacted]'),
+    # key=value / key: value / "key": "value" credentials.
+    (_re.compile(r'(?i)((?:access[_-]?token|auth[_-]?token|authtoken|'
+                 r'token|api[_-]?key|apikey|secret|password|passwd|pwd|'
+                 r'pin|totp|auth)["\']?\s*[:=]\s*["\']?)'
+                 r'[^\s\'"&,;\]}]+'),
+     r'\1[redacted]'),
+    # JWTs.
+    (_re.compile(r'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+'),
+     '[redacted-jwt]'),
+)
+
+
+def child_stderr_tail_cap(env=None):
+    env = os.environ if env is None else env
+    try:
+        cap = int(env.get('RENDER_CHILD_STDERR_TAIL_CHARS',
+                          CHILD_STDERR_TAIL_CHARS_DEFAULT))
+    except (TypeError, ValueError):
+        return CHILD_STDERR_TAIL_CHARS_DEFAULT
+    return max(1, min(cap, CHILD_STDERR_TAIL_CHARS_MAX))
+
+
+def sanitize_child_stderr(text, cap=None, env=None):
+    """Redact credential-shaped values, then keep the last `cap`
+    chars (the end of a traceback is the diagnosis). Redaction runs
+    on the full tail first so truncation can never leave half a
+    secret readable. Also scrubs exact secret env values."""
+    out = str(text or '')
+    for pattern, replacement in _CHILD_SECRET_PATTERNS:
+        out = pattern.sub(replacement, out)
+    env = os.environ if env is None else env
+    for key, value in env.items():
+        if (value and len(str(value)) >= 8 and _re.search(
+                r'(?i)token|secret|password|passwd|api[_-]?key|auth|pin|totp',
+                str(key)) and str(value) in out):
+            out = out.replace(str(value), '[redacted]')
+    if cap is None:
+        cap = child_stderr_tail_cap(env)
+    cap = max(1, min(int(cap), CHILD_STDERR_TAIL_CHARS_MAX))
+    return out[-cap:] if len(out) > cap else out
+
+
+def emit_child_failure_stderr(job_name, result, env=None):
+    """Print one JSON line with the sanitized stderr tail when a
+    scheduled child exited non-zero. Success (exit 0), a missing
+    result, or an empty tail prints nothing and returns None, so the
+    success path stays byte-identical. Returns the emitted dict."""
+    if not isinstance(result, dict):
+        return None
+    exit_code = result.get('exit_code')
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool) \
+            or exit_code == 0:
+        return None
+    tail = sanitize_child_stderr(result.get('stderr_tail'), env=env)
+    if not tail.strip():
+        return None
+    payload = {'event': 'scheduled_child_failed', 'job': job_name,
+               'exit_code': exit_code, 'stderr_tail': tail}
+    print(json.dumps(payload), flush=True)
+    return payload
+
+
 def run_job_streaming(cmd, env, timeout=1800, rss_cap_mb=None):
     """Run a job child streaming stdout/stderr (render-deploy-03 Task 1).
 
@@ -777,6 +857,9 @@ class Supervisor:
         try:
             result = rj.run_job(self.store, self.namespace, job['name'],
                                 day, self.owner_id, self._job_runner(job))
+            # Non-zero child: its sanitized/truncated stderr tail goes
+            # to supervisor stdout (Render logs); success stays silent.
+            emit_child_failure_stderr(job['name'], result)
             status, error = 'ok', None
             if isinstance(result, dict):
                 # A child that exited nonzero failed: record 'error'

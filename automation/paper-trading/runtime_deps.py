@@ -56,17 +56,23 @@ def _python_ok(cfg):
         return False, 'required_python_import_failed'
     return True, 'ok'
 
+def _node_package_found(root, name):
+    """True when Node would resolve `name` from a script in `root`:
+    root/node_modules, then each ancestor's node_modules (db.mjs in
+    /app/automation/paper-trading resolves /app/node_modules), then
+    LIBSQL_NODE_PATH. Checking only root/node_modules reported
+    node_ok=false on Render while db.mjs itself resolved fine."""
+    rel = Path(*name.split('/')) / 'package.json'
+    for base in [root, *root.parents]:
+        if (base / 'node_modules' / rel).is_file():
+            return True
+    alt = os.environ.get('LIBSQL_NODE_PATH')
+    return bool(alt and (Path(alt) / 'node_modules' / rel).is_file())
+
 def _node_ok(cfg):
     root = cfg['_root']
-    missing = []
-    for name in _node_packages(cfg):
-        pkg = root / 'node_modules' / Path(*name.split('/')) / 'package.json'
-        if not pkg.is_file():
-            # Render mode: @libsql/client may also resolve from LIBSQL_NODE_PATH.
-            alt = os.environ.get('LIBSQL_NODE_PATH')
-            if alt and (Path(alt) / 'node_modules' / Path(*name.split('/')) / 'package.json').is_file():
-                continue
-            missing.append(name)
+    missing = [name for name in _node_packages(cfg)
+               if not _node_package_found(root, name)]
     if missing:
         return False, 'node_modules_missing:' + ','.join(missing)
     return True, 'ok'

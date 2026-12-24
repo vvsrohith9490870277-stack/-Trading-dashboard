@@ -26,8 +26,10 @@ def factory(scripts,log):
 API='https://www.nseindia.com/api/reportASM'
 class FetcherTests(unittest.TestCase):
  def test_refused_session_is_replaced_with_backoff(self):
+  # Warm-up 403 alone no longer discards the session (cookies may
+  # still be set); the data request refusing is what replaces it.
   log=[];sleeps=[]
-  f=rf.NseFetcher(CFG,factory([[Resp(403)],[Resp(200,{}),Resp(200,{'x':{'data':[]}})]],log),sleeps.append)
+  f=rf.NseFetcher(CFG,factory([[Resp(403),Resp(403)],[Resp(200,{}),Resp(200,{'x':{'data':[]}})]],log),sleeps.append)
   self.assertEqual(f(API),{'x':{'data':[]}});self.assertEqual(f.sessions,2);self.assertEqual(sleeps,[CFG['backoff_seconds']])
   url,h=log[-1];self.assertEqual(h['User-Agent'],CFG['user_agent']);self.assertEqual(h['Referer'],CFG['nse_referers']['reportASM'])
   self.assertNotIn('paper-only',h['User-Agent'])
@@ -39,7 +41,7 @@ class FetcherTests(unittest.TestCase):
   f=rf.NseFetcher(CFG,factory(scripts,[]),lambda s:None)
   with self.assertRaisesRegex(RuntimeError,'html_instead_of_data'):f(API)
  def test_attempts_and_backoff_are_bounded(self):
-  sleeps=[];f=rf.NseFetcher(CFG,factory([[Resp(403)] for _ in range(CFG['max_attempts'])],[]),sleeps.append)
+  sleeps=[];f=rf.NseFetcher(CFG,factory([[Resp(403),Resp(403)] for _ in range(CFG['max_attempts'])],[]),sleeps.append)
   with self.assertRaisesRegex(RuntimeError,'http_403'):f(API)
   self.assertEqual(f.attempts,CFG['max_attempts']);self.assertEqual(len(sleeps),CFG['max_attempts']-1);self.assertLessEqual(max(sleeps),CFG['backoff_max_seconds'])
  def test_non_retryable_status_raises_at_once(self):

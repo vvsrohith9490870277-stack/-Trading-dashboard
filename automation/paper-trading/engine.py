@@ -282,9 +282,9 @@ class RequestBudget:
    add=min(self.RESTART_SAFETY_REQUESTS,self.RESTART_SAFETY_CAP_REQUESTS-int(state['restart_safety_added'] or 0))
    if add>0:
     state['requests']=int(state.get('requests') or 0)+add;state['restart_safety_added']=int(state['restart_safety_added'] or 0)+add
-   # The 5-second restart-safety latch still applies on every cold
-   # start, even once the cap is reached (the wait is never weakened).
-   state['minute_full_until']=(self.clock()+timedelta(seconds=5)).isoformat()
+   # The restart-safety latch still applies on every cold start,
+   # even once the cap is reached (the wait is never weakened).
+   state['minute_full_until']=(self.clock()+timedelta(seconds=float(MD.get('restart_safety_latch_seconds') or 5))).isoformat()
    self._dirty=True
   return state
  def _save_store(self,state):
@@ -570,6 +570,31 @@ def _systemic_quote_error(ex):
  """Errors that make every further request this poll pointless or harmful (I20)."""
  s=str(ex)
  return any(k in s for k in ('auth','token','rate_limit','budget_exhausted'))
+def quotes_waiting_out_restart_latch(api,symbols,sleep=time.sleep):
+ """Quotes for a one-shot cold-start job (adaptive paper morning fill).
+
+ Root cause 24 Dec 2026: the scheduled child is a fresh process, so
+ MarketData()->RequestBudget loads stored budget state older than
+ 10 s and latches requests for restart_safety_latch_seconds; the
+ fill's first quotes() raised market_data_budget_restart_safety and
+ the child exited 1. Every supervisor retry was another fresh
+ process whose stored updated_at was still old (nothing was recorded
+ before the raise), so it re-latched and failed identically 3 times.
+ Waiting the latch out in-process, bounded by config, is the fix:
+ the latch still protects the per-minute window, the read is
+ idempotent, and any other error (or a latch outliving the bound)
+ propagates unchanged. Simulated adaptive_paper_v1 only at the call
+ site; this helper touches no book."""
+ max_wait=float(MD.get('restart_safety_wait_max_seconds') or 0)
+ step=float(MD.get('restart_safety_wait_step_seconds') or 1)
+ if step<=0:step=1.0
+ waited=0.0
+ while True:
+  try:
+   return api.quotes(symbols)
+  except RuntimeError as ex:
+   if str(ex)!='market_data_budget_restart_safety' or waited+step>max_wait:raise
+   sleep(step);waited+=step
 def positive_price(raw):
  try:v=float(raw)
  except (TypeError,ValueError):return None
@@ -670,17 +695,96 @@ def decide(db,s,t,decision_type,cause,rule,payload=None,execution_path='LTP_LEGA
  db.call({'action':'decision','namespace':NS,'correlation_id':correlation,'decision_type':decision_type,'strategy':s.get('strategy'),'symbol':s.get('symbol'),'signal_id':s.get('id'),'cause':cause,'rule':rule,'execution_path':execution_path,'source_at':t.isoformat(),'payload':{'strategy_version':RULE_HASH.get(str(s.get('strategy'))),**(payload or {})}})
 REFERENCE_STATUS_KEY='reference_feeds_status:'
 _SURV_CACHE={}
-def record_reference_status(db,day,report):
- """Persist which surveillance/series sources loaded for a session, so the BUY gate can fail closed when they did not."""
+def _reference_sources(report):
  src=(report or {}).get('sources') or {}
- status={k:(src.get(k) or {}).get('status','missing') for k in CFG['surveillance_required_sources']}
+ return {k:(src.get(k) or {}).get('status','missing') for k in CFG['surveillance_required_sources']}
+def _reference_all_ok(status):
+ return all(status.get(k)=='ok' for k in CFG['surveillance_required_sources'])
+def _stored_reference_status(db,day):
+ try:rows=db.query('SELECT value FROM paper_meta WHERE namespace=? AND key=?',(NS,REFERENCE_STATUS_KEY+str(day)))
+ except Exception:return None
+ if not rows:return None
+ try:stored=json.loads(rows[0]['value'])
+ except Exception:return None
+ return stored if isinstance(stored,dict) else None
+def record_reference_status(db,day,report):
+ """Persist which surveillance/series sources loaded for a session, so the BUY gate can fail closed when they did not.
+
+ A later bad refresh never overwrites a stored all-ok status for the
+ same day: preflight may load ASM/GSM/series cleanly and the 08:45
+ scan refresh then 403 -- the gate must keep the good proof, not
+ re-block entries on the worse sample. A bad status is still stored
+ when no good one exists, so the unavailable sources stay visible."""
+ status=_reference_sources(report)
  row={'day':str(day),'sources':status,'dry_run':bool((report or {}).get('dry_run')),'recorded_at':now().isoformat()}
  if row['dry_run']:return row
+ if not _reference_all_ok(status):
+  stored=_stored_reference_status(db,day)
+  if stored is not None and _reference_all_ok(stored.get('sources') or {}):
+   _SURV_CACHE.clear()
+   return {**stored,'kept_existing_good':True,'rejected_sources':status}
  db.batch([('INSERT INTO paper_meta(namespace,key,value) VALUES(?,?,?) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value',(NS,REFERENCE_STATUS_KEY+str(day),js(row)))]);_SURV_CACHE.clear();return row
+def record_reference_status_if_ready(db,day,report):
+ """Scan/scan-finalise persistence: write reference_feeds_status:<day>
+ only when ASM+GSM+series all loaded. Anything else leaves paper_meta
+ untouched (entries stay fail-closed) and is reported, not stored
+ over a good status. Reports without a sources dict (legacy/mocked
+ refresh) persist nothing."""
+ if not isinstance(report,dict) or 'sources' not in report:
+  return {'day':str(day),'persisted':False,'reason':'no_sources_in_report'}
+ status=_reference_sources(report)
+ if report.get('dry_run') or not _reference_all_ok(status):
+  return {'day':str(day),'sources':status,'persisted':False,'unavailable':sorted(k for k in CFG['surveillance_required_sources'] if status.get(k)!='ok')}
+ row=record_reference_status(db,day,report)
+ return {**row,'persisted':True}
+_PREOPEN_ALERTED=set()
+def reference_feeds_preopen_alert(db,day,report,sender=None):
+ """Pre-open alert when ASM/GSM/series are still unavailable after a
+ refresh, so a 403 morning is known before 09:15 instead of looking
+ like a quiet no-entry day. Entries stay fail-closed either way.
+ One alert per (namespace, day, unavailable-set) in-process; the i22
+ sender dedupes across processes and reminds per its SEV1 interval.
+ Returns the sender result (or None when all sources loaded); a
+ sender failure is returned and logged, never swallowed."""
+ if not isinstance(report,dict) or 'sources' not in report:return None
+ status=_reference_sources(report)
+ bad=sorted(k for k in CFG['surveillance_required_sources'] if status.get(k)!='ok')
+ if not bad:return None
+ key=(NS,str(day),tuple(bad))
+ if key in _PREOPEN_ALERTED:return {'status':'already_alerted','unavailable':bad}
+ _PREOPEN_ALERTED.add(key)
+ try:al.emit(sys.modules[__name__],db,'surveillance_data_missing',outcome='failed',severity='ERROR',reason='source_unavailable',unavailable=bad,trade_day=str(day),status='preopen')
+ except Exception as ex:log('reference_feeds_preopen_alert_audit_failed',error=type(ex).__name__,unavailable=bad)
+ finding={'severity':'SEV1','detector':'reference_feeds_unavailable','correlation_id':str(day)+':'+','.join(bad),'session_day':str(day),'details':{'reason':'reference feeds unavailable pre-open: '+','.join(bad)+' (new entries fail-closed)'}}
+ try:
+  if sender is None:
+   import i22_alert
+   sender=lambda finding: i22_alert.send_alert(db,NS,finding,now=now())
+  result=sender(finding)
+ except Exception as ex:
+  result={'status':'failed','delivered':False,'error':type(ex).__name__}
+ log('reference_feeds_preopen_alert',trade_day=str(day),unavailable=bad,alert_status=(result or {}).get('status'),delivered=bool((result or {}).get('delivered')))
+ return {**(result or {}),'unavailable':bad}
+def _reference_report_outcome(db,day,report):
+ """Persist-if-ready + pre-open alert for one refresh report, in
+ place. A persistence failure is recorded on the report and logged;
+ the gate stays fail-closed because nothing good was stored."""
+ if not isinstance(report,dict) or 'sources' not in report:return report
+ try:
+  report['surveillance_status']=record_reference_status_if_ready(db,day,report)
+ except Exception as ex:
+  report['surveillance_status']={'day':str(day),'persisted':False,'error':au.safe_error(ex)}
+  log('reference_status_persist_failed',trade_day=str(day),error=au.safe_error(ex))
+ alert=reference_feeds_preopen_alert(db,day,report)
+ if alert is not None:report['preopen_alert']=alert
+ return report
 def refresh_reference(db,day=None):
  """Run the reference feeds for a session (ASM, GSM, series, corporate actions) and record their load status."""
  day=day or reference_day(now());out=rf.refresh(sys.modules[__name__],db,day)
- out['surveillance_status']=record_reference_status(db,out.get('trade_day') or day,out);return out
+ out['surveillance_status']=record_reference_status(db,out.get('trade_day') or day,out)
+ alert=reference_feeds_preopen_alert(db,out.get('trade_day') or day,out)
+ if alert is not None:out['preopen_alert']=alert
+ return out
 def surveillance_ready(db,day):
  """Fail-closed gate input: True only when ASM, GSM and series all loaded for this session."""
  if not CFG.get('surveillance_fail_closed'):return {'ready':True,'reason':'gate_disabled'}
@@ -1210,8 +1314,14 @@ def _scan(db,api,do_sync=False,bootstrap=False,snapshot_only=False):
  reference_report=None
  if do_sync and not snapshot_only:
   # Plan A6/A7 inputs (corporate actions, ASM/GSM, BE/BZ). Fail-soft: a feed outage is reported, never invented.
-  try:reference_report=rf.refresh(sys.modules[__name__],db,reference_day(t))
-  except Exception as ex:reference_report={'status':'failed','error':au.safe_error(ex)}
+  # The refresh alone does not open the entry gate: persist
+  # reference_feeds_status:<day> only when ASM+GSM+series all loaded
+  # (never overwrite a good status with a bad sample), and alert
+  # pre-open when they did not, so entries fail closed visibly.
+  _ref_day=reference_day(t)
+  try:reference_report=rf.refresh(sys.modules[__name__],db,_ref_day)
+  except Exception as ex:reference_report={'status':'failed','error':au.safe_error(ex),'sources':{}}
+  reference_report=_reference_report_outcome(db,_ref_day,reference_report)
  # Fetch-once (WP-52.3): read the bar history once into a local
  # snapshot and serve both passes from it. Reuse of the 08:45 file
  # by scan-finalise is allowed only when this run's sync+repair
@@ -1515,6 +1625,32 @@ def missed_trail_touch(p,g,previous):
  touched=g[(td>str(previous))&(td>=entry)&(g.low<=lvl)]
  if not len(touched):return None
  return {'strategy':7,'symbol':p['symbol'],'bar_date':str(touched.iloc[-1].trade_date),'threshold':lvl,'high_water':p['high_water'],'price':float(touched.low.min()),'reason':'completed_bar_low_at_or_below_trail_with_position_open'}
+def _already_final_scan(db,t):
+ """Today's completed scan for the current target bar, or None.
+
+ A complete 08:45 scan (no symbol missing the target bar) already
+ stamps FINAL for all 7 strategies (_top_pick_write), so the 09:10
+ finalise re-running scan(do_sync=True) only re-syncs, re-refreshes
+ reference feeds and re-scans the universe while holding engine.lock
+ towards/past the 09:15 open. Proof required, all of it: a
+ paper_scan_batches row for the current target bar with status ok,
+ scanned today, and FINAL top picks for strategies 1-7. Anything
+ missing, partial, stale-dated or unreadable returns None and the
+ normal finalise path runs unchanged."""
+ target=str(completed_day(t))
+ try:
+  rows=db.query('SELECT scanned_at,status,report_json FROM paper_scan_batches WHERE namespace=? AND bar_date=?',(NS,target))
+  if not rows or rows[0].get('status')!='ok':return None
+  scanned_at=datetime.fromisoformat(str(rows[0].get('scanned_at')))
+  if scanned_at.astimezone(IST).date()!=t.date():return None
+  final_strategies=sorted({int(r['strategy']) for r in db.query("SELECT strategy FROM paper_top_picks WHERE namespace=? AND bar_date=? AND state='FINAL'",(NS,target))})
+ except Exception:
+  return None
+ if final_strategies!=list(range(1,8)):return None
+ try:batch_report=json.loads(rows[0].get('report_json') or '{}')
+ except Exception:batch_report={}
+ if not isinstance(batch_report,dict):batch_report={}
+ return {'target_completed_bar':target,'final_strategies':final_strategies,'signals_queued':batch_report.get('signals_queued',0),'expected_excluded_symbols':sorted(set(batch_report.get('expected_excluded_symbols') or []))}
 def scan_finalise(db,api):
  """WP-3/JM-2 09:10 finalise: bounded repair sync + scan (which stamps
  FINAL at/after the 09:10 policy time), then record exactly which
@@ -1523,7 +1659,18 @@ def scan_finalise(db,api):
  wrote no bars (WP-52.3). Returns a small dict so the
  supervisor's stdout tail always parses.
  Status 'partial' (not ok) when symbols are missing or any strategy is
- not FINAL, so the job is never recorded done on incomplete data."""
+ not FINAL, so the job is never recorded done on incomplete data.
+ When today's scan already completed FINAL for the current target
+ bar, returns ok/skipped_already_final at once: no scan(do_sync=True),
+ no reference-feed re-refresh, no engine.lock held towards the open.
+ (Reference status was persisted/alerted by that scan itself; a
+ skipped finalise never overwrites it.)"""
+ done=_already_final_scan(db,now())
+ if done is not None:
+  out={'status':'ok','skipped_already_final':True,'target_completed_bar':done['target_completed_bar'],'missing_n':0,'missing_symbols':[],'expected_excluded_symbols':done['expected_excluded_symbols'],'final_strategies':done['final_strategies'],'all_final':True,'signals_queued':done['signals_queued'],'sync_requests':0}
+  try:db.run('scan-finalise','ok',**out)
+  except Exception as ex:log('scan_finalise_skip_record_failed',error=au.safe_error(ex))
+  return out
  report=scan(db,api,do_sync=True)
  target=str(report.get('target_completed_bar') or '')
  missing=sorted(set(report.get('unavailable_current_symbols') or []))
@@ -2002,7 +2149,11 @@ def main():
     sys.path.insert(0, str(ROOT.parent.parent / 'live'))
     import adaptive_paper_wiring as _apw
     _api = MarketData()
-    print(js(_apw.run_wired_fill(db, args.session or now().date().isoformat(), _api.quotes)))
+    # Cold-start child: wait out the budget restart-safety latch
+    # in-process (bounded by config) instead of exiting 1 and
+    # re-latching on every supervisor retry (24 Dec 2026).
+    _quote_fn = lambda symbols: quotes_waiting_out_restart_latch(_api, symbols)
+    print(js(_apw.run_wired_fill(db, args.session or now().date().isoformat(), _quote_fn)))
    else:
     if rm.is_render() and args.command in ('guardian', 'sessiond',
                                            'ensure-session', 'ensure-sessiond'):
