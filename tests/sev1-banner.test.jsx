@@ -62,6 +62,40 @@ describe('JM-22 SEV1 red banner', () => {
     expect(screen.queryByText(/SEV1 alert open|Alert status unknown/)).toBeNull();
   });
 
+  it('stale-only SEV1 shows amber note, not red do-not-buy alarm', async () => {
+    const payload = insights(5, [{...sev1Row, detector: 'monitor_staleness',
+      session_day: '2026-12-21', recorded_at: '2026-12-22T13:34:00+05:30'}]);
+    payload.summary.open_sev1_current = 0;
+    payload.summary.open_sev1_stale = 5;
+    mockInsights(okJson(payload));
+    render(<Sev1Banner/>);
+    const note = await screen.findByText(/older SEV1 faults/);
+    expect(note.textContent).toMatch(/No SEV1 for today's session/);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(/do not buy/i)).toBeNull();
+  });
+
+  it('current SEV1 still red-alarms and names only current detectors', async () => {
+    const today = new Intl.DateTimeFormat('en-CA', {timeZone: 'Asia/Kolkata',
+      year: 'numeric', month: '2-digit', day: '2-digit'}).format(new Date());
+    const payload = insights(6, [
+      {...sev1Row, detector: 'archive_coverage', session_day: today,
+        recorded_at: `${today}T09:20:00+05:30`},
+      {...sev1Row, detector: 'monitor_staleness', session_day: '2026-12-21',
+        recorded_at: '2026-12-22T13:34:00+05:30'},
+    ]);
+    payload.summary.open_sev1_current = 1;
+    payload.summary.open_sev1_stale = 5;
+    mockInsights(okJson(payload));
+    render(<Sev1Banner/>);
+    const banner = await screen.findByRole('alert');
+    expect(banner.textContent).toMatch(/1 serious fault/);
+    expect(banner.textContent).toMatch(/archive_coverage/);
+    expect(banner.textContent).not.toMatch(/monitor_staleness/);
+    expect(banner.textContent).toMatch(/do not buy/i);
+    expect(banner.textContent).toMatch(/5 older SEV1/);
+  });
+
   it('banner shows on portal routes, not only the paper desk', async () => {
     clearStaticCache();
     mockInsights(okJson(insights(2, [sev1Row, {...sev1Row, detector: 'turso_read_blocked'}])));

@@ -252,7 +252,14 @@ export async function readDashboard(options,execute,now=new Date()){
   }
   const days=new Map();
   for(const r of rows){const d=days.get(r.session_day)??{day:r.session_day,findings:0,open_sev1:0,open_sev2:0,resolved:0};d.findings++;if(r.status==='OPEN'&&r.severity==='SEV1')d.open_sev1++;if(r.status==='OPEN'&&r.severity==='SEV2')d.open_sev2++;if(r.status==='RESOLVED')d.resolved++;days.set(r.session_day,d);}
-  const summary={days:[...days.values()].sort((a,b)=>b.day.localeCompare(a.day)),total:rows.length,open_sev1:rows.filter(r=>r.status==='OPEN'&&r.severity==='SEV1').length,open_sev2:rows.filter(r=>r.status==='OPEN'&&r.severity==='SEV2').length};
+  // Current vs stale SEV1 (2026-12-25): findings never auto-resolve at
+  // session end, so ended-session rows kept the red banner up for days.
+  // Current = this session_day, or recorded today IST (a late detector
+  // reporting an older session today still alarms). Older open rows are
+  // counted separately as stale, never hidden.
+  const openSev1=rows.filter(r=>r.status==='OPEN'&&r.severity==='SEV1');
+  const currentSev1=openSev1.filter(r=>r.session_day===day||String(r.recorded_at??'').startsWith(day));
+  const summary={days:[...days.values()].sort((a,b)=>b.day.localeCompare(a.day)),total:rows.length,open_sev1:openSev1.length,open_sev1_current:currentSev1.length,open_sev1_stale:openSev1.length-currentSev1.length,open_sev2:rows.filter(r=>r.status==='OPEN'&&r.severity==='SEV2').length};
   return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,view:'insights',market:marketState(now),summary,rows};
  }
  if(LEDGER_VIEWS.includes(options.view)){if(options.strategy!==null&&!STRATEGY_VIEWS.includes(options.view))throw new Error('BAD_REQUEST');return {readAt:now.toISOString(),namespace:nsBook,book,isArchive,...fb,view:options.view,market:marketState(now),...await readLedgerView({...options,namespace:nsBook,...(filtered?{filteredBook:TOP_PICKS_BOOK}:{})},select,day,publicRows)};}
