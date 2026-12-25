@@ -372,9 +372,10 @@ def last_run_times(store, namespace, since_day=None, now=None, days=1):
 # WP-A remaining schedule (overnight 16 Dec 2026): the adaptive archive
 # top-up runs at 17:35 IST, after sync_history (17:30, the evening
 # Bhavcopy path) and before adaptive_eod (17:45), never overlapping the
-# 19:00 db_sync. It is dry-run by default: live/archive_topup.py only
-# writes with an explicit --live, which the schedule never passes
-# unless dry_run is explicitly false. The top-up command itself lands
+# 19:00 db_sync. Fail-closed: live/archive_topup.py only writes with
+# an explicit --live, passed only when the schedule entry sets
+# dry_run explicitly false (live schedule does since 2026-12-25;
+# trial stays dry-run/disabled). The top-up command itself lands
 # with WP-B (feat/archive-fill-w51); until then the job is registered
 # and the runner returns an explicit dry-run stub result instead of
 # pretending a fill happened.

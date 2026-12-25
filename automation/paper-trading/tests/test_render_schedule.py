@@ -492,13 +492,19 @@ class AdaptiveArchiveScheduleTests(unittest.TestCase):
         greedy = dict(archive, max_retries=99)
         self.assertFalse(rj.archive_retry_allowed(greedy, 3))
 
-    def test_adaptive_archive_defaults_to_dry_run(self):
+    def test_adaptive_archive_live_schedule_writes(self):
+        # 2026-12-25: live schedule explicitly flips dry_run off so the
+        # 17:35 top-up writes the day's archive rows; dry_run left the
+        # archive stale (23-24 Dec missing) and blocked adaptive shadow.
         archive = self._by_name()['adaptive_archive']
-        self.assertIs(archive['dry_run'], True)
+        self.assertIs(archive['dry_run'], False)
         argv = rj.archive_topup_argv(archive, 'python3',
                                      'live/archive_topup.py')
-        self.assertNotIn('--live', argv)
-        # Even a missing dry_run flag defaults to dry-run.
+        self.assertIn('--live', argv)
+        # Trial mode stays disabled (trial_job hides disabled jobs).
+        self.assertIsNone(
+            rsch.trial_job(name='adaptive_archive'))
+        # A missing dry_run flag still defaults to dry-run (fail-closed).
         argv2 = rj.archive_topup_argv({}, 'python3',
                                       'live/archive_topup.py')
         self.assertNotIn('--live', argv2)
