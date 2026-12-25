@@ -27,6 +27,20 @@ describe('insights endpoint',()=>{
   expect(d.rows.every(r=>!('details_json' in r))).toBe(true);
   expect(d.summary.total).toBe(3);expect(d.summary.open_sev1).toBe(1);expect(d.summary.open_sev2).toBe(1);
   expect(d.summary.days).toEqual([{day:'2026-11-23',findings:2,open_sev1:1,open_sev2:0,resolved:1},{day:'2026-11-22',findings:1,open_sev1:0,open_sev2:1,resolved:0}]);
+  expect(d.summary.open_sev1_current).toBe(1);expect(d.summary.open_sev1_stale).toBe(0);
+ });
+ it('splits open SEV1 current vs stale; late-recorded older session is current',async()=>{
+  const db=await fixture();
+  // Ended-session row, recorded yesterday: stale.
+  await insertFinding(db,{finding_id:'s-1',detector:'monitor_staleness',correlation_id:'ms:2026-11-21',session_day:'2026-11-21',severity:'SEV1',status:'OPEN',details:{reason:'gap'},recorded_at:'2026-11-22T13:34:00+05:30'});
+  // Older session but recorded today (late detector): current, must alarm.
+  await insertFinding(db,{finding_id:'s-2',detector:'archive_coverage',correlation_id:'ac:2026-11-22',session_day:'2026-11-22',severity:'SEV1',status:'OPEN',details:{reason:'missing'},recorded_at:'2026-11-23T09:20:00+05:30'});
+  // Today's session: current.
+  await insertFinding(db,{finding_id:'s-3',detector:'scan_missed',correlation_id:'sm:2026-11-23',session_day:'2026-11-23',severity:'SEV1',status:'OPEN',details:{reason:'missed'},recorded_at:'2026-11-23T09:25:00+05:30'});
+  const d=await readDashboard(parseOptions({view:'insights'}),run(db),now);
+  expect(d.summary.open_sev1).toBe(3);
+  expect(d.summary.open_sev1_current).toBe(2);
+  expect(d.summary.open_sev1_stale).toBe(1);
  });
  it('shows at most 200 rows from the last 3 days only',async()=>{
   const db=await fixture();
