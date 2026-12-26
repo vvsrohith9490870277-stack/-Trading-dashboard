@@ -58,13 +58,29 @@ def run_morning_fill(db, signals, quotes, session_day, env=None,
     if total is None:
         return {'status': 'blocked', 'reason': reason, 'filled': 0,
                 'skipped': []}
-    strategies = policy['strategies']
-    sleeve = total / len(strategies)
+    # Only eligible strategies may fill (101-109). Replay-only
+    # 201-208 never fill unless VVS approves promotion, which would
+    # move them into eligible_strategies in the policy first.
+    strategies = [int(s) for s in (policy.get('eligible_strategies')
+                                   or policy['strategies'])]
+    replay_only = {int(s) for s in
+                   (policy.get('replay_only_strategies') or [])}
     max_slots = int(policy.get('morning_fill_max_slots_per_sleeve') or 0)
     if max_slots <= 0:
         return {'status': 'blocked', 'reason': 'max_slots_not_configured',
                 'filled': 0, 'skipped': []}
-    per_trade_cap = sleeve / max_slots
+    # Per-stock cap is explicit (Rs15,000); deriving it from total/17
+    # would silently change sizing if eligibility changes.
+    cap = policy.get('per_stock_cap_inr')
+    if cap is not None:
+        per_trade_cap = float(cap)
+        if not math.isfinite(per_trade_cap) or per_trade_cap <= 0:
+            return {'status': 'blocked', 'reason': 'per_stock_cap_invalid',
+                    'filled': 0, 'skipped': []}
+        sleeve = per_trade_cap * max_slots
+    else:
+        sleeve = total / len(policy['strategies'])
+        per_trade_cap = sleeve / max_slots
     stamp = stamp or datetime.now(timezone.utc).isoformat()
     cs.init(db)
     existing = {(int(r['strategy']), r['symbol']): r for r in db.query(
@@ -82,6 +98,8 @@ def run_morning_fill(db, signals, quotes, session_day, env=None,
         def skip(why):
             skipped.append({'strategy': sid, 'symbol': sym, 'side': side,
                             'reason': why})
+        if sid in replay_only:
+            skip('replay_only_not_promoted'); continue
         if sid not in strategies:
             skip('unknown_strategy'); continue
         q = (quotes or {}).get(sym)

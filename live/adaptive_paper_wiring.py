@@ -11,14 +11,21 @@ import adaptive_morning_fill as amf
 import candidate_shadow as cs
 
 
-def pending_signals(db, session_day, limit=100):
+def pending_signals(db, session_day, limit=100, policy=None):
+    # Eligible strategies only (101-109): replay-only 201-208 picks,
+    # if any ever appear, are never offered to the morning fill.
+    policy = amf.load_policy() if policy is None else policy
+    eligible = [int(s) for s in (policy.get('eligible_strategies')
+                                 or policy['strategies'])]
+    marks = ','.join('?' * len(eligible))
     rows = db.query(
         'SELECT strategy,symbol,bar_date FROM adaptive_top_picks '
         'WHERE namespace=? AND rank=1 AND fillable=1 AND symbol IS NOT NULL '
+        f'AND strategy IN ({marks}) '
         'AND bar_date<? AND bar_date=(SELECT MAX(bar_date) FROM '
         'adaptive_top_picks WHERE namespace=? AND bar_date<?) '
-        'ORDER BY strategy LIMIT ?', ('adaptive_v1', str(session_day),
-        'adaptive_v1', str(session_day), int(limit)))
+        'ORDER BY strategy LIMIT ?', ('adaptive_v1', *eligible,
+        str(session_day), 'adaptive_v1', str(session_day), int(limit)))
     return [{'strategy': int(r['strategy']), 'symbol': r['symbol'],
              'side': 'BUY', 'bar_date': r['bar_date']} for r in rows]
 
@@ -37,7 +44,7 @@ def run_wired_fill(db, session_day, quote_fn, env=None, policy=None):
     if not cs.paper_enabled(env):
         return {'status': 'disabled', 'reason': 'ADAPTIVE_PAPER_LIVE_not_1',
                 'filled': 0, 'skipped': []}
-    signals = pending_signals(db, session_day)
+    signals = pending_signals(db, session_day, policy=policy)
     quotes = adapt_quotes(quote_fn(sorted({s['symbol'] for s in signals}))) \
         if signals else {}
     return amf.run_morning_fill(db, signals, quotes, session_day,
