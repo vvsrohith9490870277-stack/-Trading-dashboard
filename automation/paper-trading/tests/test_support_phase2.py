@@ -827,7 +827,9 @@ class PostSyncTests(unittest.TestCase):
     def test_post_sync_resolve_lookback_boundary(self):
         # Pass on Mon 2026-12-21: the 7 previous session days are
         # 18, 17, 16, 15, 14, 11, 10 Dec. Dec 10 is inside the
-        # window, Dec 9 is outside and must be left untouched.
+        # window; Dec 9 is stale SEV1 and resolves on the fresh
+        # cleared evidence of this pass (detector ran, exact
+        # correlation not re-emitted), never on age alone.
         self._seed_finding('archive_coverage',
                            'archive_coverage:2026-12-10', '2026-12-10')
         self._seed_finding('archive_coverage',
@@ -836,13 +838,13 @@ class PostSyncTests(unittest.TestCase):
             self.db, NS, CONFIG,
             now=datetime(2026, 12, 21, 18, 15, tzinfo=IST),
             detectors=[self._archive_backfill_detector])
-        self.assertEqual(result['resolved'], 1)
+        self.assertEqual(result['resolved'], 2)
         self.assertEqual(
             self._latest('archive_coverage:2026-12-10')['status'],
             'RESOLVED')
         latest = self._latest('archive_coverage:2026-12-09')
-        self.assertEqual(latest['status'], 'OPEN')
-        self.assertEqual(latest['status_seq'], 1)
+        self.assertEqual(latest['status'], 'RESOLVED')
+        self.assertEqual(latest['status_seq'], 2)
 
     def test_post_sync_resolver_untouched_ops_and_uncovered(self):
         # calendar_expiry is an ops-pass detector; daily_bars_present
