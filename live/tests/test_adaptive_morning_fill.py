@@ -83,5 +83,38 @@ class MorningFillTests(unittest.TestCase):
         self.assertEqual(row['exit_date'], '2026-12-24')
         self.assertGreater(row['net_pnl_paise'], 0)
 
+    def test_replay_only_never_fills(self):
+        db = DB()
+        out = mf.run_morning_fill(
+            db, [{'strategy': 201, 'symbol': 'AAA-EQ', 'side': 'BUY'}],
+            Q, '2026-12-23', env={'ADAPTIVE_PAPER_LIVE': '1'})
+        self.assertEqual(out['filled'], 0)
+        self.assertEqual(out['skipped'][0]['reason'],
+                         'replay_only_not_promoted')
+        self.assertEqual(db.query(
+            'SELECT * FROM adaptive_candidate_trades'), [])
+    def test_per_stock_cap_boundary(self):
+        db = DB()
+        out = mf.run_morning_fill(
+            db, SIG, {'AAA-EQ': {'price': 15000.0,
+                                 'quote_date': '2026-12-23'}},
+            '2026-12-23', env={'ADAPTIVE_PAPER_LIVE': '1'})
+        self.assertEqual(out['filled'], 1)
+        self.assertEqual(db.query(
+            'SELECT qty FROM adaptive_candidate_trades')[0]['qty'], 1)
+        db2 = DB()
+        out2 = mf.run_morning_fill(
+            db2, SIG, {'AAA-EQ': {'price': 15001.0,
+                                  'quote_date': '2026-12-23'}},
+            '2026-12-23', env={'ADAPTIVE_PAPER_LIVE': '1'})
+        self.assertEqual(out2['skipped'][0]['reason'], 'not_affordable')
+    def test_invalid_per_stock_cap_blocked(self):
+        policy = mf.load_policy(); policy['per_stock_cap_inr'] = 0
+        out = mf.run_morning_fill(DB(), SIG, Q, '2026-12-23',
+                                  env={'ADAPTIVE_PAPER_LIVE': '1'},
+                                  policy=policy)
+        self.assertEqual((out['status'], out['reason']),
+                         ('blocked', 'per_stock_cap_invalid'))
+
 if __name__ == '__main__':
     unittest.main()
