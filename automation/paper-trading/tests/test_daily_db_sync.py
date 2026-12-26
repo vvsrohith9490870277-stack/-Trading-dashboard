@@ -50,7 +50,102 @@ def _code_created_ddl():
             + 'CREATE TABLE IF NOT EXISTS paper_outage_checks('
               'namespace TEXT NOT NULL, session_day TEXT NOT NULL,'
               ' checked_at TEXT NOT NULL,'
-              ' PRIMARY KEY(namespace, session_day));\n')
+              ' PRIMARY KEY(namespace, session_day));\n'
+            # 2026-12-25 plan classification: DDL copied from the
+            # production definitions named in daily_db_sync.py
+            # (live/candidate_shadow.py, live/adaptive_top_picks.py,
+            # live/adaptive_daily.py, adaptive_sim_trades.py,
+            # live/circuit_bands.py, support_finding_verify.py,
+            # live/adaptive_summary.py, live/regime_daily.py);
+            # swing15k + demo DDL are read from their real files.
+            # index_ohlcv has no production DDL: fixture shape only
+            # (tests/render_mem_fixture.py), plan must skip it.
+            + 'CREATE TABLE IF NOT EXISTS adaptive_candidate_daily('
+              'namespace TEXT NOT NULL, strategy INTEGER NOT NULL,'
+              ' trade_date TEXT NOT NULL, equity_paise INTEGER NOT'
+              ' NULL, mode TEXT NOT NULL, simulated INTEGER NOT NULL,'
+              ' recorded_at TEXT NOT NULL,'
+              ' PRIMARY KEY(namespace, strategy, trade_date));\n'
+            + 'CREATE TABLE IF NOT EXISTS adaptive_candidate_trades('
+              'namespace TEXT NOT NULL, strategy INTEGER NOT NULL,'
+              ' symbol TEXT NOT NULL, entry_date TEXT NOT NULL,'
+              ' exit_date TEXT, qty INTEGER NOT NULL,'
+              ' entry_price REAL NOT NULL, exit_price REAL,'
+              ' net_pnl_paise INTEGER, mode TEXT NOT NULL,'
+              ' simulated INTEGER NOT NULL, recorded_at TEXT NOT'
+              ' NULL, PRIMARY KEY(namespace, strategy, symbol,'
+              ' entry_date));\n'
+            + 'CREATE TABLE IF NOT EXISTS'
+              ' adaptive_candidate_positions('
+              'namespace TEXT NOT NULL, strategy INTEGER NOT NULL,'
+              ' symbol TEXT NOT NULL, sector TEXT,'
+              ' entry_date TEXT NOT NULL, entry_price REAL NOT NULL,'
+              ' qty INTEGER NOT NULL, stop_level REAL,'
+              ' regime_at_entry TEXT, source TEXT, mode TEXT NOT'
+              ' NULL, simulated INTEGER NOT NULL,'
+              ' recorded_at TEXT NOT NULL,'
+              ' PRIMARY KEY(namespace, strategy, symbol,'
+              ' entry_date));\n'
+            + 'CREATE TABLE IF NOT EXISTS adaptive_top_picks('
+              'namespace TEXT NOT NULL,bar_date TEXT NOT NULL,'
+              'strategy INTEGER NOT NULL,rank INTEGER NOT NULL,'
+              'symbol TEXT,ref_close REAL,shares_at_limit INTEGER,'
+              'fillable INTEGER,fill_note TEXT,fitness TEXT,'
+              'regime TEXT,computed_at TEXT,'
+              'PRIMARY KEY(namespace,bar_date,strategy,rank));\n'
+            + 'CREATE TABLE IF NOT EXISTS'
+              ' adaptive_live_track_a_equity('
+              'namespace TEXT NOT NULL,trade_date TEXT NOT NULL,'
+              'strategy INTEGER NOT NULL,equity_paise INTEGER NOT'
+              ' NULL,cash_paise INTEGER NOT NULL,'
+              'market_value_paise INTEGER NOT NULL,'
+              'open_positions INTEGER NOT NULL,basis TEXT NOT NULL,'
+              'source_hash TEXT NOT NULL,recorded_at TEXT NOT NULL,'
+              'PRIMARY KEY(namespace,trade_date,strategy));\n'
+            + 'CREATE TABLE IF NOT EXISTS adaptive_sim_trades('
+              'namespace TEXT NOT NULL,spawn_id TEXT NOT NULL,'
+              'strategy INTEGER NOT NULL,session_day TEXT NOT NULL,'
+              'symbol TEXT NOT NULL,side TEXT,'
+              'entry_date TEXT NOT NULL,entry_price REAL NOT NULL,'
+              'exit_date TEXT NOT NULL,exit_price REAL NOT NULL,'
+              'exit_reason TEXT,qty INTEGER NOT NULL,'
+              'pnl_paise INTEGER NOT NULL,track TEXT,'
+              'recorded_at TEXT NOT NULL,'
+              'PRIMARY KEY(namespace, spawn_id, symbol, entry_date,'
+              ' exit_date));\n'
+            + 'CREATE TABLE IF NOT EXISTS index_ohlcv('
+              'trade_date TEXT NOT NULL, symbol TEXT NOT NULL,'
+              ' open REAL, high REAL, low REAL, close REAL,'
+              ' volume INTEGER, turnover REAL, source TEXT,'
+              ' loaded_at TEXT, PRIMARY KEY(trade_date, symbol));\n'
+            + 'CREATE TABLE IF NOT EXISTS nse_price_band_archive('
+              'trade_date TEXT NOT NULL, symbol TEXT NOT NULL,'
+              ' series TEXT NOT NULL, name TEXT, band_raw TEXT,'
+              ' band_pct REAL, static_band INTEGER NOT NULL,'
+              ' remarks TEXT, source TEXT NOT NULL,'
+              ' data_hash TEXT NOT NULL, recorded_at TEXT NOT NULL,'
+              ' PRIMARY KEY(trade_date, symbol));\n'
+            + 'CREATE TABLE IF NOT EXISTS'
+              ' support_finding_verifications('
+              'namespace TEXT NOT NULL, finding_id TEXT NOT NULL,'
+              ' verifier_id TEXT NOT NULL, verdict TEXT NOT NULL,'
+              ' evidence_json TEXT NOT NULL,'
+              ' recorded_at TEXT NOT NULL,'
+              ' PRIMARY KEY(namespace, finding_id, verifier_id));\n'
+            + 'CREATE TABLE IF NOT EXISTS dashboard_daily_summary('
+              'book TEXT NOT NULL,view TEXT NOT NULL,'
+              'trade_date TEXT NOT NULL,payload_json TEXT NOT NULL,'
+              'computed_at TEXT NOT NULL,'
+              'PRIMARY KEY(book,view,trade_date));\n'
+            + 'CREATE TABLE IF NOT EXISTS market_regime_daily('
+              'trade_date TEXT PRIMARY KEY, regime_raw TEXT,'
+              ' regime TEXT, inputs_json TEXT, policy_version TEXT,'
+              ' computed_at TEXT);\n'
+            + (HERE.parent / 'swing15k_shadow_schema.sql').read_text()
+            + '\n'
+            + (HERE.parents[2] / 'server'
+               / 'demo-schema.sql').read_text()
+            + '\n')
 
 
 _CODE_CREATED_DDL = _code_created_ddl()
@@ -682,6 +777,293 @@ class SyncTest(unittest.TestCase):
             with self.assertRaises(dds.TursoError) as ctx:
                 dds._run_node('.', {}, {}, timeout_s=1)
         self.assertEqual(str(ctx.exception), 'turso_operation_failed')
+
+    # -- 2026-12-25 plan classification -------------------------------------
+    def test_2026_12_25_tables_classified_in_plan(self):
+        # (mode, col, bound, cap) for window tables; every one is
+        # optional (code-created / sidecar tables may not exist on
+        # the source yet). Caps bounded, existing-plan style.
+        window = {
+            'adaptive_candidate_daily':
+                ('trade_date', 'date', 5000),
+            'adaptive_candidate_trades':
+                ('entry_date', 'date', 20000),
+            'adaptive_candidate_positions':
+                ('recorded_at', 'ts', 5000),
+            'adaptive_top_picks': ('bar_date', 'date', 5000),
+            'adaptive_live_track_a_equity':
+                ('trade_date', 'date', 5000),
+            'adaptive_sim_trades': ('session_day', 'date', 20000),
+            'nse_price_band_archive': ('recorded_at', 'ts', 20000),
+            'support_finding_verifications':
+                ('recorded_at', 'ts', 5000),
+            'dashboard_daily_summary': ('computed_at', 'ts', 1000),
+            'market_regime_daily': ('computed_at', 'ts', 1000),
+            'swing15k_shadow_runs': ('run_date', 'date', 1000),
+            'swing15k_shadow_candidates': ('run_date', 'date', 5000),
+            'swing15k_shadow_positions': ('updated_at', 'ts', 5000),
+            'swing15k_shadow_trades': ('exit_date', 'date', 5000),
+        }
+        for table, (col, bound, cap) in window.items():
+            entry = dds.PLAN[table]
+            self.assertEqual(entry['mode'], 'window', table)
+            self.assertEqual(entry['col'], col, table)
+            self.assertEqual(entry['bound'], bound, table)
+            self.assertEqual(entry['cap'], cap, table)
+            self.assertTrue(entry.get('optional'), table)
+        # A trade closed in the window is copied even when it was
+        # entered long before it (exit lands via extra_or).
+        self.assertIn('exit_date >= ?',
+                      dds.PLAN['adaptive_candidate_trades']
+                      ['extra_or'])
+        skips = {
+            'index_ohlcv': 'no production CREATE TABLE',
+            'paper_demo_trades': 'demo/test-only',
+            'manual_trade_journal': 'AUTOINCREMENT',
+            'paper_manual_trigger_audit': 'AUTOINCREMENT',
+        }
+        for table, needle in skips.items():
+            entry = dds.PLAN[table]
+            self.assertEqual(entry['mode'], 'skip', table)
+            self.assertIn(needle, entry['reason'], table)
+        # No table named in the 2026-12-25 audit is left unplanned.
+        self.assertEqual(len(window) + len(skips), 18)
+
+    def test_2026_12_25_ddl_exists_in_named_source_files(self):
+        # The classification rests on real DDL, not guessed columns:
+        # each window/skip table (except index_ohlcv, whose whole
+        # point is that no production DDL exists) has its CREATE
+        # TABLE in the file the plan comment names.
+        root = HERE.parents[2]
+        sources = {
+            'adaptive_candidate_daily': 'live/candidate_shadow.py',
+            'adaptive_candidate_trades': 'live/candidate_shadow.py',
+            'adaptive_candidate_positions':
+                'live/candidate_shadow.py',
+            'adaptive_top_picks': 'live/adaptive_top_picks.py',
+            'adaptive_live_track_a_equity': 'live/adaptive_daily.py',
+            'adaptive_sim_trades':
+                'automation/paper-trading/adaptive_sim_trades.py',
+            'nse_price_band_archive': 'live/circuit_bands.py',
+            'support_finding_verifications':
+                'automation/paper-trading/support_finding_verify.py',
+            'dashboard_daily_summary': 'live/adaptive_summary.py',
+            'market_regime_daily': 'live/regime_daily.py',
+            'swing15k_shadow_runs':
+                'automation/paper-trading/swing15k_shadow_schema.sql',
+            'swing15k_shadow_candidates':
+                'automation/paper-trading/swing15k_shadow_schema.sql',
+            'swing15k_shadow_positions':
+                'automation/paper-trading/swing15k_shadow_schema.sql',
+            'swing15k_shadow_trades':
+                'automation/paper-trading/swing15k_shadow_schema.sql',
+            'manual_trade_journal':
+                'automation/paper-trading/schema.sql',
+            'paper_manual_trigger_audit':
+                'automation/paper-trading/schema.sql',
+            'paper_demo_trades': 'server/demo-schema.sql',
+        }
+        for table, rel in sources.items():
+            text = (root / rel).read_text()
+            self.assertIn('CREATE TABLE IF NOT EXISTS ' + table,
+                          text, '%s DDL not in %s' % (table, rel))
+        self.assertEqual(dds.PLAN['index_ohlcv']['mode'], 'skip')
+
+    def test_2026_12_25_window_tables_copy_and_skips_do_not(self):
+        c = self.src_conn
+        c.executemany(
+            'INSERT INTO adaptive_candidate_daily VALUES'
+            '(?,?,?,?,?,?,?)',
+            [('adaptive_v1', 101, '2026-12-10', 100, 'shadow', 1,
+              '2026-12-10T18:00:00'),
+             ('adaptive_v1', 101, '2026-12-01', 90, 'shadow', 1,
+              '2026-12-11T18:00:00')])  # restamped old row: no copy
+        c.executemany(
+            'INSERT INTO adaptive_candidate_trades VALUES'
+            '(?,?,?,?,?,?,?,?,?,?,?,?)',
+            # entered long ago, closed in window: copied via exit
+            [('adaptive_v1', 101, 'RELIANCE', '2026-11-01',
+              '2026-12-10', 10, 100.0, 110.0, 10000, 'shadow', 1,
+              '2026-12-10T18:00:00'),
+             # entered and closed before window: not copied
+             ('adaptive_v1', 101, 'TCS', '2026-11-01',
+              '2026-11-20', 10, 100.0, 110.0, 10000, 'shadow', 1,
+              '2026-12-11T18:00:00'),
+             # entered in window, still open: copied
+             ('adaptive_v1', 102, 'INFY', '2026-12-11', None, 5,
+              50.0, None, 0, 'shadow', 1, '2026-12-11T18:00:00')])
+        c.executemany(
+            'INSERT INTO swing15k_shadow_positions VALUES'
+            '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            [('p-new', 'RELIANCE', 's1', 'x', '2026-11-01', 100.0,
+              90.0, 95.0, 10, 100.0, 5, 105.0, 50.0, 'OPEN',
+              '2026-12-11T18:00:00'),
+             ('p-stale', 'TCS', 's1', 'x', '2026-11-01', 100.0,
+              90.0, 95.0, 10, 100.0, 5, 105.0, 50.0, 'OPEN',
+              '2026-11-20T18:00:00')])
+        # Recomputed summary for an old trade_date: copied on
+        # computed_at, not trade_date.
+        c.execute(
+            'INSERT INTO dashboard_daily_summary VALUES'
+            "(?,?,?,?,?)",
+            ('adaptive', 'overview', '2026-11-01', '{}',
+             '2026-12-11T18:00:00'))
+        # Skipped tables: rows exist on source, never land on target.
+        c.execute(
+            'INSERT INTO manual_trade_journal(trade_date,symbol,'
+            "side,fill_price,qty,broker,created_at) VALUES"
+            "('2026-12-11','RELIANCE','BUY',100.0,1,'groww',"
+            "'2026-12-11T10:00:00')")
+        c.execute(
+            'INSERT INTO paper_manual_trigger_audit(namespace,'
+            'routine,trigger_day,run_id,triggered_at,result) VALUES'
+            "('paper_v2','scan','2026-12-11','r1',"
+            "'2026-12-11T08:20:00','ok')")
+        c.execute(
+            'INSERT INTO paper_demo_trades VALUES'
+            "('d1','paper_demo_v1',1,'Dummy Test','RELIANCE','BUY',"
+            "1,100.0,'OPEN','2026-12-11T10:00:00',"
+            "'MANUAL_TEST_NOT_LIVE','x')")
+        c.execute(
+            "INSERT INTO index_ohlcv(trade_date,symbol,close)"
+            " VALUES('2026-12-11','NIFTY50-INDEX',25000.0)")
+        c.commit()
+        report, code = self._run()
+        self.assertEqual(code, 0, report)
+        self.assertEqual(
+            [r['trade_date'] for r in
+             self._tgt_rows('adaptive_candidate_daily')],
+            ['2026-12-10'])
+        self.assertEqual(
+            {r['symbol'] for r in
+             self._tgt_rows('adaptive_candidate_trades')},
+            {'RELIANCE', 'INFY'})
+        self.assertEqual(
+            [r['position_id'] for r in
+             self._tgt_rows('swing15k_shadow_positions')], ['p-new'])
+        self.assertEqual(
+            len(self._tgt_rows('dashboard_daily_summary')), 1)
+        tables = report['targets']['db1']['tables']
+        for name in ('manual_trade_journal',
+                     'paper_manual_trigger_audit',
+                     'paper_demo_trades', 'index_ohlcv'):
+            self.assertEqual(len(self._tgt_rows(name)), 0, name)
+            self.assertEqual(tables[name]['written'], 0, name)
+            self.assertTrue(tables[name]['reason'], name)
+        # Idempotent rerun: same rows, no duplicates.
+        self._run()
+        self.assertEqual(
+            len(self._tgt_rows('adaptive_candidate_trades')), 2)
+
+    # -- target identity (fingerprint, self/duplicate refusal) -------------
+    def test_host_fingerprint_stable_and_leaks_nothing(self):
+        fp = dds.host_fingerprint(
+            'libsql://user:tok-secret@DB1.Example:8443/path?q=1')
+        self.assertEqual(len(fp), 12)
+        self.assertTrue(all(ch in '0123456789abcdef' for ch in fp))
+        # Same physical DB, different spelling: same fingerprint.
+        self.assertEqual(fp, dds.host_fingerprint(
+            'https://db1.example/other'))
+        self.assertEqual(fp, dds.host_fingerprint('db1.example'))
+        # Different DB: different fingerprint.
+        self.assertNotEqual(fp, dds.host_fingerprint(
+            'libsql://db3.example'))
+        # Neither host nor token material is in the fingerprint.
+        self.assertNotIn('db1', fp)
+        self.assertNotIn('tok-secret', fp)
+        # Unidentifiable URLs fail closed (None), never a guess.
+        for bad in ('', None, 'libsql://', 'libsql://exa mple',
+                    'https://'):
+            self.assertIsNone(dds.host_fingerprint(bad), bad)
+
+    def test_self_sync_refused_by_fingerprint_not_spelling(self):
+        # Source and db1 target are one physical DB spelled two
+        # ways (scheme/case/port/path/token all differ): the old
+        # exact-string check would have synced DB2 into itself.
+        env = {'TURSO_DATABASE_URL':
+                   'https://DB1.Example:443/some/path',
+               'TURSO_SYNC_TARGET_URL':
+                   'libsql://user:tok-secret@db1.example',
+               'TURSO_SYNC_TARGET_AUTH_TOKEN': 'tok-secret-2'}
+        report, code = self._run(env=env)
+        self.assertEqual(code, 1)
+        self.assertEqual(report['status'], 'failed')
+        self.assertIn('self-sync', report['error'])
+        self.assertIn('db1', report['error'])
+        self.assertEqual(self.target.batches, 0)
+        blob = json.dumps(report)
+        self.assertNotIn('db1.example', blob)
+        self.assertNotIn('tok-secret', blob)
+        # TursoStore itself also refuses same-host source/target.
+        with self.assertRaises(ValueError):
+            dds.TursoStore(
+                env_overrides={
+                    'TURSO_DATABASE_URL': 'https://same.example',
+                    'TURSO_AUTH_TOKEN': 'x'},
+                source_url='libsql://same.example')
+
+    def test_duplicate_targets_refused(self):
+        # db1 and db3 labels pointing at one physical DB: writing
+        # both would duplicate the copy and the report would claim
+        # two databases were covered when only one was.
+        env = {'TURSO_DATABASE_URL': 'libsql://src.example',
+               'TURSO_SYNC_TARGET_URL': 'libsql://same.example',
+               'TURSO_SYNC_TARGET_AUTH_TOKEN': 'tok-one',
+               'TURSO_SYNC_TARGET2_URL': 'https://SAME.example:443',
+               'TURSO_SYNC_TARGET2_AUTH_TOKEN': 'tok-two'}
+        report, code = self._run(
+            env=env,
+            targets=[('db1', self.target),
+                     ('db3', BatchOnlyTarget(self.tgt_conn))])
+        self.assertEqual(code, 1)
+        self.assertIn('same database', report['error'])
+        self.assertIn('db1', report['error'])
+        self.assertIn('db3', report['error'])
+        self.assertEqual(self.target.batches, 0)
+        blob = json.dumps(report)
+        self.assertNotIn('same.example', blob)
+        self.assertNotIn('tok-one', blob)
+        self.assertNotIn('tok-two', blob)
+
+    def test_unidentifiable_target_host_refused(self):
+        env = {'TURSO_DATABASE_URL': 'libsql://src.example',
+               'TURSO_SYNC_TARGET_URL': 'libsql://',
+               'TURSO_SYNC_TARGET_AUTH_TOKEN': 'tok'}
+        report, code = self._run(env=env)
+        self.assertEqual(code, 1)
+        self.assertIn('no valid host', report['error'])
+        self.assertEqual(self.target.batches, 0)
+
+    def test_report_and_summary_carry_fingerprints_only(self):
+        env = {'TURSO_DATABASE_URL': 'libsql://src.example',
+               'TURSO_SYNC_TARGET_URL': 'libsql://db1.example',
+               'TURSO_SYNC_TARGET_AUTH_TOKEN': 'tok-db1',
+               'TURSO_SYNC_TARGET2_URL': 'libsql://db3.example',
+               'TURSO_SYNC_TARGET2_AUTH_TOKEN': 'tok-db3'}
+        report, code = self._run(
+            env=env,
+            targets=[('db1', self.target),
+                     ('db3', BatchOnlyTarget(self.tgt_conn))])
+        self.assertEqual(code, 0, report)
+        src_fp = dds.host_fingerprint('libsql://src.example')
+        db1_fp = dds.host_fingerprint('libsql://db1.example')
+        db3_fp = dds.host_fingerprint('libsql://db3.example')
+        self.assertEqual(len({src_fp, db1_fp, db3_fp}), 3)
+        self.assertEqual(report['source_fingerprint'], src_fp)
+        self.assertEqual(
+            report['targets']['db1']['target_fingerprint'], db1_fp)
+        self.assertEqual(
+            report['targets']['db3']['target_fingerprint'], db3_fp)
+        summary = report['summary']
+        self.assertEqual(summary['source_fingerprint'], src_fp)
+        self.assertEqual(
+            summary['targets']['db1']['target_fingerprint'], db1_fp)
+        self.assertEqual(
+            summary['targets']['db3']['target_fingerprint'], db3_fp)
+        blob = json.dumps(report)
+        for secret in ('src.example', 'db1.example', 'db3.example',
+                       'tok-db1', 'tok-db3'):
+            self.assertNotIn(secret, blob)
 
     # -- schedule + engine wiring --------------------------------------------
     def test_schedule_has_19_00_db_sync_in_live_and_trial(self):

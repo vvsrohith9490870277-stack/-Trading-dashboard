@@ -53,6 +53,7 @@ No engine import here: the Turso clients are `node db.mjs`
 subprocesses, so this module stays importable in bare test
 environments. Tests use local temp SQLite only.
 """
+import hashlib
 import json
 import os
 import re
@@ -60,6 +61,7 @@ import subprocess
 import sys
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo('Asia/Kolkata')
@@ -114,6 +116,87 @@ def is_archive_url(url):
     by the sync."""
     text = str(url or '').lower()
     return any(marker in text for marker in ARCHIVE_URL_MARKERS)
+
+# -- target identity ------------------------------------------------------
+# The report labels targets 'db1' (TURSO_SYNC_TARGET_*) and 'db3'
+# (TURSO_SYNC_TARGET2_*), but nothing proved which physical database
+# each label points at -- the mapping was inferred, possibly swapped
+# (2026-12-24: one target wrote 268,057 rows, the other was BLOCKED,
+# and the labels could not be trusted to say which was which). The
+# URL host names the database, but DB URLs are treated as sensitive
+# in this project, so the host itself is never logged: only a
+# truncated salted hash of it (the fingerprint) goes in the report.
+# The fingerprint is stable across scheme/port/case/token, so two
+# nights' reports can be compared, a label swap shows up as the
+# fingerprints exchanging places, and VVS can match a fingerprint
+# against a hash computed privately from his Turso dashboard
+# without any host or token entering chat or logs. It proves
+# sameness/difference of physical databases; which fingerprint
+# SHOULD be db1 vs db3 still needs that one private comparison.
+_HOST_RE = re.compile(r'^[a-z0-9][a-z0-9._-]*$')
+
+
+def _url_host(url):
+    """Lowercased host of a DB URL, or None. Scheme, port, userinfo
+    (which could carry a token), path and query are all dropped:
+    on Turso the host alone names the database, and the same DB
+    reached as libsql:// or https:// must fingerprint identically."""
+    text = str(url or '').strip()
+    if not text:
+        return None
+    parsed = urlparse(text if '://' in text else '//' + text)
+    host = (parsed.hostname or '').strip().lower().rstrip('.')
+    if not host or not _HOST_RE.match(host):
+        return None
+    return host
+
+
+def host_fingerprint(url):
+    """Non-secret identity of the database a URL points at: the
+    first 12 hex chars of a salted SHA-256 of its host only. None
+    when the URL has no valid host. Never contains the host, the
+    token, or any other part of the URL."""
+    host = _url_host(url)
+    if host is None:
+        return None
+    digest = hashlib.sha256(
+        ('daily-db-sync-host-v1:' + host).encode('utf-8')).hexdigest()
+    return digest[:12]
+
+
+def validate_target_identities(source_url, configs):
+    """Fail-closed identity check over target_configs() output.
+    Returns an error string (labels + fingerprints only, never a
+    host or token) or None when every target is provably a
+    different database from the source and from each other:
+    - a target URL with no valid host cannot be identified: refuse;
+    - two targets with one fingerprint are the same physical DB
+      under two labels: refuse (the second write would be a
+      duplicate, and the report would lie about coverage);
+    - a target fingerprint equal to the source fingerprint is a
+      self-sync: refuse, whatever scheme/token spelling differs.
+    An unset/unparseable source URL yields no source fingerprint
+    and skips only the self-sync comparison (injected-store tests
+    and the archive/source checks in run_sync cover the rest)."""
+    seen = {}
+    source_fp = host_fingerprint(source_url)
+    for cfg in configs:
+        fp = cfg.get('fingerprint') or host_fingerprint(cfg.get('url'))
+        if fp is None:
+            return ('sync target %s URL has no valid host; refusing'
+                    ' to sync to an unidentifiable database'
+                    % cfg.get('name'))
+        if source_fp is not None and fp == source_fp:
+            return ('sync target %s is the source database'
+                    ' (fingerprint %s); refusing self-sync'
+                    % (cfg.get('name'), fp))
+        if fp in seen:
+            return ('sync targets %s and %s are the same database'
+                    ' (fingerprint %s); refusing duplicate target'
+                    % (seen[fp], cfg.get('name'), fp))
+        seen[fp] = cfg.get('name')
+    return None
+
 
 # db.mjs reads PAPER_ENV_FILE when it exists and then ignores the
 # process env. The target child must use the target env vars, never
@@ -359,6 +442,103 @@ _TABLE_PLAN = [
     {'table': 'signal_backtest_snapshots', 'mode': 'window',
      'col': 'trade_date', 'bound': 'date', 'cap': 5000,
      'optional': True},
+    # -- 2026-12-25 classification of the tables the plan did not
+    # name (they were skipped as "not in table plan"). DDL read in
+    # repo per table; window only where a real PK makes INSERT OR
+    # REPLACE idempotent and a real date/timestamp column bounds the
+    # copy. All window entries are 'optional': these tables are
+    # created in code / by sidecar runners, so a source without one
+    # yet is a clean skip, not a failed table every night. Deletes
+    # on the source are never propagated by this sync (any table).
+    # live/candidate_shadow.py init(): PK(namespace,strategy,
+    # trade_date). Window on trade_date, NOT recorded_at: run_shadow
+    # rewrites the whole daily history with a fresh stamp each run,
+    # so a recorded_at window would recopy all history nightly.
+    {'table': 'adaptive_candidate_daily', 'mode': 'window',
+     'col': 'trade_date', 'bound': 'date', 'cap': 5000,
+     'optional': True,
+     'note': 'recorded_at is restamped on full-history replay'
+             ' rewrites, so it cannot bound the window'},
+    # live/candidate_shadow.py init(): PK(namespace,strategy,symbol,
+    # entry_date). Same restamp problem as daily, so window on
+    # entry_date plus exits landing in the window (morning fill
+    # closes set exit_date to the session day and bump recorded_at;
+    # a shadow close rewrites the same PK with exit_date set).
+    {'table': 'adaptive_candidate_trades', 'mode': 'window',
+     'col': 'entry_date', 'bound': 'date', 'cap': 20000,
+     'optional': True,
+     'extra_or': '(exit_date IS NOT NULL AND exit_date >= ?)',
+     'note': 'entries in window plus trades closed in window;'
+             ' recorded_at restamped on replay rewrites'},
+    # live/candidate_shadow.py POSITIONS_DDL (explicit-apply only):
+    # PK(namespace,strategy,symbol,entry_date), recorded_at NOT
+    # NULL is the only change column (entry_date would miss stop /
+    # mark updates to an old position).
+    {'table': 'adaptive_candidate_positions', 'mode': 'window',
+     'col': 'recorded_at', 'bound': 'ts', 'cap': 5000,
+     'optional': True},
+    # live/adaptive_top_picks.py DDL: PK(namespace,bar_date,strategy,
+    # rank); bar_date NOT NULL (computed_at is nullable in DDL).
+    {'table': 'adaptive_top_picks', 'mode': 'window',
+     'col': 'bar_date', 'bound': 'date', 'cap': 5000,
+     'optional': True},
+    # live/adaptive_daily.py: PK(namespace,trade_date,strategy),
+    # one row per strategy per day.
+    {'table': 'adaptive_live_track_a_equity', 'mode': 'window',
+     'col': 'trade_date', 'bound': 'date', 'cap': 5000,
+     'optional': True},
+    # automation/paper-trading/adaptive_sim_trades.py TABLE_SQL:
+    # PK(namespace,spawn_id,symbol,entry_date,exit_date). Window on
+    # session_day, NOT recorded_at: persist_sim_trades rewrites a
+    # spawn's whole closed tape with a fresh stamp, so recorded_at
+    # would recopy the tape nightly; an old-session rerun restating
+    # history is caught by the full copy, not this window.
+    {'table': 'adaptive_sim_trades', 'mode': 'window',
+     'col': 'session_day', 'bound': 'date', 'cap': 20000,
+     'optional': True,
+     'note': 'recorded_at restamped when a spawn tape is rewritten'},
+    # live/circuit_bands.py SCHEMA: PK(trade_date,symbol). Window on
+    # recorded_at like bhavcopy_series_archive: a backfill ingest
+    # fills OLD trade_dates, only recorded_at catches them.
+    {'table': 'nse_price_band_archive', 'mode': 'window',
+     'col': 'recorded_at', 'bound': 'ts', 'cap': 20000,
+     'optional': True,
+     'note': 'window is on recorded_at, not trade_date: backfill'
+             ' ingests fill old dates'},
+    # automation/paper-trading/support_finding_verify.py SCHEMA:
+    # PK(namespace,finding_id,verifier_id), recorded_at NOT NULL.
+    {'table': 'support_finding_verifications', 'mode': 'window',
+     'col': 'recorded_at', 'bound': 'ts', 'cap': 5000,
+     'optional': True},
+    # live/adaptive_summary.py DDL / server/dashboard-summary.mjs:
+    # PK(book,view,trade_date), computed_at NOT NULL and always
+    # stamped by the writer, so a recompute of an older trade_date
+    # is still caught.
+    {'table': 'dashboard_daily_summary', 'mode': 'window',
+     'col': 'computed_at', 'bound': 'ts', 'cap': 1000,
+     'optional': True},
+    # live/regime_daily.py MARKET_REGIME_DDL: PK(trade_date); the
+    # writer always stamps computed_at (DDL nullable, writer is
+    # not), so a recompute of an older date is still caught.
+    {'table': 'market_regime_daily', 'mode': 'window',
+     'col': 'computed_at', 'bound': 'ts', 'cap': 1000,
+     'optional': True},
+    # automation/paper-trading/swing15k_shadow_schema.sql +
+    # swing15k_shadow_runner.py (bumps updated_at on every position
+    # mutation; run/candidate rows are per run_date; a trade row is
+    # inserted once at close with exit_date = close day).
+    {'table': 'swing15k_shadow_runs', 'mode': 'window',
+     'col': 'run_date', 'bound': 'date', 'cap': 1000,
+     'optional': True},
+    {'table': 'swing15k_shadow_candidates', 'mode': 'window',
+     'col': 'run_date', 'bound': 'date', 'cap': 5000,
+     'optional': True},
+    {'table': 'swing15k_shadow_positions', 'mode': 'window',
+     'col': 'updated_at', 'bound': 'ts', 'cap': 5000,
+     'optional': True},
+    {'table': 'swing15k_shadow_trades', 'mode': 'window',
+     'col': 'exit_date', 'bound': 'date', 'cap': 5000,
+     'optional': True},
     # -- deliberately NOT copied (explicit, so the report says why)
     {'table': 'support_heartbeats', 'mode': 'skip',
      'reason': 'support agent heartbeat state of this machine;'
@@ -370,6 +550,44 @@ _TABLE_PLAN = [
      'reason': 'monitor\'s append-only sink with no primary key; an'
                ' INSERT OR REPLACE copy would duplicate rows every'
                ' night'},
+    # No CREATE TABLE for index_ohlcv exists in production code
+    # (only a test fixture assuming daily_ohlcv's shape,
+    # tests/render_mem_fixture.py): its live PK is unverified, and
+    # INSERT OR REPLACE without a PK/unique key would duplicate
+    # rows every night. Classify as window only after the live
+    # DDL (PRAGMA table_info/index_list) proves a PK.
+    {'table': 'index_ohlcv', 'mode': 'skip',
+     'reason': 'no production CREATE TABLE / verified primary key'
+               ' in repo (box-created table); INSERT OR REPLACE'
+               ' could duplicate nightly -- verify live DDL first'},
+    # server/demo-schema.sql: dummy rows only by CHECK constraint
+    # (namespace paper_demo_v1, is_test=1, MANUAL_TEST_NOT_LIVE).
+    {'table': 'paper_demo_trades', 'mode': 'skip',
+     'reason': 'demo/test-only rows (paper_demo_v1, is_test=1,'
+               ' MANUAL_TEST_NOT_LIVE); never mirror dummy trades'
+               ' into a standby book'},
+    # schema.sql: id INTEGER PRIMARY KEY AUTOINCREMENT. The id is
+    # only unique inside one database: INSERT OR REPLACE by id
+    # could overwrite a DIFFERENT journal row on the target once
+    # the sequences diverge, and client_request_id is a partial
+    # unique index (nullable), not a stable key for every row.
+    # VVS's real-fill journal needs a natural-key upsert design,
+    # not this window copy. Fail closed until then.
+    {'table': 'manual_trade_journal', 'mode': 'skip',
+     'reason': 'AUTOINCREMENT id is per-database: INSERT OR REPLACE'
+               ' by id could overwrite a different journal row on'
+               ' the target; no stable natural key on every row'
+               ' (client_request_id nullable) -- needs a natural-key'
+               ' upsert design, not a window copy'},
+    # schema.sql / manual_trigger.py AUDIT_DDL: same AUTOINCREMENT
+    # collision, and run_id has no unique constraint, so there is
+    # no proven natural key either. Audit rows must never be
+    # silently overwritten on the target.
+    {'table': 'paper_manual_trigger_audit', 'mode': 'skip',
+     'reason': 'AUTOINCREMENT id is per-database: INSERT OR REPLACE'
+               ' by id could overwrite a different audit row on the'
+               ' target; run_id is not unique in the DDL, so no'
+               ' proven natural key -- needs an append-only design'},
 ]
 
 
@@ -495,7 +713,11 @@ class TursoStore:
             if is_archive_url(url):
                 raise ValueError(
                     'sync target must never be the archive DB')
-            if source_url and url == source_url:
+            if source_url and (
+                    url == source_url
+                    or (host_fingerprint(url) is not None
+                        and host_fingerprint(url)
+                        == host_fingerprint(source_url))):
                 raise ValueError(
                     'sync target must not be the source DB')
 
@@ -891,7 +1113,8 @@ def target_configs(env=None):
         url = (env.get(url_env) or '').strip()
         token = (env.get(token_env) or '').strip()
         if url and token:
-            targets.append({'name': name, 'url': url, 'token': token})
+            targets.append({'name': name, 'url': url, 'token': token,
+                            'fingerprint': host_fingerprint(url)})
         elif url or token:
             half.append(name)
     return targets, half
@@ -918,6 +1141,16 @@ def run_sync(now=None, window_days=WINDOW_DAYS, dry_run=True,
                  'window_days': window_days}, 2)
     date_bound, ts_bound = window_bounds(now, window_days)
     configs, half = target_configs(env)
+    source_url = (env or os.environ).get('TURSO_DATABASE_URL', '')
+    identity_error = validate_target_identities(source_url, configs)
+    if identity_error is not None:
+        return ({'status': 'failed', 'error': identity_error,
+                 'window_days': window_days,
+                 'window_start': date_bound,
+                 'source_fingerprint': host_fingerprint(source_url),
+                 'target_fingerprints': {
+                     c['name']: c['fingerprint'] for c in configs},
+                 'half_configured': half}, 1)
     if not configs:
         return ({'status': 'target_not_configured',
                  'note': 'set %s and %s on Render to enable the sync'
@@ -926,14 +1159,12 @@ def run_sync(now=None, window_days=WINDOW_DAYS, dry_run=True,
                  'window_days': window_days,
                  'window_start': date_bound}, 0)
     if source is None:
-        source_url = (env or os.environ).get('TURSO_DATABASE_URL', '')
         if is_archive_url(source_url):
             return ({'status': 'failed',
                      'error': 'source must never be the archive DB'},
                     1)
         source = TursoStore()
     if targets is None:
-        source_url = (env or os.environ).get('TURSO_DATABASE_URL', '')
         targets = []
         for cfg in configs:
             try:
@@ -951,6 +1182,10 @@ def run_sync(now=None, window_days=WINDOW_DAYS, dry_run=True,
     # Read each source window page once, write it to every target
     # (WP-52.4): DB1+DB3 configured must not double the source reads.
     reports = sync_targets(source, targets, now, window_days, dry_run)
+    for cfg in configs:
+        if cfg['name'] in reports:
+            reports[cfg['name']]['target_fingerprint'] = \
+                cfg['fingerprint']
     worst = 0
     for rep in reports.values():
         if rep['status'] == 'failed':
@@ -964,6 +1199,7 @@ def run_sync(now=None, window_days=WINDOW_DAYS, dry_run=True,
               'window_start': date_bound,
               'window_start_ts': ts_bound,
               'dry_run': dry_run, 'targets': reports,
+              'source_fingerprint': host_fingerprint(source_url),
               'half_configured': half}
     # Summary LAST (2026-12-22): the full report is far longer than
     # the supervisor's 2000-char stdout tail, so the per-table
@@ -979,7 +1215,9 @@ def report_summary(report):
     status, read/written, failed count, first failed table and its
     sanitised error. Safe to print as the last stdout line."""
     out = {'status': report.get('status'),
-           'dry_run': report.get('dry_run'), 'targets': {}}
+           'dry_run': report.get('dry_run'),
+           'source_fingerprint': report.get('source_fingerprint'),
+           'targets': {}}
     for name, rep in (report.get('targets') or {}).items():
         first_table = None
         first_error = rep.get('error')
@@ -993,6 +1231,7 @@ def report_summary(report):
             if first_table is None:
                 first_table = table
         out['targets'][name] = {
+            'target_fingerprint': rep.get('target_fingerprint'),
             'status': rep.get('status'), 'read': rep.get('read'),
             'written': rep.get('written'),
             'failed_count': len(rep.get('failed') or []),
