@@ -29,7 +29,7 @@ function mockNetwork({overviewByBook = {}, analytics = null} = {}) {
     if (u.startsWith('/api/dashboard')) {
       const q = new URLSearchParams(u.split('?')[1]);
       const view = q.get('view'), book = q.get('book') ?? 'paper_v2';
-      if (view === 'overview') return {ok: true, json: async () => (book === 'adaptive' && q.get('evidence') === 'replay' ? fixture('overview-adaptive-replay.json') : overviewByBook[book] ?? overviewByBook.paper_v2 ?? fixture('overview-paper-v2.json'))};
+      if (view === 'overview') return {ok: true, json: async () => (book === 'adaptive' && q.get('evidence') === 'replay' ? fixture('overview-adaptive-replay.json') : book === 'adaptive' && q.get('evidence') === 'live_paper' ? fixture('overview-adaptive-paper.json') : overviewByBook[book] ?? overviewByBook.paper_v2 ?? fixture('overview-paper-v2.json'))};
       if (view === 'analytics') return {ok: true, json: async () => analytics ?? fixture(q.get('evidence') === 'replay' ? 'analytics-adaptive-replay.json' : 'analytics-adaptive.json')};
       if (view === 'regime') return {ok: true, json: async () => fixture('regime.json')};
       if (view === 'insights') return {ok: true, json: async () => ({rows: []})};
@@ -196,7 +196,9 @@ describe('adaptive book screens', () => {
     window.history.replaceState(null, '', '/paper?book=adaptive');
     render(<Portal/>);
     await screen.findByText(/never summed/);
-    // Default live shadow: C102 net ₹11.02, A1 explicit N/A.
+    // Default live paper (26 Dec); live shadow one tap away, never summed.
+    expect(screen.getAllByText(/Live paper evidence/).length).toBeGreaterThanOrEqual(1);
+    await act(async () => { fireEvent.click(screen.getByRole('tab', {name: /Live shadow/})); });
     expect(screen.getAllByText(/Live shadow evidence/).length).toBeGreaterThanOrEqual(1);
     await act(async () => { fireEvent.click(screen.getByRole('tab', {name: /Replay/})); });
     expect(screen.getAllByText(/Replay evidence/).length).toBeGreaterThanOrEqual(1);
@@ -313,6 +315,25 @@ describe('adaptive book screens', () => {
     const pnotes = [...second.container.querySelectorAll('[role="note"]')].map(n => n.textContent);
     expect(pnotes.length).toBeGreaterThanOrEqual(1);
     for (const n of pnotes) expect((n.match(/No adaptive shadow rows yet/g) ?? [])).toHaveLength(n.includes('No adaptive shadow rows yet') ? 1 : 0);
+  });
+});
+
+describe('PaperDesk adaptive evidence default (26 Dec)', () => {
+  it('defaults to Live paper fills, points empty shadow there, keeps shadow/replay tabs', async () => {
+    const calls = mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive-empty.json')}});
+    window.history.replaceState(null, '', '/paper?book=adaptive');
+    render(<Portal/>);
+    // Default evidence is live paper: the simulated fill shows without a click.
+    expect(await screen.findByText('PAPER BUY')).toBeTruthy();
+    expect(screen.getByText(/ENGINERSIN/)).toBeTruthy();
+    expect(calls.some(u => { const q = new URLSearchParams(u.split('?')[1]); return q.get('book') === 'adaptive' && q.get('evidence') === 'live_paper'; })).toBe(true);
+    // Empty-shadow hero points at the live paper fills below, equity stays N/A.
+    expect(screen.getByText(/shadow is empty.*[Ll]ive paper fills below/)).toBeTruthy();
+    expect(screen.getByRole('tab', {name: /Live paper/}).getAttribute('aria-selected')).toBe('true');
+    // Shadow and replay remain reachable, never summed.
+    await act(async () => { fireEvent.click(screen.getByRole('tab', {name: /Live shadow/})); });
+    expect(screen.queryByText('PAPER BUY')).toBeNull();
+    expect(screen.getByRole('tab', {name: /Replay/})).toBeTruthy();
   });
 });
 

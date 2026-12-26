@@ -47,7 +47,10 @@ function SleeveBoard({live}) {
 // string and metrics live in performance[] (Senior adaptive-analytics).
 // Live-paper open fills ride payload.positions / recentFills.
 function AdaptiveEvidence({live}) {
-  const [kind, setKind] = useState('live_shadow');
+  // Default Live paper (26 Dec): simulated fills are what VVS checks
+  // first; empty shadow must not hide them. Shadow/replay stay one tap
+  // away in the toggle, never summed.
+  const [kind, setKind] = useState('live_paper');
   const catalogue = useStatic('/data/adaptive-candidates.json');
   const read = useDashboard({view: 'overview', book: 'adaptive', evidence: kind});
   const payload = read.data ?? (kind === 'live_shadow' ? live : null);
@@ -100,7 +103,7 @@ export default function PaperDesk({overview, refreshKey}) {
       <div className="ad-hero-figure"><span>{adaptive ? 'Shadow net P&L (realized)' : 'Capped-ledger net P&L'}</span><strong className={`ad-${tone(net)}`}>{subsetNa ? 'N/A' : shadowEmpty ? 'No shadow rows yet' : signedInr(net)}</strong>
         <small>{subsetNa ? 'Not applicable to filtered subset' : adaptive ? (shadowEmpty ? (shadow?.emptyReason ?? live.emptyReason ?? 'No adaptive shadow rows yet.') : `Shadow equity ${shadowEquity === null ? 'N/A' : inr(shadowEquity, 0)}${shadow?.latest_trade_date ? ` · latest ${shadow.latest_trade_date}` : ''} · ${t.openPositions ?? 0} open`) : c?.capital_return_pct !== null && c?.capital_return_pct !== undefined ? `${pct(c.capital_return_pct, Math.abs(c.capital_return_pct) < 0.01 ? 4 : 2, true)} of ${inr(paiseToInr(c.master_capital_paise), 0)} paper capital` : c?.marks_missing ? 'Unavailable: some marks or fee rows are missing' : 'Unavailable'}</small></div>
     </div>
-    {shadowEmpty && <p className="ad-muted" role="note">{shadow?.emptyReason ?? live.emptyReason ?? 'No adaptive shadow rows yet — no shadow run has written results yet.'}</p>}
+    {shadowEmpty && <p className="ad-muted" role="note">Live shadow is empty — no shadow run has written results yet. Simulated Live paper fills below in Adaptive evidence; shadow equity stays N/A until shadow rows exist.</p>}
     <div className="ad-tiles">
       <Tile label={adaptive ? 'Shadow equity' : 'Equity (capped book)'} value={subsetNa || shadowEmpty || (adaptive && shadowEquity === null) ? 'N/A' : adaptive ? inr(shadowEquity, 0) : inr(paiseToInr(c?.equity_paise), 0)} hint={subsetNa ? 'Not applicable to Top Picks (filtered subset)' : adaptive ? (shadowEmpty ? 'No shadow rows yet' : `Latest shadow equity${shadow?.latest_trade_date ? ` · ${shadow.latest_trade_date}` : ''}`) : `Cash ${inr(paiseToInr(c?.cash_paise), 0)}`}/>
       <Tile label="Open positions" value={shadowEmpty || (adaptive && t.openPositions === undefined) ? 'N/A' : fmt(t.openPositions, 0)} hint={`${t.staleMarks ?? 0} stale · ${t.missingMarks ?? 0} missing marks`} tone={t.staleMarks ? 'warn' : 'flat'}/>
