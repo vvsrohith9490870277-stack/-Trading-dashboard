@@ -12,8 +12,8 @@
  "totals": {
   "filledOrders": 17,
   "closedTrades": 0,
-  "todayFills": 0,
-  "openPositions": 0,
+  "todayFills": 1,
+  "openPositions": 1,
   "realized": 0,
   "unrealized": 0,
   "total": 0,

@@ -171,13 +171,15 @@ describe('adaptive book screens', () => {
     expect(document.body.textContent).not.toMatch(/NaN|undefined|Infinity/);
   });
 
-  it('paper desk adaptive populated: real shadow equity/net, no capped-ledger N/A', async () => {
+  it('paper desk adaptive populated: hero/tiles/sleeves read live paper, not shadow', async () => {
     mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive.json')}});
     window.history.replaceState(null, '', '/paper?book=adaptive');
     render(<Portal/>);
-    await screen.findByText('Shadow net P&L (realized)');
-    expect(screen.getByText('Shadow equity')).toBeInTheDocument();
-    expect(document.body.textContent).toMatch(/10,00,112/);
+    await screen.findByText('Live paper net P&L (realized, simulated)');
+    expect(screen.getByText('Live paper equity')).toBeInTheDocument();
+    // Shadow equity 10,00,112 must not be the hero/tile figure.
+    expect(document.body.textContent).not.toMatch(/Shadow equity/);
+    expect(screen.getByText(/Hero, tiles and sleeves show simulated Live paper only/)).toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/no adaptive capped ledger/);
     expect(document.body.textContent).not.toMatch(/0 \/ -/);
   });
@@ -187,7 +189,7 @@ describe('adaptive book screens', () => {
     window.history.replaceState(null, '', '/paper?book=adaptive');
     render(<Portal/>);
     await screen.findByText('17 strategy sleeves', {selector: 'h2'});
-    expect(screen.getAllByText(/No adaptive shadow rows yet/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/Live paper/).length).toBeGreaterThanOrEqual(1);
     expect(document.body.textContent).not.toMatch(/no adaptive capped ledger/);
   });
 
@@ -195,7 +197,7 @@ describe('adaptive book screens', () => {
     mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive.json')}});
     window.history.replaceState(null, '', '/paper?book=adaptive');
     render(<Portal/>);
-    await screen.findByText(/never summed/);
+    await screen.findAllByText(/never summed/);
     // Default live paper (26 Dec); live shadow one tap away, never summed.
     expect(screen.getAllByText(/Live paper evidence/).length).toBeGreaterThanOrEqual(1);
     await act(async () => { fireEvent.click(screen.getByRole('tab', {name: /Live shadow/})); });
@@ -281,25 +283,25 @@ describe('adaptive book screens', () => {
     for (const s of sleeves) expect(sleeveRow(s, 'Equity')).toBe('—');
   });
 
-  it('nit: empty adaptive Paper Desk shows N/A (not 0 / ₹0) for Open positions and Realized', async () => {
+  it('nit: empty-shadow adaptive Paper Desk shows live paper Open positions, equity N/A', async () => {
     mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive-empty.json')}});
     window.history.replaceState(null, '', '/paper?book=adaptive');
     const {container} = render(<Portal/>);
     await screen.findByText('17 strategy sleeves', {selector: 'h2'});
-    expect(tileValue(container, 'Open positions')).toBe('N/A');
-    expect(tileValue(container, 'Realized (gross)')).toBe('N/A');
+    expect(tileValue(container, 'Open positions')).toBe('1');
+    expect(tileValue(container, 'Live paper equity')).toBe('N/A');
   });
 
   it('nit: populated adaptive Paper Desk still shows numeric Open positions and Realized', async () => {
     mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive.json')}});
     window.history.replaceState(null, '', '/paper?book=adaptive');
     const {container} = render(<Portal/>);
-    await screen.findByText('Shadow net P&L (realized)');
+    await screen.findByText('Live paper net P&L (realized, simulated)');
     expect(tileValue(container, 'Open positions')).toMatch(/^\d/);
     expect(tileValue(container, 'Realized (gross)')).toMatch(/₹/);
   });
 
-  it('nit: empty-state message prints "No adaptive shadow rows yet" once (Paper Desk + Performance)', async () => {
+  it('nit: empty-state message not duplicated (Paper Desk + Performance)', async () => {
     mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive-empty.json')}});
     window.history.replaceState(null, '', '/paper?book=adaptive');
     const first = render(<Portal/>);
@@ -325,10 +327,11 @@ describe('PaperDesk adaptive evidence default (26 Dec)', () => {
     render(<Portal/>);
     // Default evidence is live paper: the simulated fill shows without a click.
     expect(await screen.findByText('PAPER BUY')).toBeTruthy();
-    expect(screen.getByText(/ENGINERSIN/)).toBeTruthy();
+    expect(screen.getAllByText(/ENGINERSIN/).length).toBeGreaterThanOrEqual(1);
     expect(calls.some(u => { const q = new URLSearchParams(u.split('?')[1]); return q.get('book') === 'adaptive' && q.get('evidence') === 'live_paper'; })).toBe(true);
-    // Empty-shadow hero points at the live paper fills below, equity stays N/A.
-    expect(screen.getByText(/shadow is empty.*[Ll]ive paper fills below/)).toBeTruthy();
+    // Hero/tiles/sleeves are live paper (E), equity stays N/A.
+    expect(screen.getByText('Live paper net P&L (realized, simulated)')).toBeTruthy();
+    expect(screen.getByText(/Hero, tiles and sleeves show simulated Live paper only/)).toBeTruthy();
     expect(screen.getByRole('tab', {name: /Live paper/}).getAttribute('aria-selected')).toBe('true');
     // Shadow and replay remain reachable, never summed.
     await act(async () => { fireEvent.click(screen.getByRole('tab', {name: /Live shadow/})); });
