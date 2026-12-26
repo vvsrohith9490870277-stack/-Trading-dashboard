@@ -1,0 +1,239 @@
+{
+ "readAt": "2026-12-17T11:00:00.000Z",
+ "namespace": "adaptive_paper_v1",
+ "book": "adaptive",
+ "isArchive": false,
+ "day": "2026-12-17",
+ "market": {
+  "open": false,
+  "label": "NSE session closed"
+ },
+ "cappedLedger": null,
+ "totals": {
+  "filledOrders": 17,
+  "closedTrades": 0,
+  "todayFills": 0,
+  "openPositions": 0,
+  "realized": 0,
+  "unrealized": 0,
+  "total": 0,
+  "daily": null,
+  "staleMarks": 0,
+  "missingMarks": 0,
+  "pendingSignals": 0,
+  "equity": null,
+  "equity_paise": null
+ },
+ "closedStats": {
+  "count": 0,
+  "winRate": null,
+  "averageHoldDays": null,
+  "matchedClosures": 0
+ },
+ "signalsToday": 0,
+ "performance": [
+  {
+   "strategy": 101,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 1,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 102,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 103,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 104,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 105,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 106,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 107,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 108,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 109,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 201,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 202,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 203,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 204,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 205,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 206,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 207,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  },
+  {
+   "strategy": 208,
+   "closedTrades": 0,
+   "winRate": null,
+   "realized": 0,
+   "openPositions": 0,
+   "netPnlPaise": 0,
+   "equityPaise": null,
+   "equity": null,
+   "tradeDate": null
+  }
+ ],
+ "positions": [
+  {
+   "strategy": 101,
+   "symbol": "ENGINERSIN",
+   "qty": 45,
+   "entry_price": 328.7,
+   "entry_at": "2026-12-23"
+  }
+ ],
+ "dailyHistory": [],
+ "recentFills": [],
+ "recentSignals": [],
+ "lastRuns": [],
+ "quoteAudit": [],
+ "demoTrades": [],
+ "evidence": "live_paper"
+}
