@@ -1426,6 +1426,11 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
     poll_sec = float(CFG['poll_seconds'])
     latency_mult = float(SUPPORT_POLICY['latency']['signal_to_fill_poll_multiple'])
 
+    # Task F: fresh cleared evidence gathered this pass, used at
+    # the end to resolve stale prior-day v3 findings. Empty =
+    # fail closed, nothing resolves.
+    v3_cleared = {}
+
     # 1. Pre-market scan expectation (08:45 + 15m grace -> 09:00 IST) -> scan_missed (SEV2)
     scan_exp = exp['premarket_scan']
     scan_h, scan_m = [int(x) for x in scan_exp['expected_at'].split(':')]
@@ -1475,6 +1480,14 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
             observation_only=observation_only, recorded_at=stamp, event_id=f'scan_missed:{session_day}',
         )
         results.append({**ep, 'detector': 'scan_missed'})
+    elif now_ist >= scan_deadline and scan_ok:
+        v3_cleared['scan_missed'] = {
+            'basis': 'scan_completed_on_time_fresh_day',
+            'completed_on_time': len(premarket_scans),
+            'started_and_finished_before_open': len(started_and_finished),
+            'render_scan_completed': bool(render_scan_completed),
+            'deadline_at': scan_deadline.isoformat(),
+        }
 
     # 2. Worker down & Monitor coverage staleness (09:15 - 15:30 IST)
     w_exp = exp['worker_active']
@@ -1566,6 +1579,19 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
                     ms_details['last_check'] = last_check_dt.strftime('%H:%M:%S')
                     ms_details['last_check_gap_to_close_seconds'] = (session_end - last_check_dt).total_seconds()
                 emit('monitor_staleness', f'monitor_staleness:{session_day}', first_ev['source_at'], 'SEV1', ms_details)
+            elif now_ist >= session_end:
+                # Full session observed clean: first check within
+                # grace, no gap over threshold, last check fresh
+                # at close. Partial-day cleanliness is not enough
+                # (fail closed), so this needs now >= session_end.
+                v3_cleared['monitor_staleness'] = {
+                    'basis': 'monitor_coverage_clean_full_session',
+                    'first_check': first_check_dt.strftime('%H:%M:%S'),
+                    'last_check': last_check_dt.strftime('%H:%M:%S'),
+                    'initial_gap_seconds': initial_gap,
+                    'max_check_gap_seconds': max_gap,
+                    'threshold_seconds': stale_s,
+                }
 
     # Position marks that stop updating during the session (worker emits position_marks_stale).
     mark_events = [ev for ev in events if ev['event_type'] == 'position_marks_stale']
@@ -2114,12 +2140,21 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
 
     collapse_duplicate_findings(db, namespace, session_day, recorded_at=stamp)
 
+    # Task F: resolve stale prior-day scan_missed /
+    # monitor_staleness only on this pass's fresh cleared
+    # evidence. ACKNOWLEDGED/human decisions untouched.
+    resolved_stale, stale_errors = _resolve_stale_v3_findings(
+        db, namespace, session_day, v3_cleared, stamp)
+    if stale_errors:
+        not_evaluable['stale_v3_resolve'] = stale_errors
+
     return {
         'namespace': namespace,
         'session_day': session_day,
         'trading_day': True,
         'results': results,
         'not_evaluable': not_evaluable,
+        'resolved_stale_v3': resolved_stale,
     }
 
 
@@ -2157,6 +2192,13 @@ OPS_JOB_SLOT_GRACE_MIN = 30
 # Age alone never resolves anything.
 OPS_RESOLVE_LOOKBACK_SESSION_DAYS = 7
 STALE_RESOLVE_SEVERITIES = ('SEV1', 'SEV2', 'CRITICAL', 'ERROR')
+# Task F: v3 inline day-scoped detectors have no ops/post-sync
+# resolver, so a historical scan_missed / monitor_staleness stayed
+# OPEN forever. They resolve only on fresh evidence from a later
+# trading day (scan completed on time / full-session monitor
+# coverage clean); age alone never resolves. Bounded per pass.
+V3_STALE_RESOLVE_DETECTORS = ('scan_missed', 'monitor_staleness')
+V3_STALE_RESOLVE_LIMIT = 100
 # I13 year-end warning: warn from 16 days before an end date, so a
 # calendar / charge policy still ending 31 Dec 2026 warns from
 # 15 Dec 2026 IST. The dates themselves are frozen and never edited
@@ -2821,6 +2863,86 @@ def _stale_resolve_gate(row, chain, earliest, day, stamp, resolved_by):
             'basis': 'detector_ran_clean_not_redetected',
         },
     }
+
+
+def _resolve_stale_v3_findings(db, namespace, day, cleared, stamp):
+    """Resolve stale prior-day v3 findings on fresh evidence.
+
+    `cleared` maps detector -> evidence dict gathered this pass
+    (scan completed on time today / full-session monitor
+    coverage clean today). Only OPEN SEV1/SEV2 findings from
+    session days before `day` for a cleared detector resolve;
+    age alone never resolves, an empty `cleared` resolves
+    nothing (fail closed), and ACKNOWLEDGED/WONT_FIX human
+    decisions are untouched. Yesterday's never-notified finding
+    stays OPEN for its first alert (same guard as the ops
+    resolver). Append-only RESOLVED via transition_finding with
+    the cleared evidence as audit trail; rerunning resolves 0
+    (idempotent). One bounded SELECT, newest first.
+    Returns (resolved_count, errors)."""
+    cleared = {d: cleared[d] for d in V3_STALE_RESOLVE_DETECTORS
+               if d in (cleared or {})}
+    if not cleared:
+        return 0, []
+    placeholders = ','.join('?' * len(cleared))
+    try:
+        rows = db.query(
+            'SELECT finding_id,detector,correlation_id,status,'
+            'status_seq,session_day,severity,details_json'
+            ' FROM support_findings f'
+            ' WHERE namespace=? AND session_day<?'
+            f' AND detector IN ({placeholders})'
+            ' AND status_seq=(SELECT MAX(status_seq)'
+            ' FROM support_findings'
+            ' WHERE namespace=f.namespace'
+            ' AND finding_id=f.finding_id)'
+            ' ORDER BY session_day DESC, finding_id LIMIT ?',
+            (namespace, day, *cleared, V3_STALE_RESOLVE_LIMIT))
+    except Exception as ex:  # noqa: BLE001 - resolve is best effort
+        return 0, [f'stale_v3_resolve_error:{type(ex).__name__}']
+    try:
+        yesterday = (date.fromisoformat(str(day)[:10])
+                     - timedelta(days=1)).isoformat()
+    except ValueError:
+        yesterday = None
+    resolved = 0
+    errors = []
+    for row in rows:
+        try:
+            details = json.loads(row.get('details_json') or '{}')
+        except Exception:
+            details = {}
+        chain = details.get('_chain', {})
+        if chain.get('status', row.get('status')) != 'OPEN':
+            continue
+        if chain.get('severity', row.get('severity')) \
+                not in STALE_RESOLVE_SEVERITIES:
+            continue
+        if (yesterday is not None
+                and row.get('session_day') == yesterday
+                and not details.get('i22_notified_at')):
+            continue
+        audit = {
+            'resolved_by': 'v3_pass',
+            'stale_auto_resolved': True,
+            'cleared_evidence': {
+                'detector': row.get('detector'),
+                'correlation_id': row.get('correlation_id'),
+                'evidence_day': str(day),
+                'observed_at': str(stamp),
+                **cleared[row['detector']],
+            },
+        }
+        try:
+            transition_finding(
+                db, namespace, row['finding_id'], 'RESOLVED',
+                note='v3_condition_cleared_fresh_day',
+                recorded_at=stamp, extra_details=audit)
+            resolved += 1
+        except Exception as ex:  # noqa: BLE001
+            errors.append(
+                f'stale_v3_resolve_error:{type(ex).__name__}')
+    return resolved, errors
 
 
 def _resolve_cleared_ops_findings(db, namespace, day, covered, detected,
