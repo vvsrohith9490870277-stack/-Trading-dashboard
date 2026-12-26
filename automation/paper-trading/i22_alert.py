@@ -107,6 +107,12 @@ MIN_SEND_INTERVAL_S = 5.0
 AGGREGATE_MIN_FINDINGS = 4
 AGGREGATE_MAX_LEN = 3500
 HTTP_4XX_RETRY_S = 3600
+# Senior review (Task D): never honour a Retry-After beyond 24 h
+# (a huge/hostile value must not silence alerts for days), and
+# parse the error body for retry_after from at most this many
+# bytes, before the 200-char snippet truncation for storage.
+MAX_RETRY_AFTER_S = 24 * 3600
+MAX_ERROR_BODY_BYTES = 64 * 1024
 REMINDER_INTERVAL_S = {'SEV1': 2 * 3600, 'SEV2': 4 * 3600}
 # Process memory: keys sent successfully this process, with the
 # time of the last successful send (the guard when the delivery
@@ -653,8 +659,10 @@ def _throttled(key, now_dt):
 
 def _note_failure(key, now_dt, http_code=None, retry_after_s=None):
     _FAILED_ATTEMPTS.setdefault(key, []).append(now_dt)
-    if http_code is not None and 400 <= http_code < 500:
-        wait = max(HTTP_4XX_RETRY_S, retry_after_s or 0)
+    if http_code is not None and (400 <= http_code < 500
+                                  or retry_after_s):
+        wait = max(HTTP_4XX_RETRY_S if http_code < 500 else 0,
+                   min(retry_after_s or 0, MAX_RETRY_AFTER_S))
         _NEXT_RETRY_AT[key] = now_dt + timedelta(seconds=wait)
 
 
@@ -684,7 +692,8 @@ def _http_error_info(ex):
             raw = None
         if raw is not None:
             try:
-                retry_after = max(0, int(str(raw).strip()))
+                retry_after = min(MAX_RETRY_AFTER_S,
+                                  max(0, int(str(raw).strip())))
             except ValueError:
                 # HTTP-date form: convert to seconds from now (UTC).
                 try:
@@ -693,22 +702,40 @@ def _http_error_info(ex):
                     if when is not None:
                         if when.tzinfo is None:
                             when = when.replace(tzinfo=timezone.utc)
-                        retry_after = max(
-                            0, int((when - datetime.now(timezone.utc))
-                                   .total_seconds()))
+                        retry_after = min(
+                            MAX_RETRY_AFTER_S,
+                            max(0, int((when - datetime.now(
+                                timezone.utc)).total_seconds())))
                 except Exception:
                     retry_after = None
     body = ''
     read = getattr(ex, 'read', None)
     if callable(read):
         try:
-            raw_body = read()
+            try:
+                raw_body = read(MAX_ERROR_BODY_BYTES)
+            except TypeError:
+                raw_body = read()
             if isinstance(raw_body, bytes):
-                body = raw_body.decode('utf-8', 'replace')
+                body = raw_body[:MAX_ERROR_BODY_BYTES].decode(
+                    'utf-8', 'replace')
             else:
-                body = str(raw_body or '')
+                body = str(raw_body or '')[:MAX_ERROR_BODY_BYTES]
         except Exception:
             body = ''
+    if retry_after is None and body:
+        # Telegram 429 carries parameters.retry_after in the JSON
+        # body, with no Retry-After header. Parse the full bounded
+        # body first: retry_after may sit past the 200-char snippet.
+        try:
+            parsed = json.loads(body)
+            raw = (parsed.get('parameters') or {}).get(
+                'retry_after', parsed.get('retry_after'))
+            if raw is not None:
+                retry_after = min(MAX_RETRY_AFTER_S,
+                                  max(0, int(raw)))
+        except Exception:
+            pass
     body = ' '.join(body.split())[:200]
     return code, retry_after, body
 
@@ -742,8 +769,9 @@ def _send_via_transport(channel, message, target, transport,
                     last_error += ' body=%s' % body
             else:
                 last_error = '%s: %s' % (type(ex).__name__, ex)
-            if code is not None and 400 <= code < 500:
-                break  # no immediate retry on 4xx
+            if code is not None and (400 <= code < 500
+                                     or retry_after):
+                break  # no immediate retry on 4xx / Retry-After
     return (False, last_error or 'transport_failed', last_code,
             last_retry_after)
 
@@ -807,7 +835,7 @@ def _deliver_message(db, namespace, items, message, delivered_at,
                             'error': error, 'http_code': http_code,
                             'retry_after_s': retry_after})
             if (worst_http[0] is None and http_code is not None
-                    and 400 <= http_code < 500):
+                    and (400 <= http_code < 500 or retry_after)):
                 worst_http = (http_code, retry_after)
         _LAST_DELIVERY_BY_CHANNEL[channel] = {
             'status': 'delivered' if ok else 'failed',
