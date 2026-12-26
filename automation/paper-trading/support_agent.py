@@ -2149,10 +2149,14 @@ OPS_RENDER_MEMORY_LIMIT_MB = 450
 OPS_HEARTBEAT_STALE_S = 600
 OPS_JOB_SLOT_GRACE_MIN = 30
 # Cleared-finding resolution lookback: an OPEN ops finding left
-# behind on an earlier session day still resolves on a later clean
-# pass, up to this many previous session days back. Older findings
-# are left alone (a human decision, not an auto-resolve).
+# behind on an earlier session day resolves on a later clean pass.
+# Within this many previous session days any severity may resolve;
+# older (stale) findings resolve only for SEV1/SEV2 and only on
+# fresh cleared evidence from this pass (their detector ran
+# successfully today and did not re-detect that correlation).
+# Age alone never resolves anything.
 OPS_RESOLVE_LOOKBACK_SESSION_DAYS = 7
+STALE_RESOLVE_SEVERITIES = ('SEV1', 'SEV2', 'CRITICAL', 'ERROR')
 # I13 year-end warning: warn from 16 days before an end date, so a
 # calendar / charge policy still ending 31 Dec 2026 warns from
 # 15 Dec 2026 IST. The dates themselves are frozen and never edited
@@ -2789,15 +2793,48 @@ def _ops_resolve_earliest_day(day, config=None):
     return earliest.isoformat()
 
 
+def _stale_resolve_gate(row, chain, earliest, day, stamp, resolved_by):
+    """Audit details for resolving `row`, or None to leave it OPEN.
+
+    Recent findings (within the lookback) keep the existing
+    behaviour. A stale finding (session_day before `earliest`)
+    additionally requires SEV1/SEV2 severity; the caller has
+    already established fresh cleared evidence (the detector ran
+    successfully this pass and did not re-detect this exact
+    correlation, and for vercel views the view was probed), so
+    age is never the reason. The returned details are appended
+    to the RESOLVED row as the audit trail.
+    """
+    if str(row.get('session_day') or '') >= earliest:
+        return {'resolved_by': resolved_by}
+    severity = chain.get('severity', row.get('severity'))
+    if severity not in STALE_RESOLVE_SEVERITIES:
+        return None
+    return {
+        'resolved_by': resolved_by,
+        'stale_auto_resolved': True,
+        'cleared_evidence': {
+            'detector': row.get('detector'),
+            'correlation_id': row.get('correlation_id'),
+            'evidence_day': str(day),
+            'observed_at': str(stamp),
+            'basis': 'detector_ran_clean_not_redetected',
+        },
+    }
+
+
 def _resolve_cleared_ops_findings(db, namespace, day, covered, detected,
                                   stamp, probed_views=None,
                                   budget=None, config=None):
     """Resolve OPEN ops findings not re-detected this pass.
 
-    Covers today plus the previous
-    OPS_RESOLVE_LOOKBACK_SESSION_DAYS session days, so a finding
-    left OPEN on an earlier day does not stay OPEN forever; older
-    findings are left alone. Only detectors in `covered` (ran
+    Covers today, the previous
+    OPS_RESOLVE_LOOKBACK_SESSION_DAYS session days, and stale
+    SEV1/SEV2 findings older than that, so a finding left OPEN
+    does not stay OPEN forever. Stale findings resolve only on
+    fresh cleared evidence from this pass (see
+    _stale_resolve_gate); age alone never resolves. Only
+    detectors in `covered` (ran
     successfully this pass) are considered, so a failing detector
     never resolves its findings. A vercel_dashboard_health finding
     resolves only when its own view is in `probed_views` (really
@@ -2836,14 +2873,18 @@ def _resolve_cleared_ops_findings(db, namespace, day, covered, detected,
             'SELECT finding_id,detector,correlation_id,status,'
             'status_seq,session_day,severity,details_json'
             ' FROM support_findings f'
-            ' WHERE namespace=? AND session_day>=? AND session_day<=?'
+            ' WHERE namespace=? AND session_day<=?'
             f' AND detector IN ({placeholders})'
             ' AND status_seq=(SELECT MAX(status_seq)'
             ' FROM support_findings'
             ' WHERE namespace=f.namespace'
             ' AND finding_id=f.finding_id)'
-            ' ORDER BY session_day DESC, finding_id LIMIT ?',
-            (namespace, earliest, day, *covered, limit))
+            # Recent findings first so stale backlog never starves
+            # today's; stale rows drain on later passes within
+            # the same bounded LIMIT.
+            ' ORDER BY (session_day<?) ASC, session_day DESC,'
+            ' finding_id LIMIT ?',
+            (namespace, day, *covered, earliest, limit))
     except Exception as ex:  # noqa: BLE001 - resolve is best effort
         return 0, [f'resolve_error:{type(ex).__name__}']
     if budget is not None:
@@ -2882,11 +2923,15 @@ def _resolve_cleared_ops_findings(db, namespace, day, covered, detected,
                 ':', 1)[-1]
             if view not in (probed_views or set()):
                 continue
+        audit = _stale_resolve_gate(
+            row, chain, earliest, day, stamp, 'ops_pass')
+        if audit is None:
+            continue
         try:
             transition_finding(
                 db, namespace, row['finding_id'], 'RESOLVED',
                 note='ops_condition_cleared', recorded_at=stamp,
-                extra_details={'resolved_by': 'ops_pass'})
+                extra_details=audit)
             resolved += 1
         except Exception as ex:  # noqa: BLE001
             errors.append(f'resolve_error:{type(ex).__name__}')
@@ -2905,9 +2950,11 @@ def run_ops_pass(db, namespace, snapshot, config, now=None, detectors=None,
     and stops the pass. Findings already recorded stand, and the
     pass's support_detector_runs row records the error.
 
-    At the end of the pass, OPEN ops findings from today and the
-    previous 7 session days, from detectors that ran successfully
-    but were not re-detected, are transitioned to RESOLVED (so
+    At the end of the pass, OPEN ops findings (today, the
+    previous 7 session days, and stale SEV1/SEV2 older than that
+    on fresh cleared evidence), from detectors that ran
+    successfully but were not re-detected, are transitioned to
+    RESOLVED (so
     reminders stop and the RESOLVED message fires);
     a resolved finding that recurs is transitioned back to OPEN.
     The store's real rows_read delta around the whole pass (detector
@@ -3275,10 +3322,12 @@ POST_SYNC_DETECTORS = (
 )
 
 # Post-sync findings auto-resolve like ops findings (W53): an OPEN
-# finding from today or the previous OPS_RESOLVE_LOOKBACK_SESSION_DAYS
-# session days, from a detector that ran successfully this pass but
-# did not re-emit it, is superseded/cleared and transitions to
-# RESOLVED instead of staying OPEN forever (e.g. the Dec 15-18
+# finding from today, the previous OPS_RESOLVE_LOOKBACK_SESSION_DAYS
+# session days, or stale SEV1/SEV2 older than that on fresh
+# cleared evidence, from a detector that ran successfully this
+# pass but did not re-emit it, is superseded/cleared and
+# transitions to RESOLVED instead of staying OPEN forever (e.g.
+# the Dec 15-18
 # archive_coverage:<day> SEV1 rows once the detector switched to the
 # stable archive_coverage:backfill_incomplete SEV2). A detector that
 # raised, or never ran because the read budget stopped the pass,
@@ -3299,9 +3348,11 @@ def _resolve_cleared_post_sync_findings(db, namespace, day, covered,
     """Resolve OPEN post-sync findings not re-detected this pass.
 
     Mirrors _resolve_cleared_ops_findings for the post-sync
-    detectors: covers today plus the previous
-    OPS_RESOLVE_LOOKBACK_SESSION_DAYS session days; older findings
-    are left alone. Only detectors in `covered` (ran without error
+    detectors: covers today, the previous
+    OPS_RESOLVE_LOOKBACK_SESSION_DAYS session days, and stale
+    SEV1/SEV2 older than that only on fresh cleared evidence
+    (age alone never resolves). Only detectors in `covered`
+    (ran without error
     this pass) are considered, so a failing or budget-skipped
     detector never resolves its findings, and ops-pass detectors
     (calendar_expiry etc.) are never touched here. As in the ops
@@ -3341,14 +3392,15 @@ def _resolve_cleared_post_sync_findings(db, namespace, day, covered,
             'SELECT finding_id,detector,correlation_id,status,'
             'status_seq,session_day,severity,details_json'
             ' FROM support_findings f'
-            ' WHERE namespace=? AND session_day>=? AND session_day<=?'
+            ' WHERE namespace=? AND session_day<=?'
             f' AND detector IN ({placeholders})'
             ' AND status_seq=(SELECT MAX(status_seq)'
             ' FROM support_findings'
             ' WHERE namespace=f.namespace'
             ' AND finding_id=f.finding_id)'
-            ' ORDER BY session_day DESC, finding_id LIMIT ?',
-            (namespace, earliest, day, *covered, limit))
+            ' ORDER BY (session_day<?) ASC, session_day DESC,'
+            ' finding_id LIMIT ?',
+            (namespace, day, *covered, earliest, limit))
     except Exception as ex:  # noqa: BLE001 - resolve is best effort
         return 0, [f'resolve_error:{type(ex).__name__}']
     if budget is not None:
@@ -3382,11 +3434,15 @@ def _resolve_cleared_post_sync_findings(db, namespace, day, covered,
             # scans yesterday, so leave it OPEN for its first
             # alert instead of resolving it away.
             continue
+        audit = _stale_resolve_gate(
+            row, chain, earliest, day, stamp, 'post_sync_pass')
+        if audit is None:
+            continue
         try:
             transition_finding(
                 db, namespace, row['finding_id'], 'RESOLVED',
                 note='cleared_on_post_sync_pass', recorded_at=stamp,
-                extra_details={'resolved_by': 'post_sync_pass'})
+                extra_details=audit)
             resolved += 1
         except Exception as ex:  # noqa: BLE001
             errors.append(f'resolve_error:{type(ex).__name__}')
@@ -3406,8 +3462,9 @@ def run_post_sync_pass(db, namespace, config, now=None, detectors=None,
     and stops the pass. Findings already recorded stand, and the
     pass's support_detector_runs row records the error.
 
-    At the end of the pass, OPEN post-sync findings from today and
-    the previous 7 session days, from detectors that ran
+    At the end of the pass, OPEN post-sync findings (today, the
+    previous 7 session days, and stale SEV1/SEV2 older than that
+    on fresh cleared evidence), from detectors that ran
     successfully but were not re-detected, are transitioned to
     RESOLVED (append-only), so superseded findings do not stay OPEN
     forever holding the dashboard banner red.

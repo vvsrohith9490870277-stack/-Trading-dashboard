@@ -146,11 +146,12 @@ class StaleOpsFindingResolveTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
-    def _seed_open(self, detector, correlation_id, session_day):
+    def _seed_open(self, detector, correlation_id, session_day,
+                   severity='SEV2'):
         result = sa.append_finding(
             self.db, NS, detector, correlation_id,
             f'{session_day}T10:30:00+05:30', session_day,
-            severity='SEV2', status='OPEN',
+            severity=severity, status='OPEN',
             details={'reason': 'seeded_stale'},
             observation_only=True, notified=False,
             recorded_at=f'{session_day}T10:30:00+05:30')
@@ -188,17 +189,19 @@ class StaleOpsFindingResolveTests(unittest.TestCase):
             now=_at('2026-11-23', 10, 30),
             detectors=[sa._ops_detector_render_health])
         self.assertIsNone(result['error'])
-        self.assertEqual(result['resolved'], 2)
+        self.assertEqual(result['resolved'], 3)
         self.assertEqual(
             self._latest_status('render_health:heartbeat:2026-11-18'),
             'RESOLVED')
         self.assertEqual(
             self._latest_status('render_health:heartbeat:2026-11-12'),
             'RESOLVED')
-        # Older than 7 session days: left alone.
+        # Older than 7 session days (stale SEV2): resolves only
+        # because render_health ran cleanly this pass and did not
+        # re-detect it -- fresh cleared evidence, never age alone.
         self.assertEqual(
             self._latest_status('render_health:heartbeat:2026-11-10'),
-            'OPEN')
+            'RESOLVED')
         # Detector did not run this pass: not resolved.
         self.assertEqual(
             self._latest_status('fyers_budget_alert:2026-11-18'),
@@ -212,6 +215,74 @@ class StaleOpsFindingResolveTests(unittest.TestCase):
         # Read-budget counters stay within the ops-pass cap.
         self.assertLessEqual(result['budget']['rows'], 300)
         self.assertLessEqual(result['budget']['statements'], 5)
+
+    def test_stale_sev1_audit_idempotent_and_fail_closed(self):
+        # Stale SEV1 with fresh clean evidence resolves append-only
+        # with audit details; rerun is a no-op (idempotent).
+        self._seed_open('render_health', 'render_health:old:sev1',
+                        '2026-10-01', severity='SEV1')
+        # Stale SEV3 is outside Task C scope: stays OPEN.
+        self._seed_open('render_health', 'render_health:old:sev3',
+                        '2026-10-01', severity='SEV3')
+        # Stale SEV1 whose detector does not run: age alone must
+        # never resolve it (fail closed).
+        self._seed_open('fyers_budget_alert',
+                        'fyers_budget_alert:old', '2026-10-01',
+                        severity='SEV1')
+        result = sa.run_ops_pass(
+            self.db, NS, _snapshot(), CONFIG,
+            now=_at('2026-11-23', 10, 30),
+            detectors=[sa._ops_detector_render_health])
+        self.assertIsNone(result['error'])
+        self.assertEqual(result['resolved'], 1)
+        self.assertEqual(
+            self._latest_status('render_health:old:sev1'),
+            'RESOLVED')
+        self.assertEqual(
+            self._latest_status('render_health:old:sev3'), 'OPEN')
+        self.assertEqual(
+            self._latest_status('fyers_budget_alert:old'), 'OPEN')
+        rows = self.db.query(
+            'SELECT details_json FROM support_findings'
+            ' WHERE namespace=? AND correlation_id=?'
+            ' ORDER BY status_seq', (NS, 'render_health:old:sev1'))
+        self.assertEqual(len(rows), 2)  # OPEN + appended RESOLVED
+        audit = json.loads(rows[-1]['details_json'])
+        self.assertTrue(audit['stale_auto_resolved'])
+        self.assertEqual(
+            audit['cleared_evidence']['basis'],
+            'detector_ran_clean_not_redetected')
+        self.assertEqual(
+            audit['cleared_evidence']['evidence_day'],
+            '2026-11-23')
+        # Idempotent: a second clean pass resolves nothing new
+        # and appends no rows for the already-resolved finding.
+        again = sa.run_ops_pass(
+            self.db, NS, _snapshot(), CONFIG,
+            now=_at('2026-11-23', 10, 45),
+            detectors=[sa._ops_detector_render_health])
+        self.assertEqual(again['resolved'], 0)
+        rows2 = self.db.query(
+            'SELECT COUNT(*) AS n FROM support_findings'
+            ' WHERE namespace=? AND correlation_id=?',
+            (NS, 'render_health:old:sev1'))
+        self.assertEqual(rows2[0]['n'], 2)
+
+    def test_stale_detector_error_never_resolves(self):
+        self._seed_open('render_health', 'render_health:old:err',
+                        '2026-10-01', severity='SEV1')
+
+        def boom(snapshot, config, day, now, budget):
+            raise RuntimeError('detector blew up')
+
+        boom.__name__ = '_ops_detector_render_health'
+        result = sa.run_ops_pass(
+            self.db, NS, _snapshot(), CONFIG,
+            now=_at('2026-11-23', 10, 30), detectors=[boom])
+        self.assertEqual(result['resolved'], 0)
+        self.assertEqual(
+            self._latest_status('render_health:old:err'), 'OPEN')
+
 
     def test_stale_resolve_respects_remaining_read_budget(self):
         # 10 stale OPEN findings, budget nearly spent before the
