@@ -20,8 +20,7 @@
     "2027-04-19",
     "2027-05-17",
     "2027-06-16",
-    "2027-10-29",
-    "2027-11-01"
+    "2027-10-29"
   ],
   "calendar_valid_from": "2026-11-01",
   "calendar_valid_through": "2027-12-31",
@@ -37,9 +36,9 @@
   },
   "calendar_sources": [
     "https://www.nseindia.com/resources/exchange-communication-holidays",
-    "https://nsearchives.nseindia.com/content/circulars/CMTR76941.pdf"
+    "https://nsearchives.nseindia.com/content/circulars/CMTR78111.pdf"
   ],
-  "special_session_note": "Conservative stop at15:15 before CAS; no CAS/postclose fills. Explicit validity window; unverified future calendars fail closed. 2027 holidays PROVISIONAL (VVS approved 2026-12-16): official NSE 2027 circular unpublished then; disputed Holi 2027-03-22 (alt 03-23), Muharram 2027-06-16 (alt 06-15), Balipratipada 2027-11-01 (alt 2027-10-30 Sat) and Muhurat 2027-10-29 timings to be corrected when the circular publishes. 2026 entries kept so one deploy before 2026-12-31 covers both years.",
+  "special_session_note": "Conservative stop at15:15 before CAS; no CAS/postclose fills. Explicit validity window; unverified future calendars fail closed. 2027 holidays OFFICIAL per NSE Capital Market circular NSE/CMTR/78111 (Ref. 173/2026, 22 Dec 2026): 10 weekday holidays listed; Balipratipada 2027-11-01 is not an NSE holiday (regular session), Muhurat trading 2027-10-29. 2026 entries kept so one deploy before 2026-12-31 covers both years.",
   "guardian_seconds": 60,
   "worker_stale_seconds": 90,
   "worker_polling_stale_seconds": 90,

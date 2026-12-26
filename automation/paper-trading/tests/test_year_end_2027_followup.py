@@ -33,10 +33,10 @@ import engine  # noqa: E402
 import session_inputs as si  # noqa: E402
 
 REGULAR = (time(9, 15), time(15, 30))
-PROVISIONAL_2027_HOLIDAYS = (
+OFFICIAL_2027_HOLIDAYS = (
     '2027-01-26', '2027-03-10', '2027-03-22', '2027-03-26',
     '2027-04-14', '2027-04-15', '2027-04-19', '2027-05-17',
-    '2027-06-16', '2027-10-29', '2027-11-01',
+    '2027-06-16', '2027-10-29',
 )
 
 
@@ -110,18 +110,23 @@ class SessionInputRenewalTests(unittest.TestCase):
         self.assertIn('verified_live_inputs_v2', store)
 
 
-class ProvisionalCalendar2027Tests(unittest.TestCase):
-    def test_config_calendar_matches_w52_provisional(self):
+class OfficialCalendar2027Tests(unittest.TestCase):
+    def test_config_calendar_matches_official_circular(self):
         self.assertEqual(engine.CFG['calendar_valid_from'],
                          '2026-11-01')
         self.assertEqual(engine.CFG['calendar_valid_through'],
                          '2027-12-31')
-        for holiday in PROVISIONAL_2027_HOLIDAYS:
+        for holiday in OFFICIAL_2027_HOLIDAYS:
             self.assertIn(holiday, engine.CFG['holidays'], holiday)
         self.assertEqual(
             engine.CFG['special_sessions']['2027-10-29'],
             ['14:20', '15:15'])
-        self.assertIn('PROVISIONAL',
+        # NSE/CMTR/78111: 2027-11-01 not a holiday, note official.
+        self.assertNotIn('2027-11-01', engine.CFG['holidays'])
+        self.assertEqual(engine.session(date(2027, 11, 1)), REGULAR)
+        self.assertNotIn('PROVISIONAL',
+                         engine.CFG['special_session_note'])
+        self.assertIn('NSE/CMTR/78111',
                       engine.CFG['special_session_note'])
 
     def test_2027_sessions_resolve_and_2028_fails_closed(self):

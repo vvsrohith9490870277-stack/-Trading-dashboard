@@ -54,8 +54,16 @@ class Calendar2027Tests(unittest.TestCase):
         for holiday in ('2027-01-26', '2027-03-10', '2027-03-22',
                         '2027-03-26', '2027-04-14', '2027-04-15',
                         '2027-04-19', '2027-05-17', '2027-06-16',
-                        '2027-10-29', '2027-11-01'):
+                        '2027-10-29'):
             self.assertIn(holiday, engine.CFG['holidays'], holiday)
+        # Official circular NSE/CMTR/78111: Balipratipada
+        # 2027-11-01 (Monday) is NOT a holiday; regular session.
+        self.assertNotIn('2027-11-01', engine.CFG['holidays'])
+        self.assertEqual(engine.session(date(2027, 11, 1)), REGULAR)
+        self.assertIn('CMTR78111',
+                      ' '.join(engine.CFG['calendar_sources']))
+        self.assertNotIn('PROVISIONAL',
+                         engine.CFG['special_session_note'])
 
 
 class ChargePolicy2027Tests(unittest.TestCase):
