@@ -34,6 +34,7 @@ import render_fyers_auth as rfa
 import render_full_schedule as rfs
 import render_keepalive as rk
 import manual_trigger as mt
+import test_alert as ta
 import job_telemetry as jt
 import runtime_mode as rm
 import support_monitor as sm
@@ -1876,21 +1877,24 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == '/admin/run-job':
-            self._handle_run_job()
+            self._handle_admin_post(mt.handle_run_job)
+            return
+        if self.path == '/admin/test-alert':
+            self._handle_admin_post(ta.handle_test_alert)
             return
         # The health endpoint is GET-only; anything else is not a route.
         self.send_response(405)
         self.send_header('Content-Length', '0')
         self.end_headers()
 
-    def _handle_run_job(self):
-        """POST /admin/run-job: run one missed routine by hand.
+    def _handle_admin_post(self, handler):
+        """POST /admin/run-job and /admin/test-alert (shared shell).
 
         The secret comes from the ADMIN_TRIGGER_SECRET env var (see
-        manual_trigger.handle_run_job); the endpoint fails closed
-        with 404 when it is not set. The body is JSON:
-        {routine, reason, caller, dry_run}. Never logs the secret.
-        Never raises into the server: any failure is a JSON error."""
+        manual_trigger.handle_run_job / test_alert.handle_test_alert);
+        both endpoints fail closed with 404 when it is not set. The
+        body is JSON. Never logs the secret. Never raises into the
+        server: any failure is a JSON error."""
         try:
             length = int(self.headers.get('Content-Length') or 0)
         except (TypeError, ValueError):
@@ -1909,7 +1913,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         secret = self.headers.get(mt.SECRET_HEADER)
         try:
-            code, payload = mt.handle_run_job(
+            code, payload = handler(
                 self.server.supervisor, body, secret)
         except Exception:
             code, payload = 500, {'status': 'error',
