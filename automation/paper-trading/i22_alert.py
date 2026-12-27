@@ -209,6 +209,7 @@ def _secret_values(env):
     """
     return [str(env.get(k)) for k in
             ('NTFY_TOPIC', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID',
+             'ADMIN_TRIGGER_SECRET',
              'TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN',
              'FYERS_ACCESS_TOKEN', 'FYERS_APP_ID', 'FYERS_CLIENT_ID',
              'FYERS_PIN', 'RESEND_API_KEY')
