@@ -161,6 +161,7 @@
     },
     "nse_session_host": "www.nseindia.com",
     "nse_archive_host": "nsearchives.nseindia.com",
+    "nse_archive_mirror_host": "archives.nseindia.com",
     "nse_warmup_url": "https://www.nseindia.com/",
     "nse_default_referer": "https://www.nseindia.com/",
     "nse_referers": {
@@ -184,7 +185,7 @@
     "max_sessions_per_refresh": 10,
     "backoff_seconds": 2,
     "backoff_max_seconds": 15,
-    "fetch_note": "NSE refuses non-browser user agents and refuses whole sessions at random (403). The cookie warm-up hits the homepage (nse_warmup_url); a non-200 warm-up does not discard the session, because the homepage can set cookies while refusing, so the data request itself decides. Each refused session is replaced after exponential backoff (backoff_seconds doubling, capped at backoff_max_seconds) for up to max_attempts per source and max_sessions_per_refresh sessions across one whole refresh, so a blocked host cannot burn 18 sessions / 31 requests (23-24 Dec 2026) retrying every source independently; archive CSVs on nsearchives get archive_max_attempts. HTML pages are never parsed as data. ASM and GSM fall back to the nsearchives CSVs only when every listed file loads. Corporate actions fall back first to the same range API fetched with curl --http2 and a cookie warmup, then to the Bc*.csv corporate-action file inside the latest completed-session NSE PR zip on nsearchives; a failure never deletes retained rows. The reference-feed refresh uses reference_feeds.lock, not engine.lock.",
+    "fetch_note": "NSE refuses non-browser user agents and refuses whole sessions at random (403). The cookie warm-up hits the homepage (nse_warmup_url); a non-200 warm-up does not discard the session, because the homepage can set cookies while refusing, so the data request itself decides. Each refused session is replaced after exponential backoff (backoff_seconds doubling, capped at backoff_max_seconds) for up to max_attempts per source and max_sessions_per_refresh sessions across one whole refresh, so a blocked host cannot burn 18 sessions / 31 requests (23-24 Dec 2026) retrying every source independently; archive CSVs on nsearchives get archive_max_attempts. HTML pages are never parsed as data. ASM and GSM are fetched before corporate actions so the safety gate gets first use of the session cap, fall back to the same API via curl --http2, then to the archive CSVs (nsearchives, then the archives.nseindia.com mirror, bare file-download headers) only when every listed file loads from some host. Corporate actions fall back first to the same range API fetched with curl --http2 and a cookie warmup, then to the Bc*.csv corporate-action file inside the latest completed-session NSE PR zip on nsearchives; a failure never deletes retained rows. The reference-feed refresh uses reference_feeds.lock, not engine.lock.",
     "corporate_action_lookahead_days": 7,
     "nse_pr_zip_url_template": "https://nsearchives.nseindia.com/archives/equities/bhavcopy/pr/PR{ddmmyy}.zip",
     "nse_pr_ca_lookback_sessions": 3

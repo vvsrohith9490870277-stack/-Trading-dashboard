@@ -52,6 +52,7 @@ class FetcherTests(unittest.TestCase):
   f=rf.NseFetcher(CFG,lambda:(_ for _ in ()).throw(AssertionError('no session for fyers')),lambda s:None)
   with patch.object(rf.requests,'get',return_value=Resp(200,'a,b','text/csv')) as get:self.assertEqual(f(CFG['fyers_symbol_master_url'],as_json=False),'a,b')
   get.assert_called_once()
+  h=get.call_args.kwargs['headers'];self.assertNotIn('X-Requested-With',h);self.assertNotIn('Sec-Fetch-Site',h);self.assertIn('text/csv',h['Accept'])
 ARCHIVE='''
 SYMBOL              ,COMPANY             ,ISIN          ,ASM Stage,TIMESTAMP
 --------------------,--------------------,--------------,---------,--------------------
@@ -67,6 +68,7 @@ class RefreshTests(base.ReferenceFeedTests):
  GSM_ARCHIVE='\ufeff"SR. NO \n","SYMBOL \n","COMPANY NAME \n","ISIN \n","GSM STAGE \n"\n1,"INFY","Infosys Limited","INE009A01021","GSM - I (1)"\n2,"NOTINUNIV","Other","INE000X00000","GSM - 0 (99)"\n'
  def fetch_with(self,asm_api_ok=True,archive_ok=(True,True),ca=None,gsm_api_ok=False,gsm_archive_ok=True):
   def fetch(url,as_json=True):
+   url=url.replace(CFG.get('nse_archive_mirror_host') or '',CFG['nse_archive_host'])
    if url==CFG['nse_asm_url']:
     if asm_api_ok:return {'longterm':{'data':[{'symbol':'INFY'}]},'shortterm':{'data':[]}}
     raise RuntimeError('http_403')
@@ -91,6 +93,31 @@ class RefreshTests(base.ReferenceFeedTests):
  def test_asm_api_refused_uses_archive(self):
   r=rf.refresh(e,self.db,'2026-11-09',fetch=self.fetch_with(asm_api_ok=False))
   self.assertEqual(r['sources']['asm']['via'],'archive_csv');self.assertEqual(r['sources']['asm']['flagged_symbols'],['INFY-EQ','TCS-EQ']);self.assertIn('asm',r['fallbacks'])
+
+ def test_asm_api_refused_uses_http2_before_archive(self):
+  def http2(url):
+   self.assertEqual(url,CFG['nse_asm_url'])
+   return {'longterm':{'data':[{'symbol':'INFY'}]},'shortterm':{'data':[{'symbol':'TCS'}]}}
+  r=rf.refresh(e,self.db,'2026-11-09',fetch=self.fetch_with(asm_api_ok=False,archive_ok=(False,False)),surveillance_http2_fetch=http2)
+  self.assertEqual(r['sources']['asm']['status'],'ok');self.assertEqual(r['sources']['asm']['via'],'http2')
+  self.assertEqual(r['sources']['asm']['source'],'NSE_ASM_HTTP2')
+  self.assertEqual(r['sources']['asm']['flagged_symbols'],['INFY-EQ','TCS-EQ'])
+  self.assertEqual(r['fallbacks']['asm']['api_error'],'http_403')
+ def test_archive_primary_host_refused_uses_mirror(self):
+  inner=self.fetch_with(asm_api_ok=False)
+  def fetch(url,as_json=True):
+   if CFG['nse_archive_host'] in url and 'ASM' in url:raise RuntimeError('http_403')
+   return inner(url,as_json)
+  r=rf.refresh(e,self.db,'2026-11-09',fetch=fetch)
+  self.assertEqual(r['sources']['asm']['status'],'ok');self.assertEqual(r['sources']['asm']['via'],'archive_csv')
+  self.assertEqual(r['sources']['asm']['flagged_symbols'],['INFY-EQ','TCS-EQ'])
+  self.assertEqual(r['fallbacks']['asm']['archive_hosts'],[CFG['nse_archive_mirror_host']]*2)
+ def test_surveillance_fetched_before_corporate_actions(self):
+  seen=[]
+  def fetch(url,as_json=True):seen.append(url);return base.fixture_fetch(url,as_json)
+  rf.refresh(e,self.db,'2026-11-09',fetch=fetch)
+  self.assertEqual(seen[0],CFG['nse_asm_url'])
+  self.assertLess(seen.index(CFG['nse_gsm_url']),next(i for i,u in enumerate(seen) if 'corporateActions' in u))
  def test_gsm_archive_parser(self):
   rows=rf.gsm_from_archive([self.GSM_ARCHIVE]);self.assertEqual([r['symbol'] for r in rows],['INFY','NOTINUNIV']);self.assertEqual(rows[0]['stage'],'GSM - I (1)');self.assertEqual(rows[0]['isin'],'INE009A01021')
   # requests often decodes a UTF-8 BOM as Latin-1 (ï»¿), which would otherwise break quoted headers.
@@ -115,7 +142,8 @@ class RefreshTests(base.ReferenceFeedTests):
   seen=[]
   def fetch(url,as_json=True):seen.append(url);return base.fixture_fetch(url,as_json)
   rf.refresh(e,self.db,'2026-11-09',fetch=fetch)
-  self.assertIn('from_date=09-11-2026&to_date=16-11-2026',seen[0])
+  self.assertTrue(any('from_date=09-11-2026&to_date=16-11-2026' in u for u in seen))
+  self.assertLess(seen.index(CFG['nse_asm_url']),next(i for i,u in enumerate(seen) if 'corporateActions' in u))
  def test_unexpected_ca_payload_is_unavailable(self):
   r=rf.refresh(e,self.db,'2026-11-09',fetch=self.fetch_with(ca={'error':'x'}))
   self.assertEqual(r['sources']['corporate_actions']['status'],'unavailable')
