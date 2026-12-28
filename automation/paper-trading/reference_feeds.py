@@ -302,6 +302,18 @@ class NseFetcher:
         if ref: h['Referer'] = ref
         return h
 
+    def _bare_headers(self, url):
+        # Archive CSVs and the Fyers master are plain file downloads, not
+        # same-origin XHR: sending X-Requested-With / Sec-Fetch-Site:
+        # same-origin / Accept: application/json to a different host is
+        # anomalous and can trip CDN bot rules (both NSE hosts answered
+        # 403 from Render on 23/24/28 Dec 2026 while the same URLs load
+        # bare). Keep only UA, a CSV Accept and the Referer.
+        h = {'User-Agent': self.cfg['user_agent'], 'Accept': 'text/csv,application/octet-stream,*/*'}
+        ref = next((r for prefix, r in self.cfg['nse_referers'].items() if prefix in url), self.cfg['nse_default_referer'])
+        if ref: h['Referer'] = ref
+        return h
+
     def _new_session(self):
         if self.session is not None:
             try: self.session.close()
@@ -320,8 +332,8 @@ class NseFetcher:
             self.warmup_status = r.status_code
 
     def _attempts_for(self, url):
-        archive_host = self.cfg.get('nse_archive_host')
-        if archive_host and archive_host in url:
+        archive_hosts = [h for h in (self.cfg.get('nse_archive_host'), self.cfg.get('nse_archive_mirror_host')) if h]
+        if any(h in url for h in archive_hosts):
             return max(1, int(self.cfg.get('archive_max_attempts') or self.cfg['max_attempts']))
         return int(self.cfg['max_attempts'])
 
@@ -353,7 +365,7 @@ class NseFetcher:
                         self._new_session()
                     r = self.session.get(url, headers=self._headers(url), timeout=self.cfg['timeout_seconds'])
                 else:
-                    r = requests.get(url, headers=self._headers(url), timeout=self.cfg['timeout_seconds'])
+                    r = requests.get(url, headers=self._bare_headers(url), timeout=self.cfg['timeout_seconds'])
             except RuntimeError as ex:
                 last = str(ex); self.session = None; continue
             except requests.RequestException as ex:
@@ -452,7 +464,7 @@ def _curl_http2(cfg, url, cookie_dir=None):
         raise RuntimeError('curl_not_found')
     timeout = str(int(cfg.get('timeout_seconds') or 30))
     ua = cfg.get('user_agent') or 'Mozilla/5.0'
-    referer = (cfg.get('nse_referers') or {}).get('corporates-corporateActions') or cfg.get('nse_default_referer') or 'https://www.nseindia.com/'
+    referer = next((r for prefix, r in (cfg.get('nse_referers') or {}).items() if prefix in url), None) or cfg.get('nse_default_referer') or 'https://www.nseindia.com/'
     work = Path(cookie_dir) if cookie_dir else Path(tempfile.mkdtemp(prefix='nse-ca-'))
     work.mkdir(parents=True, exist_ok=True)
     cookie = work / 'cookies.txt'
@@ -504,7 +516,7 @@ def impact(e, db, day, ca_rows, flags):
     }
 
 
-def refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, feeds_lock=None, pr_fetch=None):
+def refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, feeds_lock=None, pr_fetch=None, surveillance_http2_fetch=None):
     """Fetch every source, write what parsed, and report errors per source. Paper data only."""
     lock_path = Path(feeds_lock) if feeds_lock is not None else (e.ROOT / 'reference_feeds.lock')
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -515,7 +527,7 @@ def refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, feeds
         lock_fh.close()
         return {'trade_day': str(trade_day), 'dry_run': bool(dry_run), 'sources': {}, 'status': 'unavailable', 'error': 'reference_feeds_busy'}
     try:
-        return _refresh(e, db, trade_day, fetch=fetch, dry_run=dry_run, http2_fetch=http2_fetch, pr_fetch=pr_fetch)
+        return _refresh(e, db, trade_day, fetch=fetch, dry_run=dry_run, http2_fetch=http2_fetch, pr_fetch=pr_fetch, surveillance_http2_fetch=surveillance_http2_fetch)
     finally:
         try:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
@@ -523,7 +535,91 @@ def refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, feeds
             lock_fh.close()
 
 
-def _refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, pr_fetch=None):
+def _surveillance_payload_ok(payload):
+    return isinstance(payload, (dict, list)) and not (
+        isinstance(payload, dict) and not any(isinstance(g, dict) and 'data' in g for g in payload.values()))
+
+
+def _archive_texts(fetch, cfg, archives):
+    """Every archive file must load (a partial list would under-block).
+
+    Each file is tried on its listed host first, then on the mirror host
+    (archives.nseindia.com serves the same files as nsearchives), so one
+    host refusing this egress IP does not by itself fail the safety gate.
+    Returns (texts, hosts_used); raises the last error if any file loads
+    from neither host.
+    """
+    primary = cfg.get('nse_archive_host'); mirror = cfg.get('nse_archive_mirror_host')
+    texts, hosts = [], []
+    for url in archives:
+        candidates = [url]
+        if primary and mirror and primary in url:
+            candidates.append(url.replace(primary, mirror, 1))
+        last = None
+        for candidate in candidates:
+            try:
+                texts.append(fetch(candidate, as_json=False))
+                hosts.append(candidate.split('/')[2])
+                break
+            except Exception as ex:
+                last = ex
+        else:
+            raise last
+    return texts, hosts
+
+
+def _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isins, report):
+    """ASM/GSM first, before corporate actions can burn the session cap.
+
+    Layered, all fail-closed: session API -> curl --http2 API -> archive
+    CSVs (primary host, then mirror). On 28 Dec 2026 corporate actions
+    burned 6 of 10 sessions, ASM got 4 API attempts and GSM none, and
+    the archive fallback then 403'd too; the safety gate must get first
+    use of the bounded session budget. Corporate actions keep their own
+    http2 + PR-archive fallbacks afterwards.
+    """
+    flags = {}
+    for name, url, label in (('asm', cfg['nse_asm_url'], 'ASM'), ('gsm', cfg['nse_gsm_url'], 'GSM')):
+        try:
+            via = 'api'; fallback = {}
+            try:
+                payload = fetch(url)
+                if not _surveillance_payload_ok(payload):
+                    raise RuntimeError(name + '_unexpected_payload')
+            except Exception as api_error:
+                fallback['api_error'] = e.au.safe_error(api_error)
+                getter = surveillance_http2_fetch
+                if getter is None and fetcher is not None:
+                    getter = lambda u, _cfg=cfg: http2_json(_cfg, u)
+                payload = None
+                if getter is not None:
+                    try:
+                        candidate = getter(url)
+                        if not _surveillance_payload_ok(candidate):
+                            raise RuntimeError(name + '_unexpected_payload')
+                        payload = candidate; via = 'http2'
+                    except Exception as http2_ex:
+                        fallback['http2_error'] = e.au.safe_error(http2_ex)
+                if payload is None:
+                    archives = cfg.get('nse_' + name + '_archive_urls') or []
+                    if not archives:
+                        raise
+                    parser = gsm_from_archive if name == 'gsm' else asm_from_archive
+                    texts, hosts = _archive_texts(fetch, cfg, archives)
+                    payload = parser(texts); via = 'archive_csv'
+                    fallback['archive_files'] = len(archives)
+                    fallback['archive_hosts'] = hosts
+                report.setdefault('fallbacks', {})[name] = fallback
+            found = surveillance_rows(payload, symbols, isins, label)
+            for sym, lab in found.items():
+                flags.setdefault(sym, {})['surveillance'] = 'GSM' if 'GSM' in (lab, flags.get(sym, {}).get('surveillance')) else lab
+            report['sources'][name] = {'status': 'ok', 'via': via, 'source': {'api': 'NSE_' + label + '_REPORT', 'http2': 'NSE_' + label + '_HTTP2', 'archive_csv': 'NSE_' + label + '_ARCHIVE'}[via], 'rows_received': _payload_rows(payload), 'universe_symbols_flagged': len(found), 'flagged_symbols': sorted(found)}
+        except Exception as ex:
+            report['sources'][name] = {'status': 'unavailable', 'error': e.au.safe_error(ex)}
+    return flags
+
+
+def _refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, pr_fetch=None, surveillance_http2_fetch=None):
     cfg = e.CFG['reference_feeds']
     fetcher = None
     if fetch is None:
@@ -533,6 +629,7 @@ def _refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, pr_f
     report = {'trade_day': day, 'dry_run': bool(dry_run), 'sources': {}}
     write = (lambda statements: None) if dry_run else db.batch
     rows = []
+    flags = _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isins, report)
     try:
         via = 'api'
         ca_source = SOURCE_CA
@@ -575,28 +672,6 @@ def _refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, pr_f
     except Exception as ex:
         rows = []
         report['sources']['corporate_actions'] = {'status': 'unavailable', 'error': e.au.safe_error(ex)}
-    flags = {}
-    for name, url, label in (('asm', cfg['nse_asm_url'], 'ASM'), ('gsm', cfg['nse_gsm_url'], 'GSM')):
-        try:
-            via = 'api'
-            try:
-                payload = fetch(url)
-                if not isinstance(payload, (dict, list)) or (isinstance(payload, dict) and not any(isinstance(g, dict) and 'data' in g for g in payload.values())):
-                    raise RuntimeError(name + '_unexpected_payload')
-            except Exception as api_error:
-                archives = cfg.get('nse_' + name + '_archive_urls') or []
-                if not archives:
-                    raise
-                # Every listed archive file must load; a partial list would silently under-block.
-                parser = gsm_from_archive if name == 'gsm' else asm_from_archive
-                payload = parser([fetch(u, as_json=False) for u in archives]); via = 'archive_csv'
-                report.setdefault('fallbacks', {})[name] = {'api_error': e.au.safe_error(api_error), 'archive_files': len(archives)}
-            found = surveillance_rows(payload, symbols, isins, label)
-            for sym, lab in found.items():
-                flags.setdefault(sym, {})['surveillance'] = 'GSM' if 'GSM' in (lab, flags.get(sym, {}).get('surveillance')) else lab
-            report['sources'][name] = {'status': 'ok', 'via': via, 'source': {'api': 'NSE_' + label + '_REPORT', 'archive_csv': 'NSE_' + label + '_ARCHIVE'}[via], 'rows_received': _payload_rows(payload), 'universe_symbols_flagged': len(found), 'flagged_symbols': sorted(found)}
-        except Exception as ex:
-            report['sources'][name] = {'status': 'unavailable', 'error': e.au.safe_error(ex)}
     try:
         moved = series_from_master(fetch(cfg['fyers_symbol_master_url'], as_json=False), symbols, isins)
         for sym, series in moved.items():
