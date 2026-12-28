@@ -200,7 +200,7 @@
       40,
       150
     ],
-    "vercel_surveillance_url": "",
+    "vercel_surveillance_url": "https://tradingdashboard-rust.vercel.app/api/nse-surveillance",
     "vercel_surveillance_mode": "shadow",
     "vercel_shadow_compare_when_nse_ok": true,
     "vercel_surveillance_secret_env": "NSE_SURVEILLANCE_SECRET"
