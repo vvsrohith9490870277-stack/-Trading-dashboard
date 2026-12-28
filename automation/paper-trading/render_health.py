@@ -632,7 +632,8 @@ def build_snapshot(mode, namespace, active_runner, lease_held, lease, worker,
                    last_job_peak_rss_mb=None, job_rss_cap_mb=None,
                    quote_probe=None, store_reads_total=None,
                    store_rows_read=None, support_monitor=None, support_agent=None,
-                   fyers_auth=None, schedule=None, self_keepalive=None):
+                   fyers_auth=None, schedule=None, self_keepalive=None,
+                   surveillance_test=None):
     """Build the /health payload (brief 01 Task 6.3).
 
     The first nine arguments are the original snapshot inputs and keep
@@ -798,6 +799,7 @@ def build_snapshot(mode, namespace, active_runner, lease_held, lease, worker,
         'self_keepalive': self_keepalive if self_keepalive is not None
                           else {'enabled': False, 'last_ok_at': None,
                                 'last_error': None},
+        'surveillance_test': surveillance_test,
     }
     if mode == 'trial':
         if trial_budget is None:

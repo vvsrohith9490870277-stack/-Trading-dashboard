@@ -527,6 +527,9 @@ class Supervisor:
         self.support_agent_state = sar.default_state(
             enabled=sar.agent_enabled())
         self.self_keepalive_state = rk.default_status()
+        self.surveillance_test_state = None
+        if os.environ.get('RENDER') == 'true' and mode == 'live':
+            threading.Thread(target=self._surveillance_shadow_test, daemon=True).start()
         # Fyers token auto-refresh: one manager per supervisor
         # process. Successful logins are persisted to the encrypted
         # token store so a later process can reuse a same-day token;
@@ -535,6 +538,13 @@ class Supervisor:
             env=dict(os.environ), mode=self.mode,
             stored_refresh_token=self._stored_refresh_token,
             token_store=self._open_token_store())
+
+    def _surveillance_shadow_test(self):
+        try:
+            import reference_feeds as rf
+            self.surveillance_test_state = rf.shadow_test()
+        except Exception as ex:
+            self.surveillance_test_state = {'error': type(ex).__name__}
 
     # -- worker ---------------------------------------------------------
     def _worker_cmd(self):
@@ -1841,7 +1851,8 @@ class Supervisor:
             box_conflict_check=(
                 fields.get('box_conflict_check')
                 if self.mode == 'trial' else None),
-            self_keepalive=getattr(self, 'self_keepalive_state', None))
+            self_keepalive=getattr(self, 'self_keepalive_state', None),
+            surveillance_test=getattr(self, 'surveillance_test_state', None))
 
     def shutdown(self):
         self.stopping = True

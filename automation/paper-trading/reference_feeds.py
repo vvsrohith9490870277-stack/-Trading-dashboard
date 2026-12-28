@@ -718,7 +718,7 @@ def _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isi
             report['fyers_shadow'] = {'mode': cfg.get('fyers_asm_gsm_mode') or 'shadow', 'error': e.au.safe_error(ex)}
     unavailable = [n for n in ('asm', 'gsm') if report['sources'][n]['status'] != 'ok']
     vurl = cfg.get('vercel_surveillance_url')
-    if unavailable and vurl and (vercel_fetch is not None or fetcher is not None):
+    if (unavailable or cfg.get('vercel_shadow_compare_when_nse_ok')) and vurl and (vercel_fetch is not None or fetcher is not None):
         try:
             if vercel_fetch is not None:
                 payload = vercel_fetch(vurl)
@@ -825,4 +825,16 @@ def _refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, pr_f
     if fetcher is not None:
         report['fetch'] = {'requests': fetcher.attempts, 'sessions': fetcher.sessions}
     e.log('reference_feeds_dry_run' if dry_run else 'reference_feeds', **report)
+    return report
+
+
+def shadow_test():
+    """Startup proof: official + Fyers + Vercel shadow, no DB write."""
+    import engine as e
+    cfg = e.CFG['reference_feeds']
+    report = {'trade_day': str(e.now().date()), 'dry_run': True, 'sources': {}}
+    fetcher = NseFetcher(cfg)
+    _surveillance(e, cfg, fetcher, fetcher, None, e.universe(), e.ISINS,
+                  report, trade_day=report['trade_day'])
+    report['fetch'] = {'requests': fetcher.attempts, 'sessions': fetcher.sessions}
     return report
