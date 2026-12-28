@@ -21,6 +21,8 @@ SOURCE_CA_PR_ARCHIVE = 'NSE_PR_BC_ARCHIVE'
 SOURCE_ASM = 'NSE_ASM_REPORT'
 SOURCE_GSM = 'NSE_GSM_REPORT'
 SOURCE_MASTER = 'FYERS_SYMBOL_MASTER'
+SOURCE_FYERS_ASM_GSM = 'FYERS_ASM_GSM_JSON'
+SOURCE_VERCEL_NSE = 'VERCEL_NSE_ARCHIVE'
 MANUAL_WORDS = (('RIGHTS', r'\brights?\b'), ('DEMERGER', r'\bde-?merger\b'), ('MERGER', r'\bmerger\b|\bamalgamation\b|scheme of arrangement'))
 _RS = r'(?:rs\.?|re\.?|inr|₹)\s*([0-9]+(?:\.[0-9]+)?)'
 
@@ -516,7 +518,7 @@ def impact(e, db, day, ca_rows, flags):
     }
 
 
-def refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, feeds_lock=None, pr_fetch=None, surveillance_http2_fetch=None):
+def refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, feeds_lock=None, pr_fetch=None, surveillance_http2_fetch=None, fyers_fetch=None, vercel_fetch=None):
     """Fetch every source, write what parsed, and report errors per source. Paper data only."""
     lock_path = Path(feeds_lock) if feeds_lock is not None else (e.ROOT / 'reference_feeds.lock')
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -527,7 +529,7 @@ def refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, feeds
         lock_fh.close()
         return {'trade_day': str(trade_day), 'dry_run': bool(dry_run), 'sources': {}, 'status': 'unavailable', 'error': 'reference_feeds_busy'}
     try:
-        return _refresh(e, db, trade_day, fetch=fetch, dry_run=dry_run, http2_fetch=http2_fetch, pr_fetch=pr_fetch, surveillance_http2_fetch=surveillance_http2_fetch)
+        return _refresh(e, db, trade_day, fetch=fetch, dry_run=dry_run, http2_fetch=http2_fetch, pr_fetch=pr_fetch, surveillance_http2_fetch=surveillance_http2_fetch, fyers_fetch=fyers_fetch, vercel_fetch=vercel_fetch)
     finally:
         try:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
@@ -568,7 +570,82 @@ def _archive_texts(fetch, cfg, archives):
     return texts, hosts
 
 
-def _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isins, report):
+
+def _previous_session(e, trade_day):
+    d = date.fromisoformat(str(trade_day)) - timedelta(days=1)
+    for _ in range(370):
+        sess = e.session(d)
+        if sess is None:
+            raise RuntimeError('calendar_unverified_previous_session')
+        if sess:
+            return d
+        d -= timedelta(days=1)
+    raise RuntimeError('no_previous_session')
+
+
+def fyers_surveillance(payload, symbols, isins, cfg, trade_day, e):
+    """Validate Fyers JSON master asmGsmVal; only LTASM/STASM/GSM tokens block.
+
+    Freshness uses the dominant lastUpdate among equity rows and must be
+    >= previous trading session (file rolls evening/next morning).
+    Every universe symbol must be present (ticker or ISIN), counts must
+    be sane; partial/stale/unexpected payloads raise (fail-closed).
+    """
+    if not isinstance(payload, dict) or not payload:
+        raise RuntimeError('fyers_asm_gsm_unexpected_payload')
+    by_ticker = {s.rsplit('-', 1)[0]: s for s in symbols}
+    by_isin = {v: k for k, v in (isins or {}).items() if v}
+    present, flagged = set(), {'asm': set(), 'gsm': set()}
+    counts = {'asm': 0, 'gsm': 0}; dates = {}
+    for row in payload.values():
+        if not isinstance(row, dict):
+            continue
+        ticker = str(row.get('symTicker') or '')
+        ex = str(row.get('exSymbol') or '').strip().upper()
+        series = str(row.get('exSeries') or '').strip().upper()
+        if series not in ('EQ', 'BE', 'BZ') and not ticker.startswith('NSE:'):
+            continue
+        sym = by_ticker.get(ex) or by_isin.get(str(row.get('isin') or ''))
+        if sym:
+            present.add(sym)
+        upd = nse_day(row.get('lastUpdate'))
+        if upd:
+            dates[upd] = dates.get(upd, 0) + 1
+        tokens = set(re.findall(r'\b(LTASM|STASM|GSM)\b', str(row.get('asmGsmVal') or '').upper()))
+        for tok in tokens:
+            key = 'gsm' if tok == 'GSM' else 'asm'
+            counts[key] += 1
+            if sym:
+                flagged[key].add(sym)
+    missing = sorted(set(symbols) - present)
+    if missing:
+        raise RuntimeError('fyers_asm_gsm_universe_missing_' + str(len(missing)))
+    if not dates:
+        raise RuntimeError('fyers_asm_gsm_no_last_update')
+    dominant = max(dates, key=lambda d: dates[d])
+    prev = _previous_session(e, trade_day).isoformat()
+    if dominant < prev or dominant > str(trade_day):
+        raise RuntimeError('fyers_asm_gsm_stale_' + dominant)
+    for key in ('asm', 'gsm'):
+        lo, hi = (cfg.get('fyers_' + key + '_count_range') or [1, 100000])
+        if not int(lo) <= counts[key] <= int(hi):
+            raise RuntimeError('fyers_' + key + '_count_insane_' + str(counts[key]))
+    return {'flagged': {k: sorted(v) for k, v in flagged.items()}, 'counts': counts,
+            'last_update': dominant, 'previous_session': prev, 'rows_received': len(payload)}
+
+
+def _shadow_compare(report, name, shadow_flagged):
+    src = report['sources'].get(name) or {}
+    official = set(src.get('flagged_symbols') or []) if src.get('status') == 'ok' else None
+    shadow = set(shadow_flagged)
+    return {'shadow_flagged': sorted(shadow),
+            'official_flagged': sorted(official) if official is not None else None,
+            'only_shadow': sorted(shadow - official) if official is not None else None,
+            'only_official': sorted(official - shadow) if official is not None else None,
+            'exact_match': (shadow == official) if official is not None else None}
+
+
+def _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isins, report, trade_day=None, fyers_fetch=None, vercel_fetch=None):
     """ASM/GSM first, before corporate actions can burn the session cap.
 
     Layered, all fail-closed: session API -> curl --http2 API -> archive
@@ -616,10 +693,68 @@ def _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isi
             report['sources'][name] = {'status': 'ok', 'via': via, 'source': {'api': 'NSE_' + label + '_REPORT', 'http2': 'NSE_' + label + '_HTTP2', 'archive_csv': 'NSE_' + label + '_ARCHIVE'}[via], 'rows_received': _payload_rows(payload), 'universe_symbols_flagged': len(found), 'flagged_symbols': sorted(found)}
         except Exception as ex:
             report['sources'][name] = {'status': 'unavailable', 'error': e.au.safe_error(ex)}
+    # Layer 4 Fyers JSON, layer 5 Vercel egress. Both default shadow:
+    # validated + compared/logged, but cannot clear entries (source
+    # stays unavailable) until proof criteria are met and config mode
+    # is deliberately flipped to 'live' in a later reviewed deploy.
+    unavailable = [n for n in ('asm', 'gsm') if report['sources'][n]['status'] != 'ok']
+    getter = fyers_fetch or (fetch if fetcher is not None else None)
+    if getter is not None and (unavailable or cfg.get('fyers_shadow_compare_when_nse_ok')):
+        try:
+            result = fyers_surveillance(getter(cfg['fyers_symbol_master_json_url']), symbols, isins, cfg, trade_day, e)
+            mode = cfg.get('fyers_asm_gsm_mode') or 'shadow'
+            report['fyers_shadow'] = {'mode': mode, 'counts': result['counts'], 'last_update': result['last_update'],
+                'previous_session': result['previous_session'], 'rows_received': result['rows_received'],
+                **{n: _shadow_compare(report, n, result['flagged'][n]) for n in ('asm', 'gsm')}}
+            if mode == 'live':
+                for name in unavailable:
+                    label = name.upper()
+                    for sym in result['flagged'][name]:
+                        flags.setdefault(sym, {})['surveillance'] = 'GSM' if 'GSM' in (label, flags.get(sym, {}).get('surveillance')) else label
+                    report['sources'][name] = {'status': 'ok', 'via': 'fyers_json', 'source': SOURCE_FYERS_ASM_GSM,
+                        'rows_received': result['rows_received'], 'universe_symbols_flagged': len(result['flagged'][name]),
+                        'flagged_symbols': result['flagged'][name], 'last_update': result['last_update']}
+        except Exception as ex:
+            report['fyers_shadow'] = {'mode': cfg.get('fyers_asm_gsm_mode') or 'shadow', 'error': e.au.safe_error(ex)}
+    unavailable = [n for n in ('asm', 'gsm') if report['sources'][n]['status'] != 'ok']
+    vurl = cfg.get('vercel_surveillance_url')
+    if unavailable and vurl and (vercel_fetch is not None or fetcher is not None):
+        try:
+            if vercel_fetch is not None:
+                payload = vercel_fetch(vurl)
+            else:
+                secret = os.environ.get(cfg.get('vercel_surveillance_secret_env') or 'NSE_SURVEILLANCE_SECRET') or ''
+                if not secret:
+                    raise RuntimeError('vercel_surveillance_secret_unset')
+                r = requests.get(vurl, headers={'x-nse-surveillance-secret': secret}, timeout=cfg['timeout_seconds'])
+                if r.status_code != 200:
+                    raise RuntimeError('http_' + str(r.status_code))
+                payload = r.json()
+            mode = cfg.get('vercel_surveillance_mode') or 'shadow'
+            flagged = {}
+            for name in ('asm', 'gsm'):
+                rows = payload.get(name) if isinstance(payload, dict) else None
+                if not isinstance(rows, list):
+                    raise RuntimeError('vercel_surveillance_unexpected_payload')
+                lo, hi = cfg.get('fyers_' + name + '_count_range') or [1, 100000]
+                if not int(lo) <= len(rows) <= int(hi):
+                    raise RuntimeError('vercel_' + name + '_count_insane_' + str(len(rows)))
+                flagged[name] = sorted(surveillance_rows(rows, symbols, isins, name.upper()))
+            report['vercel_shadow'] = {'mode': mode, 'fetched_at': payload.get('fetched_at'),
+                'files': payload.get('files'), **{n: _shadow_compare(report, n, flagged[n]) for n in ('asm', 'gsm')}}
+            if mode == 'live':
+                for name in unavailable:
+                    label = name.upper()
+                    for sym in flagged[name]:
+                        flags.setdefault(sym, {})['surveillance'] = 'GSM' if 'GSM' in (label, flags.get(sym, {}).get('surveillance')) else label
+                    report['sources'][name] = {'status': 'ok', 'via': 'vercel_egress', 'source': SOURCE_VERCEL_NSE,
+                        'rows_received': len(payload[name]), 'universe_symbols_flagged': len(flagged[name]), 'flagged_symbols': flagged[name]}
+        except Exception as ex:
+            report['vercel_shadow'] = {'mode': cfg.get('vercel_surveillance_mode') or 'shadow', 'error': e.au.safe_error(ex)}
     return flags
 
 
-def _refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, pr_fetch=None, surveillance_http2_fetch=None):
+def _refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, pr_fetch=None, surveillance_http2_fetch=None, fyers_fetch=None, vercel_fetch=None):
     cfg = e.CFG['reference_feeds']
     fetcher = None
     if fetch is None:
@@ -629,7 +764,7 @@ def _refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, pr_f
     report = {'trade_day': day, 'dry_run': bool(dry_run), 'sources': {}}
     write = (lambda statements: None) if dry_run else db.batch
     rows = []
-    flags = _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isins, report)
+    flags = _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isins, report, trade_day=day, fyers_fetch=fyers_fetch, vercel_fetch=vercel_fetch)
     try:
         via = 'api'
         ca_source = SOURCE_CA

@@ -251,3 +251,36 @@ class RefreshTests(base.ReferenceFeedTests):
   self.assertEqual(len(kept),1);self.assertEqual(kept[0]['source'],'RETAINED');self.assertEqual(kept[0]['cash_paise'],500)
 
 if __name__=='__main__':unittest.main()
+
+class FyersVercelShadowTests(base.ReferenceFeedTests):
+ def payload(self,updated='2026-11-08',asm_extra=100,gsm_extra=50,drop=None):
+  out={}
+  for sym in e.universe():
+   if sym==drop:continue
+   base=sym.rsplit('-',1)[0]
+   out['NSE:'+sym]={'symTicker':'NSE:'+sym,'exSymbol':base,'exSeries':'EQ','isin':e.ISINS.get(sym),'lastUpdate':updated,'asmGsmVal':'LTASM - I' if sym=='INFY-EQ' else ('ESM - I & PE caution' if sym=='TCS-EQ' else '')}
+  for i in range(asm_extra):out[f'NSE:DUMMYA{i}-EQ']={'symTicker':f'NSE:DUMMYA{i}-EQ','exSymbol':f'DUMMYA{i}','exSeries':'EQ','isin':'X','lastUpdate':updated,'asmGsmVal':'STASM - II'}
+  for i in range(gsm_extra):out[f'NSE:DUMMYG{i}-EQ']={'symTicker':f'NSE:DUMMYG{i}-EQ','exSymbol':f'DUMMYG{i}','exSeries':'EQ','isin':'X','lastUpdate':updated,'asmGsmVal':'GSM - I'}
+  return out
+ def test_fyers_parse_tokens_freshness_counts(self):
+  r=rf.fyers_surveillance(self.payload(),e.universe(),e.ISINS,CFG,'2026-11-09',e)
+  self.assertEqual(r['flagged']['asm'],['INFY-EQ']);self.assertEqual(r['counts'],{'asm':101,'gsm':50})
+  with self.assertRaisesRegex(RuntimeError,'stale'):rf.fyers_surveillance(self.payload('2026-11-06'),e.universe(),e.ISINS,CFG,'2026-11-09',e)
+  with self.assertRaisesRegex(RuntimeError,'universe_missing'):rf.fyers_surveillance(self.payload(drop='INFY-EQ'),e.universe(),e.ISINS,CFG,'2026-11-09',e)
+  with self.assertRaisesRegex(RuntimeError,'count_insane'):rf.fyers_surveillance(self.payload(asm_extra=0),e.universe(),e.ISINS,CFG,'2026-11-09',e)
+ def test_fyers_shadow_cannot_clear_entries(self):
+  fetch=RefreshTests.fetch_with(self,asm_api_ok=True,gsm_api_ok=False,gsm_archive_ok=False)
+  r=rf.refresh(e,self.db,'2026-11-09',fetch=fetch,fyers_fetch=lambda u:self.payload())
+  self.assertEqual(r['sources']['gsm']['status'],'unavailable')
+  self.assertEqual(r['fyers_shadow']['mode'],'shadow');self.assertTrue(r['fyers_shadow']['asm']['exact_match'])
+ def test_fyers_live_mode_only_when_configured(self):
+  fetch=RefreshTests.fetch_with(self,asm_api_ok=True,gsm_api_ok=False,gsm_archive_ok=False)
+  with patch.dict(CFG,{'fyers_asm_gsm_mode':'live'}):
+   r=rf.refresh(e,self.db,'2026-11-09',fetch=fetch,fyers_fetch=lambda u:self.payload())
+  self.assertEqual(r['sources']['gsm']['via'],'fyers_json')
+ def test_vercel_shadow_cannot_clear_entries(self):
+  fetch=RefreshTests.fetch_with(self,asm_api_ok=True,gsm_api_ok=False,gsm_archive_ok=False)
+  payload={'asm':[{'symbol':'INFY'}]+[{'symbol':f'DA{i}'} for i in range(99)],'gsm':[{'symbol':f'DG{i}'} for i in range(50)],'fetched_at':'2026-11-09T08:15:00Z','files':[]}
+  with patch.dict(CFG,{'vercel_surveillance_url':'https://example.invalid/api/nse-surveillance'}):
+   r=rf.refresh(e,self.db,'2026-11-09',fetch=fetch,fyers_fetch=lambda u:(_ for _ in ()).throw(RuntimeError('http_403')),vercel_fetch=lambda u:payload)
+  self.assertEqual(r['sources']['gsm']['status'],'unavailable');self.assertEqual(r['vercel_shadow']['mode'],'shadow')
