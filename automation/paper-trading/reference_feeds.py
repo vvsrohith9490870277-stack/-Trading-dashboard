@@ -10,10 +10,11 @@ No classification threshold is invented: dividends described as special/extraord
 manual review because the freeze plan never defines "extraordinary".
 """
 import csv, io, json, os, re, shutil, subprocess, tempfile, time, fcntl
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 import requests
+import symbol_series as d12
 
 SOURCE_CA = 'NSE_CORPORATE_ACTIONS_API'
 SOURCE_CA_HTTP2 = 'NSE_CORPORATE_ACTIONS_HTTP2'
@@ -23,6 +24,11 @@ SOURCE_GSM = 'NSE_GSM_REPORT'
 SOURCE_MASTER = 'FYERS_SYMBOL_MASTER'
 SOURCE_FYERS_ASM_GSM = 'FYERS_ASM_GSM_JSON'
 SOURCE_VERCEL_NSE = 'VERCEL_NSE_ARCHIVE'
+SOURCE_EVENING_SNAPSHOT = 'NSE_SURVEILLANCE_EVENING_SNAPSHOT'
+SURVEILLANCE_NEXT_SESSION_KEY = 'surveillance_next_session:'
+VERCEL_REQUIRED_FILES = ('Long_Term_ASM.csv', 'Short_Term_ASM.csv', 'GSM.csv')
+_AKAMAI_REF_RE = re.compile(r'Reference\s*#([0-9a-fA-F.]+)', re.IGNORECASE)
+_COOKIE_ATTRS = frozenset(('expires', 'max-age', 'domain', 'path', 'samesite', 'priority', 'secure', 'httponly', 'partitioned'))
 MANUAL_WORDS = (('RIGHTS', r'\brights?\b'), ('DEMERGER', r'\bde-?merger\b'), ('MERGER', r'\bmerger\b|\bamalgamation\b|scheme of arrangement'))
 _RS = r'(?:rs\.?|re\.?|inr|₹)\s*([0-9]+(?:\.[0-9]+)?)'
 
@@ -281,6 +287,134 @@ def _get(url, timeout, agent, as_json=True):
     return r.json() if as_json else r.text
 
 
+
+def _lower_headers(headers):
+    if not headers:
+        return {}
+    if isinstance(headers, dict):
+        return {str(k).lower(): str(v) for k, v in headers.items()}
+    try:
+        return {str(k).lower(): str(v) for k, v in headers.items()}
+    except Exception:
+        return {}
+
+
+def _cookie_names_from_set_cookie(raw_values):
+    names = set()
+    for val in raw_values:
+        if not val:
+            continue
+        for chunk in re.split(r'\r?\n|,(?=\s*[A-Za-z0-9_.-]+=)', str(val)):
+            first = chunk.split(';', 1)[0].strip()
+            if '=' in first:
+                name = first.split('=', 1)[0].strip()
+                if name and name.lower() not in _COOKIE_ATTRS:
+                    names.add(name[:64])
+    return sorted(names)
+
+
+def _cookie_names_from_session(session):
+    if session is None:
+        return []
+    jar = getattr(session, 'cookies', None)
+    if jar is None:
+        return []
+    try:
+        return sorted({str(k)[:64] for k in jar.keys() if k})
+    except Exception:
+        return []
+
+
+def _cookie_names_from_jar(jar_path):
+    names = set()
+    try:
+        for line in Path(jar_path).read_text(errors='replace').splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith('#') and not s.startswith('#HttpOnly_'):
+                continue
+            parts = line.split('\t')
+            if len(parts) >= 7:
+                name = parts[5].strip()
+                if name:
+                    names.add(name[:64])
+    except Exception:
+        pass
+    return sorted(names)
+
+
+def _akamai_ref(body):
+    if body is None:
+        return None
+    text = body.decode('utf-8', errors='replace') if isinstance(body, bytes) else str(body)
+    m = _AKAMAI_REF_RE.search(text[:4096])
+    return m.group(1)[:64] if m else None
+
+
+def _is_akamai_403(status, headers=None, body=None):
+    if int(status) != 403:
+        return False
+    hdrs = _lower_headers(headers)
+    if 'akamai' in (hdrs.get('server') or '').lower() or 'akamai-grn' in hdrs:
+        return True
+    if body is not None:
+        text = body.decode('utf-8', errors='replace') if isinstance(body, bytes) else str(body)
+        low = text[:4096].lower()
+        if 'reference #' in low or 'edgesuite' in low or 'access denied' in low:
+            return True
+    return False
+
+
+def _http_error_diag(status, headers=None, body=None, cookie_names=None, stage=None, host=None, set_cookie_values=None):
+    """Safe 403/HTTP diagnostics: status, Server, Akamai-GRN presence, cookie NAMES only, Akamai Reference #.
+    Never includes cookie values or full response bodies.
+    """
+    hdrs = _lower_headers(headers)
+    sc_vals = list(set_cookie_values or [])
+    if 'set-cookie' in hdrs and hdrs['set-cookie'] not in sc_vals:
+        sc_vals.append(hdrs['set-cookie'])
+    names = set(_cookie_names_from_set_cookie(sc_vals))
+    for n in (cookie_names or ()):
+        if n:
+            names.add(str(n)[:64])
+    out = {
+        'status': int(status),
+        'server': (hdrs.get('server') or '')[:80] or None,
+        'akamai_grn': 'akamai-grn' in hdrs,
+        'cookie_names': sorted(names),
+        'akamai_ref': _akamai_ref(body),
+    }
+    if stage:
+        out['stage'] = stage
+    if host:
+        out['host'] = host
+    return out
+
+
+def _parse_curl_headers(hdr_path):
+    """Parse the final HTTP response header block written by curl -D."""
+    headers = {}
+    set_cookies = []
+    try:
+        raw = Path(hdr_path).read_text(errors='replace')
+    except Exception:
+        return headers, set_cookies
+    blocks = [b for b in re.split(r'\r?\n\r?\n', raw) if b.strip()]
+    last_block = blocks[-1] if blocks else ''
+    for line in last_block.splitlines()[1:]:
+        if ':' not in line:
+            continue
+        k, v = line.split(':', 1)
+        kl = k.strip().lower()
+        vv = v.strip()
+        if kl == 'set-cookie':
+            set_cookies.append(vv)
+        else:
+            headers[kl] = vv
+    return headers, set_cookies
+
+
 class NseFetcher:
     """Browser-like, session-based reader for NSE's public pages.
 
@@ -297,6 +431,7 @@ class NseFetcher:
         self.cfg, self.session_factory, self.sleep = cfg, session_factory, sleep
         self.session = None; self.attempts = 0; self.sessions = 0
         self.warmup_status = None
+        self.diagnostics = []
 
     def _headers(self, url):
         h = dict(self.cfg['nse_headers']); h['User-Agent'] = self.cfg['user_agent']
@@ -332,6 +467,28 @@ class NseFetcher:
             # a good day). The data response decides refusal.
             r = self.session.get(self.cfg['nse_warmup_url'], headers=self._headers(self.cfg['nse_warmup_url']), timeout=self.cfg['timeout_seconds'])
             self.warmup_status = r.status_code
+            if r.status_code != 200:
+                self._record_diag('warmup', self.cfg['nse_warmup_url'], r)
+
+    def _record_diag(self, stage, url, resp):
+        body = None
+        try:
+            body = getattr(resp, 'text', None)
+        except Exception:
+            body = None
+        host = url.split('/')[2] if isinstance(url, str) and '://' in url else None
+        entry = _http_error_diag(
+            resp.status_code,
+            headers=getattr(resp, 'headers', None),
+            body=body,
+            cookie_names=_cookie_names_from_session(self.session),
+            stage=stage,
+            host=host,
+        )
+        self.diagnostics.append(entry)
+        if len(self.diagnostics) > 20:
+            self.diagnostics = self.diagnostics[-20:]
+        return body
 
     def _attempts_for(self, url):
         archive_hosts = [h for h in (self.cfg.get('nse_archive_host'), self.cfg.get('nse_archive_mirror_host')) if h]
@@ -373,7 +530,11 @@ class NseFetcher:
             except requests.RequestException as ex:
                 last = 'transport_' + type(ex).__name__; self.session = None; continue
             if r.status_code != 200:
+                body = self._record_diag('requests', url, r)
                 last = 'http_' + str(r.status_code)
+                if _is_akamai_403(r.status_code, getattr(r, 'headers', None), body):
+                    self.session = None
+                    raise RuntimeError(last)
                 if r.status_code in self.RETRY_STATUS:
                     self.session = None; continue
                 raise RuntimeError(last)
@@ -447,9 +608,9 @@ def _payload_rows(report):
     return len(report) if isinstance(report, list) else 0
 
 
-def http2_json(cfg, url, curl_get=None, cookie_dir=None):
+def http2_json(cfg, url, curl_get=None, cookie_dir=None, diag_out=None):
     """Same NSE URL as the requests API, but via curl --http2 and a cookie warmup (UDiFF pattern)."""
-    body = curl_get(cfg, url) if curl_get is not None else _curl_http2(cfg, url, cookie_dir)
+    body = curl_get(cfg, url) if curl_get is not None else _curl_http2(cfg, url, cookie_dir, diag_out=diag_out)
     text = body.decode('utf-8-sig', errors='replace') if isinstance(body, bytes) else str(body)
     head = text.lstrip()[:200].lower()
     if not text.strip() or head.startswith('<') or '<html' in head:
@@ -460,7 +621,7 @@ def http2_json(cfg, url, curl_get=None, cookie_dir=None):
         raise RuntimeError('corporate_actions_unexpected_payload')
 
 
-def _curl_http2(cfg, url, cookie_dir=None):
+def _curl_http2(cfg, url, cookie_dir=None, diag_out=None):
     curl = shutil.which('curl')
     if not curl:
         raise RuntimeError('curl_not_found')
@@ -470,9 +631,9 @@ def _curl_http2(cfg, url, cookie_dir=None):
     work = Path(cookie_dir) if cookie_dir else Path(tempfile.mkdtemp(prefix='nse-ca-'))
     work.mkdir(parents=True, exist_ok=True)
     cookie = work / 'cookies.txt'
-    def run(target, dest, allow_non_200=False):
+    def run(target, dest, hdr_dest, stage, allow_non_200=False):
         cmd = [curl, '-sS', '-L', '--http2', '-A', ua, '-e', referer, '--max-time', timeout,
-               '-c', str(cookie), '-b', str(cookie), '-o', str(dest), '-w', '%{http_code}', target]
+               '-D', str(hdr_dest), '-c', str(cookie), '-b', str(cookie), '-o', str(dest), '-w', '%{http_code}', target]
         r = subprocess.run(cmd, capture_output=True, text=True)
         code = (r.stdout or '').strip()
         try:
@@ -481,14 +642,25 @@ def _curl_http2(cfg, url, cookie_dir=None):
             status = 0
         if r.returncode != 0 and status == 0:
             raise RuntimeError('curl_failed_' + str(r.returncode))
+        if diag_out is not None and status >= 400:
+            hdrs, sc_vals = _parse_curl_headers(hdr_dest)
+            body = dest.read_bytes()[:4096] if dest.exists() else b''
+            host = target.split('/')[2] if isinstance(target, str) and '://' in target else None
+            diag_out.append(_http_error_diag(
+                status, headers=hdrs, body=body,
+                cookie_names=_cookie_names_from_jar(cookie),
+                stage=stage, host=host, set_cookie_values=sc_vals,
+            ))
+            if len(diag_out) > 20:
+                del diag_out[:-20]
         if not allow_non_200 and (status >= 400 or status == 0):
             raise RuntimeError('http_' + str(status))
         return status
     warmup = cfg.get('nse_warmup_url') or 'https://www.nseindia.com/'
     try:
-        run(warmup, work / 'warmup.body', allow_non_200=True)  # homepage 403 may still set cookies
+        run(warmup, work / 'warmup.body', work / 'warmup.hdr', 'curl_warmup', allow_non_200=True)  # homepage 403 may still set cookies
         dest = work / 'payload.body'
-        run(url, dest)
+        run(url, dest, work / 'payload.hdr', 'curl_http2')
         return dest.read_bytes()
     finally:
         # leave no cookie material behind in the default temp dir
@@ -583,6 +755,147 @@ def _previous_session(e, trade_day):
     raise RuntimeError('no_previous_session')
 
 
+def _next_session(e, trade_day):
+    d = date.fromisoformat(str(trade_day)) + timedelta(days=1)
+    for _ in range(370):
+        sess = e.session(d)
+        if sess is None:
+            raise RuntimeError('calendar_unverified_next_session')
+        if sess:
+            return d
+        d += timedelta(days=1)
+    raise RuntimeError('no_next_session')
+
+
+def _parse_iso_aware(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith('Z'):
+        text = text[:-1] + '+00:00'
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else None
+
+
+def _validate_vercel_payload(payload, cfg, now_dt):
+    """Fail-closed validation for Vercel egress payload:
+    all 3 official CSV files present, fresh fetched_at within max age,
+    and ASM/GSM row counts within sane ranges.
+    """
+    if not isinstance(payload, dict):
+        raise RuntimeError('vercel_surveillance_unexpected_payload')
+    files = payload.get('files')
+    if not isinstance(files, list):
+        raise RuntimeError('vercel_surveillance_missing_files')
+    seen_files = {}
+    for item in files:
+        if isinstance(item, dict) and isinstance(item.get('name'), str):
+            rows_n = item.get('rows')
+            if isinstance(rows_n, bool) or not isinstance(rows_n, int) or rows_n < 0:
+                raise RuntimeError('vercel_surveillance_invalid_file_rows')
+            seen_files[item['name']] = rows_n
+    missing_files = [n for n in VERCEL_REQUIRED_FILES if n not in seen_files]
+    if missing_files:
+        raise RuntimeError('vercel_surveillance_missing_files_' + str(len(missing_files)))
+    fetched_raw = payload.get('fetched_at')
+    if not isinstance(fetched_raw, str) or not fetched_raw.strip():
+        raise RuntimeError('vercel_surveillance_missing_fetched_at')
+    fetched_dt = _parse_iso_aware(fetched_raw)
+    if fetched_dt is None:
+        raise RuntimeError('vercel_surveillance_invalid_fetched_at')
+    age_s = (now_dt.astimezone(timezone.utc) - fetched_dt.astimezone(timezone.utc)).total_seconds()
+    max_age = int(cfg.get('vercel_surveillance_max_age_seconds') or 600)
+    if age_s < -60 or age_s > max_age:
+        raise RuntimeError('vercel_surveillance_stale_' + str(int(age_s)) + 's')
+    for name in ('asm', 'gsm'):
+        rows = payload.get(name)
+        if not isinstance(rows, list):
+            raise RuntimeError('vercel_surveillance_unexpected_payload')
+        lo, hi = cfg.get('fyers_' + name + '_count_range') or [1, 100000]
+        if not int(lo) <= len(rows) <= int(hi):
+            raise RuntimeError('vercel_' + name + '_count_insane_' + str(len(rows)))
+    return round(age_s, 1)
+
+
+def save_evening_snapshot(e, db, report):
+    """After a full successful live surveillance fetch after 15:30 IST on a trading day,
+    write ONE paper_meta row surveillance_next_session:<next_trading_day>.
+    """
+    now_ist = e.now().astimezone(e.IST)
+    if not e.session(now_ist.date()):
+        return {'written': False, 'reason': 'not_a_trading_day'}
+    if now_ist.time() < dtime(15, 30):
+        return {'written': False, 'reason': 'before_1530_ist'}
+    sources = report.get('sources') or {}
+    for name in ('asm', 'gsm'):
+        src = sources.get(name) or {}
+        if src.get('status') != 'ok' or src.get('via') == 'evening_snapshot':
+            return {'written': False, 'reason': 'source_not_live_ok_' + name}
+    next_day = _next_session(e, now_ist.date()).isoformat()
+    key = SURVEILLANCE_NEXT_SESSION_KEY + next_day
+    snap = {
+        'valid_for_trade_day': next_day,
+        'captured_at': now_ist.isoformat(),
+        'captured_trade_day': now_ist.date().isoformat(),
+        'source': {n: sources[n].get('source') for n in ('asm', 'gsm')},
+        'via': {n: sources[n].get('via') for n in ('asm', 'gsm')},
+        'flagged': {n: sorted(sources[n].get('flagged_symbols') or []) for n in ('asm', 'gsm')},
+        'counts': {n: int(sources[n].get('rows_received') or 0) for n in ('asm', 'gsm')},
+    }
+    db.batch([(
+        'INSERT INTO paper_meta(namespace,key,value) VALUES(?,?,?) '
+        'ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value',
+        (e.NS, key, json.dumps(snap, sort_keys=True)),
+    )])
+    return {'written': True, 'key': key, 'valid_for_trade_day': next_day, 'captured_at': snap['captured_at']}
+
+
+def _load_evening_snapshot(e, db, cfg, trade_day):
+    """Strict fail-closed read of surveillance_next_session:<trade_day>."""
+    day_str = str(trade_day)
+    key = SURVEILLANCE_NEXT_SESSION_KEY + day_str
+    rows = db.query('SELECT value FROM paper_meta WHERE namespace=? AND key=?', (e.NS, key))
+    if not rows:
+        return None, 'snapshot_missing'
+    try:
+        snap = json.loads(rows[0]['value'])
+    except Exception:
+        return None, 'snapshot_invalid_json'
+    if not isinstance(snap, dict):
+        return None, 'snapshot_unexpected_format'
+    if snap.get('valid_for_trade_day') != day_str:
+        return None, 'snapshot_wrong_trade_day'
+    cap_dt = _parse_iso_aware(snap.get('captured_at'))
+    if cap_dt is None:
+        return None, 'snapshot_invalid_captured_at'
+    cap_ist = cap_dt.astimezone(e.IST)
+    prev = _previous_session(e, day_str)
+    if cap_ist.date() != prev:
+        return None, 'snapshot_not_previous_session'
+    if cap_ist.time() < dtime(15, 30):
+        return None, 'snapshot_captured_before_1530'
+    flagged = snap.get('flagged')
+    counts = snap.get('counts')
+    source = snap.get('source')
+    if not isinstance(flagged, dict) or not isinstance(counts, dict) or not isinstance(source, dict):
+        return None, 'snapshot_partial'
+    for name in ('asm', 'gsm'):
+        if not isinstance(flagged.get(name), list) or not all(isinstance(s, str) for s in flagged[name]):
+            return None, 'snapshot_partial_' + name
+        if not source.get(name):
+            return None, 'snapshot_missing_source_' + name
+        cnt = counts.get(name)
+        if isinstance(cnt, bool) or not isinstance(cnt, int):
+            return None, 'snapshot_invalid_count_' + name
+        lo, hi = cfg.get('fyers_' + name + '_count_range') or [1, 100000]
+        if not int(lo) <= cnt <= int(hi):
+            return None, 'snapshot_count_insane_' + name + '_' + str(cnt)
+    return snap, None
+
+
 def fyers_surveillance(payload, symbols, isins, cfg, trade_day, e):
     """Validate Fyers JSON master asmGsmVal; only LTASM/STASM/GSM tokens block.
 
@@ -617,7 +930,10 @@ def fyers_surveillance(payload, symbols, isins, cfg, trade_day, e):
             counts[key] += 1
             if sym:
                 flagged[key].add(sym)
-    missing = sorted(set(symbols) - present)
+    as_of = trade_day if trade_day is not None else e.now().date()
+    active_symbols = [s for s in symbols if not d12.is_excluded(s, as_of)[0]]
+    excluded_ignored = sorted(set(symbols) - set(active_symbols))
+    missing = sorted(set(active_symbols) - present)
     if missing:
         raise RuntimeError('fyers_asm_gsm_universe_missing_' + str(len(missing)))
     if not dates:
@@ -631,7 +947,8 @@ def fyers_surveillance(payload, symbols, isins, cfg, trade_day, e):
         if not int(lo) <= counts[key] <= int(hi):
             raise RuntimeError('fyers_' + key + '_count_insane_' + str(counts[key]))
     return {'flagged': {k: sorted(v) for k, v in flagged.items()}, 'counts': counts,
-            'last_update': dominant, 'previous_session': prev, 'rows_received': len(payload)}
+            'last_update': dominant, 'previous_session': prev, 'rows_received': len(payload),
+            'excluded_ignored': excluded_ignored}
 
 
 def _shadow_compare(report, name, shadow_flagged):
@@ -645,7 +962,7 @@ def _shadow_compare(report, name, shadow_flagged):
             'exact_match': (shadow == official) if official is not None else None}
 
 
-def _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isins, report, trade_day=None, fyers_fetch=None, vercel_fetch=None):
+def _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isins, report, trade_day=None, fyers_fetch=None, vercel_fetch=None, db=None):
     """ASM/GSM first, before corporate actions can burn the session cap.
 
     Layered, all fail-closed: session API -> curl --http2 API -> archive
@@ -667,7 +984,7 @@ def _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isi
                 fallback['api_error'] = e.au.safe_error(api_error)
                 getter = surveillance_http2_fetch
                 if getter is None and fetcher is not None:
-                    getter = lambda u, _cfg=cfg: http2_json(_cfg, u)
+                    getter = lambda u, _cfg=cfg, _d=fetcher.diagnostics: http2_json(_cfg, u, diag_out=_d)
                 payload = None
                 if getter is not None:
                     try:
@@ -731,26 +1048,43 @@ def _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isi
                     raise RuntimeError('http_' + str(r.status_code))
                 payload = r.json()
             mode = cfg.get('vercel_surveillance_mode') or 'shadow'
-            flagged = {}
-            for name in ('asm', 'gsm'):
-                rows = payload.get(name) if isinstance(payload, dict) else None
-                if not isinstance(rows, list):
-                    raise RuntimeError('vercel_surveillance_unexpected_payload')
-                lo, hi = cfg.get('fyers_' + name + '_count_range') or [1, 100000]
-                if not int(lo) <= len(rows) <= int(hi):
-                    raise RuntimeError('vercel_' + name + '_count_insane_' + str(len(rows)))
-                flagged[name] = sorted(surveillance_rows(rows, symbols, isins, name.upper()))
-            report['vercel_shadow'] = {'mode': mode, 'fetched_at': payload.get('fetched_at'),
-                'files': payload.get('files'), **{n: _shadow_compare(report, n, flagged[n]) for n in ('asm', 'gsm')}}
+            age_seconds = _validate_vercel_payload(payload, cfg, e.now())
+            flagged = {name: sorted(surveillance_rows(payload[name], symbols, isins, name.upper())) for name in ('asm', 'gsm')}
+            report['vercel_shadow'] = {'mode': mode, 'status': 'ok', 'fetched_at': payload.get('fetched_at'),
+                'age_seconds': age_seconds, 'files': payload.get('files'),
+                **{n: _shadow_compare(report, n, flagged[n]) for n in ('asm', 'gsm')}}
             if mode == 'live':
                 for name in unavailable:
                     label = name.upper()
                     for sym in flagged[name]:
                         flags.setdefault(sym, {})['surveillance'] = 'GSM' if 'GSM' in (label, flags.get(sym, {}).get('surveillance')) else label
                     report['sources'][name] = {'status': 'ok', 'via': 'vercel_egress', 'source': SOURCE_VERCEL_NSE,
-                        'rows_received': len(payload[name]), 'universe_symbols_flagged': len(flagged[name]), 'flagged_symbols': flagged[name]}
+                        'rows_received': len(payload[name]), 'universe_symbols_flagged': len(flagged[name]),
+                        'flagged_symbols': flagged[name], 'fetched_at': payload.get('fetched_at')}
         except Exception as ex:
-            report['vercel_shadow'] = {'mode': cfg.get('vercel_surveillance_mode') or 'shadow', 'error': e.au.safe_error(ex)}
+            report['vercel_shadow'] = {'mode': cfg.get('vercel_surveillance_mode') or 'shadow', 'status': 'error', 'error': e.au.safe_error(ex)}
+    # Layer 6: evening snapshot fallback (next trading session only, captured previous session >= 15:30 IST).
+    unavailable = [n for n in ('asm', 'gsm') if report['sources'][n]['status'] != 'ok']
+    if unavailable and cfg.get('evening_snapshot_fallback_enabled') and db is not None and trade_day:
+        snap, reason = _load_evening_snapshot(e, db, cfg, trade_day)
+        if snap is not None:
+            for name in unavailable:
+                label = name.upper()
+                snap_syms = sorted(snap['flagged'][name])
+                for sym in snap_syms:
+                    flags.setdefault(sym, {})['surveillance'] = 'GSM' if 'GSM' in (label, flags.get(sym, {}).get('surveillance')) else label
+                report['sources'][name] = {
+                    'status': 'ok', 'via': 'evening_snapshot', 'source': SOURCE_EVENING_SNAPSHOT,
+                    'rows_received': snap['counts'][name], 'universe_symbols_flagged': len(snap_syms),
+                    'flagged_symbols': snap_syms, 'captured_at': snap['captured_at'],
+                    'valid_for_trade_day': snap['valid_for_trade_day'],
+                }
+            report['evening_snapshot_fallback'] = {
+                'status': 'used', 'valid_for_trade_day': snap['valid_for_trade_day'],
+                'captured_at': snap['captured_at'],
+            }
+        else:
+            report['evening_snapshot_fallback'] = {'status': 'unavailable', 'reason': reason}
     return flags
 
 
@@ -764,7 +1098,11 @@ def _refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, pr_f
     report = {'trade_day': day, 'dry_run': bool(dry_run), 'sources': {}}
     write = (lambda statements: None) if dry_run else db.batch
     rows = []
-    flags = _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isins, report, trade_day=day, fyers_fetch=fyers_fetch, vercel_fetch=vercel_fetch)
+    flags = _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, symbols, isins, report, trade_day=day, fyers_fetch=fyers_fetch, vercel_fetch=vercel_fetch, db=db)
+    if not dry_run and cfg.get('evening_snapshot_fallback_enabled'):
+        snap_res = save_evening_snapshot(e, db, report)
+        if snap_res.get('written'):
+            report['evening_snapshot'] = snap_res
     try:
         via = 'api'
         ca_source = SOURCE_CA
@@ -824,17 +1162,85 @@ def _refresh(e, db, trade_day, fetch=None, dry_run=False, http2_fetch=None, pr_f
     report['impact'] = impact(e, db, day, rows, flags)
     if fetcher is not None:
         report['fetch'] = {'requests': fetcher.attempts, 'sessions': fetcher.sessions}
+        if fetcher.diagnostics:
+            report['fetch']['diagnostics'] = list(fetcher.diagnostics)
     e.log('reference_feeds_dry_run' if dry_run else 'reference_feeds', **report)
     return report
 
 
+def capture_evening_snapshot(e, db, fetch=None, dry_run=False, surveillance_http2_fetch=None, fyers_fetch=None, vercel_fetch=None, feeds_lock=None):
+    """Lightweight evening surveillance-only job: fetch ASM/GSM and save ONE
+    surveillance_next_session:<next_trading_day> row in paper_meta (after 15:30 IST).
+    """
+    lock_path = Path(feeds_lock) if feeds_lock is not None else (e.ROOT / 'reference_feeds.lock')
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = lock_path.open('a+')
+    try:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_fh.close()
+        return {'status': 'unavailable', 'error': 'reference_feeds_busy', 'dry_run': bool(dry_run)}
+    try:
+        cfg = e.CFG['reference_feeds']
+        fetcher = None
+        if fetch is None:
+            fetcher = fetch = NseFetcher(cfg)
+        day = str(e.now().astimezone(e.IST).date())
+        report = {'trade_day': day, 'dry_run': bool(dry_run), 'sources': {}}
+        _surveillance(e, cfg, fetch, fetcher, surveillance_http2_fetch, e.universe(), e.ISINS,
+                      report, trade_day=day, fyers_fetch=fyers_fetch, vercel_fetch=vercel_fetch, db=None)
+        if not dry_run and cfg.get('evening_snapshot_fallback_enabled'):
+            report['evening_snapshot'] = save_evening_snapshot(e, db, report)
+        else:
+            report['evening_snapshot'] = {'written': False, 'reason': 'dry_run' if dry_run else 'disabled'}
+        if fetcher is not None:
+            report['fetch'] = {'requests': fetcher.attempts, 'sessions': fetcher.sessions}
+            if fetcher.diagnostics:
+                report['fetch']['diagnostics'] = list(fetcher.diagnostics)
+        e.log('surveillance_snapshot_dry_run' if dry_run else 'surveillance_snapshot', **report)
+        return report
+    finally:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+        finally:
+            lock_fh.close()
+
+
 def shadow_test():
-    """Startup proof: official + Fyers + Vercel shadow, no DB write."""
+    """Startup proof: official + Fyers + Vercel mode & outcomes, no DB write."""
     import engine as e
     cfg = e.CFG['reference_feeds']
-    report = {'trade_day': str(e.now().date()), 'dry_run': True, 'sources': {}}
+    vercel_mode = cfg.get('vercel_surveillance_mode') or 'shadow'
+    report = {'trade_day': str(e.now().date()), 'dry_run': True, 'vercel_mode': vercel_mode, 'sources': {}}
     fetcher = NseFetcher(cfg)
     _surveillance(e, cfg, fetcher, fetcher, None, e.universe(), e.ISINS,
                   report, trade_day=report['trade_day'])
     report['fetch'] = {'requests': fetcher.attempts, 'sessions': fetcher.sessions}
+    if fetcher.diagnostics:
+        report['fetch']['diagnostics'] = list(fetcher.diagnostics)
+    vs = report.get('vercel_shadow') or {}
+    fs = report.get('fyers_shadow') or {}
+    report['outcomes'] = {
+        'asm': {
+            'status': (report['sources'].get('asm') or {}).get('status'),
+            'via': (report['sources'].get('asm') or {}).get('via'),
+            'flagged': (report['sources'].get('asm') or {}).get('universe_symbols_flagged'),
+        },
+        'gsm': {
+            'status': (report['sources'].get('gsm') or {}).get('status'),
+            'via': (report['sources'].get('gsm') or {}).get('via'),
+            'flagged': (report['sources'].get('gsm') or {}).get('universe_symbols_flagged'),
+        },
+        'vercel': {
+            'mode': vs.get('mode', vercel_mode),
+            'status': vs.get('status') or ('error' if vs.get('error') else 'skipped'),
+            'fetched_at': vs.get('fetched_at'),
+            'error': vs.get('error'),
+        },
+        'fyers': {
+            'mode': fs.get('mode', cfg.get('fyers_asm_gsm_mode') or 'shadow'),
+            'status': 'error' if fs.get('error') else ('ok' if fs else 'skipped'),
+            'error': fs.get('error'),
+        },
+    }
     return report

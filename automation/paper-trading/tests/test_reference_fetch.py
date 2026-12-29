@@ -280,7 +280,9 @@ class FyersVercelShadowTests(base.ReferenceFeedTests):
   self.assertEqual(r['sources']['gsm']['via'],'fyers_json')
  def test_vercel_shadow_cannot_clear_entries(self):
   fetch=RefreshTests.fetch_with(self,asm_api_ok=True,gsm_api_ok=False,gsm_archive_ok=False)
-  payload={'asm':[{'symbol':'INFY'}]+[{'symbol':f'DA{i}'} for i in range(99)],'gsm':[{'symbol':f'DG{i}'} for i in range(50)],'fetched_at':'2026-11-09T08:15:00Z','files':[]}
-  with patch.dict(CFG,{'vercel_surveillance_url':'https://example.invalid/api/nse-surveillance'}):
+  now_iso=e.now().isoformat()
+  files=[{'name':'Long_Term_ASM.csv','rows':70},{'name':'Short_Term_ASM.csv','rows':30},{'name':'GSM.csv','rows':50}]
+  payload={'asm':[{'symbol':'INFY'}]+[{'symbol':f'DA{i}'} for i in range(99)],'gsm':[{'symbol':f'DG{i}'} for i in range(50)],'fetched_at':now_iso,'files':files}
+  with patch.dict(CFG,{'vercel_surveillance_url':'https://example.invalid/api/nse-surveillance','vercel_surveillance_mode':'shadow'}):
    r=rf.refresh(e,self.db,'2026-11-09',fetch=fetch,fyers_fetch=lambda u:(_ for _ in ()).throw(RuntimeError('http_403')),vercel_fetch=lambda u:payload)
-  self.assertEqual(r['sources']['gsm']['status'],'unavailable');self.assertEqual(r['vercel_shadow']['mode'],'shadow')
+  self.assertEqual(r['sources']['gsm']['status'],'unavailable');self.assertEqual(r['vercel_shadow']['mode'],'shadow');self.assertTrue(r['vercel_shadow']['asm']['exact_match'])

@@ -180,8 +180,8 @@
     "nse_gsm_archive_urls": [
       "https://nsearchives.nseindia.com/invest/content/GSM.csv"
     ],
-    "max_attempts": 6,
-    "archive_max_attempts": 2,
+    "max_attempts": 2,
+    "archive_max_attempts": 1,
     "max_sessions_per_refresh": 10,
     "backoff_seconds": 2,
     "backoff_max_seconds": 15,
@@ -201,9 +201,11 @@
       150
     ],
     "vercel_surveillance_url": "https://tradingdashboard-rust.vercel.app/api/nse-surveillance",
-    "vercel_surveillance_mode": "shadow",
+    "vercel_surveillance_mode": "live",
     "vercel_shadow_compare_when_nse_ok": true,
-    "vercel_surveillance_secret_env": "NSE_SURVEILLANCE_SECRET"
+    "vercel_surveillance_secret_env": "NSE_SURVEILLANCE_SECRET",
+    "vercel_surveillance_max_age_seconds": 600,
+    "evening_snapshot_fallback_enabled": true
   },
   "runtime_deps": {
     "venv_path": "/workspace/sahil-fyers-turso/.venv",

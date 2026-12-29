@@ -19,6 +19,8 @@ describe('nse surveillance egress',()=>{
   const r=res();
   await createNseSurveillanceHandler({env:{NSE_SURVEILLANCE_SECRET:'s'},fetchImpl,now:()=>new Date('2026-11-09T00:00:00Z')})({method:'GET',headers:{[SECRET_HEADER]:'s'}},r);
   expect(r.statusCode).toBe(200);expect(r.body.asm).toHaveLength(2);expect(r.body.gsm).toHaveLength(1);
-  expect(r.body.files.every(f=>f.host==='archives.nseindia.com'&&f.sha256)).toBe(true);expect(seen).toHaveLength(6);
+  expect(r.body.fetched_at).toBe('2026-11-09T00:00:00.000Z');
+  expect(r.body.files.map(f=>f.name)).toEqual(['Long_Term_ASM.csv','Short_Term_ASM.csv','GSM.csv']);
+  expect(r.body.files.every(f=>f.host==='archives.nseindia.com'&&f.sha256&&typeof f.rows==='number')).toBe(true);expect(seen).toHaveLength(6);
  });
 });
