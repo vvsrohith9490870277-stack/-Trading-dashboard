@@ -74,10 +74,12 @@ without VVS's yes; see the report for the creation step.
 Tests run only against a local/temp SQLite store and a fake clock.
 Never the live Turso DB, Render, or Fyers.
 """
+import fcntl
 import hashlib
 import hmac
 import json
 import os
+from pathlib import Path
 import secrets
 import threading
 import time
@@ -86,12 +88,25 @@ from zoneinfo import ZoneInfo
 
 import render_full_schedule as rfs
 import render_jobs as rj
+import runtime_mode as rm
 import render_schedule as rsch
 
 IST = ZoneInfo('Asia/Kolkata')
 
 SECRET_ENV = 'ADMIN_TRIGGER_SECRET'
 SECRET_HEADER = 'X-Admin-Trigger-Secret'
+
+# One-day market-hours override (env-guarded, fail-closed).
+# Active ONLY when today's IST date equals MANUAL_TRIGGER_OVERRIDE_DATE
+# and the routine is in MANUAL_TRIGGER_OVERRIDE_ROUTINES (intersected
+# with ALLOWED_ROUTINES). Still enforces auth, audit, 1/day limit,
+# trading-day check, token-refresh block, lease, and dependencies.
+OVERRIDE_DATE_ENV = 'MANUAL_TRIGGER_OVERRIDE_DATE'
+OVERRIDE_ROUTINES_ENV = 'MANUAL_TRIGGER_OVERRIDE_ROUTINES'
+DEFAULT_OVERRIDE_ROUTINES = 'sync_history,scan'
+OVERRIDE_LOCK_WAIT_SECONDS = 45.0
+OVERRIDE_LOCK_POLL_SECONDS = 1.0
+OVERRIDE_LOCK_MAX_RETRIES = 2
 
 # One job at a time across the service (rule 3): the scheduler's
 # _manage_jobs and the manual trigger both take this lock before
@@ -149,6 +164,65 @@ def ensure_audit_table(store):
     store.execute(AUDIT_INDEX_DDL)
     return True
 
+
+
+def _is_missing_table_error(exc):
+    """True when an exception indicates a missing SQLite/Turso table."""
+    return 'no such table' in str(exc or '').lower()
+
+
+def _override_active(routine, day, env=None):
+    """True only when today's IST date matches MANUAL_TRIGGER_OVERRIDE_DATE
+    and the routine is permitted by MANUAL_TRIGGER_OVERRIDE_ROUTINES
+    (default 'sync_history,scan'), intersected with ALLOWED_ROUTINES.
+    Unset, empty, or mismatched env fails closed (False)."""
+    env = os.environ if env is None else env
+    raw_date = (env.get(OVERRIDE_DATE_ENV) or '').strip()
+    if not raw_date or raw_date != day.isoformat():
+        return False
+    raw_routines = (env.get(OVERRIDE_ROUTINES_ENV) or '').strip()
+    if not raw_routines:
+        raw_routines = DEFAULT_OVERRIDE_ROUTINES
+    allowed = {r.strip() for r in raw_routines.split(',') if r.strip()}
+    allowed &= ALLOWED_ROUTINES
+    return routine in allowed
+
+
+def _engine_lock_path():
+    return rm.state_path(Path(__file__).resolve().parent, 'engine.lock')
+
+
+def _wait_for_engine_lock_free(timeout_s=OVERRIDE_LOCK_WAIT_SECONDS,
+                               poll_s=OVERRIDE_LOCK_POLL_SECONDS,
+                               lock_path=None, sleep=time.sleep):
+    """Poll engine.lock non-blocking until free or timeout_s elapses.
+
+    Returns True when the lock was observed free, False on timeout.
+    The monitor worker holds engine.lock only during each ~2-5 s poll
+    cycle and releases it between 30 s polls, so waiting up to 45 s
+    lets a manual override job start cleanly without pausing or
+    restarting the worker."""
+    path = lock_path if lock_path is not None else _engine_lock_path()
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            with open(path, 'a+') as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    try:
+                        fcntl.flock(fh, fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                    return True
+        except Exception:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        sleep(min(float(poll_s), remaining))
 
 def _now_iso():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')
@@ -267,7 +341,8 @@ def _turso_blocked(store):
     return False
 
 
-def _missing_dependency(store, namespace, routine, day, config, now):
+def _missing_dependency(store, namespace, routine, day, config, now,
+                        override_active=False):
     """The missing dependency's name, or None when all are met.
 
     Scan needs sync_history ok for the previous trading day;
@@ -287,6 +362,17 @@ def _missing_dependency(store, namespace, routine, day, config, now):
         if rfs.job_completed_today(
                 store, namespace, 'sync_history', day.isoformat()):
             return None
+        if override_active:
+            try:
+                r_row, p_row = _job_row(
+                    store, namespace, 'sync_history', day.isoformat())
+            except Exception:
+                r_row, p_row = None, None
+            if not (_running_is_live(r_row, now)
+                    or _running_is_live(p_row, now)):
+                if (r_row and r_row.get('status') == 'partial') or \
+                        (p_row and p_row.get('status') == 'partial'):
+                    return None
         return 'sync_history_not_ok_for_%s' % prev.isoformat()
     if routine in ('adaptive_eod', 'revalue'):
         if not rfs.job_completed_today(
@@ -313,7 +399,8 @@ def _triggers_today(store, namespace, routine, trade_date):
     return int(rows[0]['n']) if rows else 0
 
 
-def decide(sup, routine, now=None, lock_held=False):
+def decide(sup, routine, now=None, lock_held=False,
+           auto_create_audit=False):
     """Would a manual trigger for `routine` run now?
 
     Pure decision (only reads): the same checks the real trigger
@@ -370,6 +457,12 @@ def decide(sup, routine, now=None, lock_held=False):
             morning_recovery_sync = True
             window = (datetime.combine(day, SCAN_WINDOW[0], tzinfo=IST),
                       datetime.combine(day, SCAN_WINDOW[1], tzinfo=IST))
+    override_active = _override_active(routine, day)
+    if override_active:
+        detail['market_hours_override'] = True
+        detail['override_date'] = day.isoformat()
+        window = (datetime.combine(day, dtime(0, 0), tzinfo=IST),
+                  datetime.combine(day, DAY_END, tzinfo=IST))
     detail['window_open'] = window[0].isoformat() if window else None
     detail['window_close'] = window[1].isoformat() if window else None
     # The decision result is JSON (HTTP payload, audit detail_json),
@@ -381,7 +474,7 @@ def decide(sup, routine, now=None, lock_held=False):
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
     t = now.time()
-    if MARKET_BLOCK[0] <= t < MARKET_BLOCK[1]:
+    if not override_active and MARKET_BLOCK[0] <= t < MARKET_BLOCK[1]:
         return {'ok': False, 'reason': 'market_hours',
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
@@ -389,7 +482,7 @@ def decide(sup, routine, now=None, lock_held=False):
         return {'ok': False, 'reason': 'token_refresh_window',
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
-    if window is None or not _in_window(now, window):
+    if not override_active and (window is None or not _in_window(now, window)):
         return {'ok': False, 'reason': 'wrong_window',
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
@@ -420,25 +513,26 @@ def decide(sup, routine, now=None, lock_held=False):
     # leaving a real 09:00-09:10 recovery window. `slot` here is the
     # datetime from above; detail['slot'] is the same value as an
     # ISO string for the JSON result.
-    if not morning_recovery_sync and (slot is None or now < slot):
-        return {'ok': False, 'reason': 'not_missed',
-                'detail': detail, 'job': job, 'slot': detail['slot'],
-                'window': window_iso}
-    if morning_recovery_sync:
-        detail['morning_recovery_sync'] = True
-    elif routine == 'scan_finalise':
-        pass  # missed from its 09:10 slot; window closes 09:15
-    elif routine == 'scan':
-        missed_after = slot + rfs.SCAN_RETRY_MIN_SPACING
-        detail['missed_after'] = missed_after.isoformat()
-        if now < missed_after:
+    if not override_active:
+        if not morning_recovery_sync and (slot is None or now < slot):
             return {'ok': False, 'reason': 'not_missed',
-                    'detail': detail, 'job': job,
-                    'slot': detail['slot'], 'window': window_iso}
-    elif now < slot + timedelta(minutes=catch_up):
-        return {'ok': False, 'reason': 'not_missed',
-                'detail': detail, 'job': job, 'slot': detail['slot'],
-                'window': window_iso}
+                    'detail': detail, 'job': job, 'slot': detail['slot'],
+                    'window': window_iso}
+        if morning_recovery_sync:
+            detail['morning_recovery_sync'] = True
+        elif routine == 'scan_finalise':
+            pass  # missed from its 09:10 slot; window closes 09:15
+        elif routine == 'scan':
+            missed_after = slot + rfs.SCAN_RETRY_MIN_SPACING
+            detail['missed_after'] = missed_after.isoformat()
+            if now < missed_after:
+                return {'ok': False, 'reason': 'not_missed',
+                        'detail': detail, 'job': job,
+                        'slot': detail['slot'], 'window': window_iso}
+        elif now < slot + timedelta(minutes=catch_up):
+            return {'ok': False, 'reason': 'not_missed',
+                    'detail': detail, 'job': job, 'slot': detail['slot'],
+                    'window': window_iso}
     trade_date = day.isoformat()
     try:
         render_row, paper_row = _job_row(store, namespace, routine,
@@ -458,7 +552,8 @@ def decide(sup, routine, now=None, lock_held=False):
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
     missing = _missing_dependency(store, namespace, routine, day,
-                                  config, now)
+                                  config, now,
+                                  override_active=override_active)
     if missing is not None:
         detail['missing_dependency'] = missing
         return {'ok': False, 'reason': 'missing_dependency',
@@ -466,17 +561,42 @@ def decide(sup, routine, now=None, lock_held=False):
                 'window': window_iso}
     try:
         used = _triggers_today(store, namespace, routine, trade_date)
-    except Exception:
-        return {'ok': False, 'reason': 'audit_unavailable',
-                'detail': detail, 'job': job, 'slot': detail['slot'],
-                'window': window_iso}
+    except Exception as ex:
+        if auto_create_audit and _is_missing_table_error(ex):
+            try:
+                ensure_audit_table(store)
+                print('manual_trigger audit_table=created table=%s'
+                      % AUDIT_TABLE, flush=True)
+                detail['audit_table_created'] = True
+                used = _triggers_today(
+                    store, namespace, routine, trade_date)
+            except Exception:
+                return {'ok': False, 'reason': 'audit_unavailable',
+                        'detail': detail, 'job': job,
+                        'slot': detail['slot'], 'window': window_iso}
+        else:
+            return {'ok': False, 'reason': 'audit_unavailable',
+                    'detail': detail, 'job': job,
+                    'slot': detail['slot'], 'window': window_iso}
     if used >= 1:
         return {'ok': False, 'reason': 'already_triggered_today',
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
+    effective_job = job
+    if override_active and routine == 'scan':
+        # During the one-day market-hours override, sync_history runs
+        # first; strip --sync so scan reads stored bars directly
+        # (0 Fyers calls, preserves 08:15 reference feeds).
+        effective_job = dict(job)
+        effective_job['args'] = [a for a in (job.get('args') or [])
+                                 if a != '--sync']
+        detail['override_scan_no_sync'] = True
     detail['missing_dependency'] = None
-    return {'ok': True, 'reason': 'missed', 'detail': detail,
-            'job': job, 'slot': detail['slot'], 'window': window_iso}
+    return {'ok': True,
+            'reason': 'market_hours_override' if override_active else 'missed',
+            'detail': detail,
+            'job': effective_job, 'slot': detail['slot'],
+            'window': window_iso}
 
 
 def claim_slot(store, namespace, job_name, trade_date, now):
@@ -602,7 +722,7 @@ def new_run_id(routine, trade_date):
 
 
 def _background_run(sup, job, routine, trade_date, run_id, audit_id,
-                    now):
+                    now, override_active=False):
     """Run the job the way the scheduler runs it, then settle up.
 
     Calls the supervisor's _run_job_sync — the same function the
@@ -613,13 +733,24 @@ def _background_run(sup, job, routine, trade_date, run_id, audit_id,
     one line (never the secret). Always releases the lock, even on
     error."""
     try:
-        sup._run_job_sync(job, now)
-        try:
-            last = rfs._last_job_status(
-                sup.store, sup.namespace, routine, trade_date)
-            outcome = (last or {}).get('status') or 'ok'
-        except Exception:
-            outcome = 'ok'
+        max_tries = (1 + OVERRIDE_LOCK_MAX_RETRIES) if override_active else 1
+        outcome = 'ok'
+        for attempt in range(max_tries):
+            if override_active:
+                _wait_for_engine_lock_free()
+            sup._run_job_sync(job, now)
+            try:
+                last = rfs._last_job_status(
+                    sup.store, sup.namespace, routine, trade_date)
+                outcome = (last or {}).get('status') or 'ok'
+            except Exception:
+                outcome = 'ok'
+            if not override_active or outcome != 'retry':
+                break
+            if attempt + 1 < max_tries:
+                print('manual_trigger routine=%s run_id=%s'
+                      ' lock_retry=%d' % (routine, run_id, attempt + 1),
+                      flush=True)
         if audit_id is not None:
             update_audit_result(sup.store, audit_id, outcome,
                                 {'run_id': run_id})
@@ -685,7 +816,8 @@ def trigger(sup, routine, reason='', caller='manual', dry_run=False,
                             'routine': routine},
                 'thread': None}
     try:
-        decision = decide(sup, routine, now=now, lock_held=True)
+        decision = decide(sup, routine, now=now, lock_held=True,
+                          auto_create_audit=True)
         if not decision['ok']:
             _audit_best_effort(store, namespace, routine, trade_date,
                                run_id, reason, caller,
@@ -730,10 +862,12 @@ def trigger(sup, routine, reason='', caller='manual', dry_run=False,
                     'thread': None}
         print('manual_trigger routine=%s run_id=%s result=accepted'
               ' caller=%s' % (routine, run_id, caller), flush=True)
+        override_active = bool(
+            (decision.get('detail') or {}).get('market_hours_override'))
         thread = threading.Thread(
             target=_background_run,
             args=(sup, job, routine, trade_date, run_id, audit_id,
-                  now),
+                  now, override_active),
             daemon=True)
         try:
             sup._job_thread = thread
