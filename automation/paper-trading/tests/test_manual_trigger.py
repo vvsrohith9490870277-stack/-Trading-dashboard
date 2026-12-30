@@ -514,10 +514,16 @@ class TriggerTests(_ManualMixin, unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_missing_audit_table_is_503(self):
+        # When the audit table is missing AND auto-creation fails
+        # (e.g. read-only store / DB error), trigger fails closed
+        # with 503 audit_unavailable and runs nothing.
         store = self._store(audit=False, name='manual-noaudit.sqlite')
         try:
             sup = self._sup(store)
-            res = self._run(sup, 'eod', _at(FRI, 17, 0))
+            with mock.patch.object(
+                    mt, 'ensure_audit_table',
+                    side_effect=RuntimeError('readonly')):
+                res = self._run(sup, 'eod', _at(FRI, 17, 0))
             self.assertEqual(res['http_status'], 503, res)
             self.assertEqual(res['payload']['reason'],
                              'audit_unavailable')
