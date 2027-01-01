@@ -485,10 +485,43 @@ def frozen_since(detail):
  except (TypeError,ValueError):return 0.0
  if not detail.get('boot_id') or detail.get('boot_id')!=boot_id():return 0.0
  return max(0.0,mono_offset()-off)
+_WRITE_BLOCK_MARKERS=('blocked','writes are forbidden','quota','rows written limit')
+def store_write_blocked(ex):
+ """True when a store error says the database refuses writes (Turso monthly write quota:
+ helper code BLOCKED / 'Operation was blocked: SQL write operations are forbidden')."""
+ text=(type(ex).__name__+' '+str(ex)+' '+str(getattr(ex,'detail','') or '')).lower()
+ return any(m in text for m in _WRITE_BLOCK_MARKERS)
+_HEARTBEAT_WRITE_FAILURES={}
 def heartbeat(e,db,status,**detail):
- detail['process_start']=(Path('/proc')/str(os.getpid())/'stat').read_text().split()[21]
- detail['mono_offset']=round(mono_offset(),3);detail['boot_id']=boot_id()
- db.batch([('INSERT INTO paper_monitor_health(namespace,pid,heartbeat_at,status,detail_json) VALUES(?,?,?,?,?) ON CONFLICT(namespace) DO UPDATE SET pid=excluded.pid,heartbeat_at=excluded.heartbeat_at,status=excluded.status,detail_json=excluded.detail_json',(e.NS,os.getpid(),e.now().isoformat(),status,e.js(detail)))])
+ """Best-effort worker heartbeat (1 Jan 2027 crash-loop fix).
+
+ 30 Dec 14:08 IST the live DB refused writes (quota). The 'polling' heartbeat
+ (worker line 'heartbeat(e,db,polling)') raised, the cycle handler then wrote
+ the 'backoff' heartbeat, which raised again, and the final 'stopped'
+ heartbeat in the finally block raised a third time and killed the worker.
+ The heartbeat is supervision telemetry, not ledger state, so a failed write
+ is logged once per failure class (store_write_blocked / heartbeat_write_failed)
+ and the worker keeps polling. Trading writes (fills, positions, ledger) are
+ not touched here and still fail their cycle. Returns True when written."""
+ try:
+  detail['process_start']=(Path('/proc')/str(os.getpid())/'stat').read_text().split()[21]
+  detail['mono_offset']=round(mono_offset(),3);detail['boot_id']=boot_id()
+  db.batch([('INSERT INTO paper_monitor_health(namespace,pid,heartbeat_at,status,detail_json) VALUES(?,?,?,?,?) ON CONFLICT(namespace) DO UPDATE SET pid=excluded.pid,heartbeat_at=excluded.heartbeat_at,status=excluded.status,detail_json=excluded.detail_json',(e.NS,os.getpid(),e.now().isoformat(),status,e.js(detail)))])
+ except Exception as ex:
+  kind='store_write_blocked' if store_write_blocked(ex) else 'heartbeat_write_failed'
+  n=_HEARTBEAT_WRITE_FAILURES.get(kind,0)+1;_HEARTBEAT_WRITE_FAILURES[kind]=n
+  if n==1:
+   code=al.classified_error(ex)
+   try:e.log(kind,component='worker_heartbeat',heartbeat_status=status,error_code=code,error_detail=al.error_detail(ex))
+   except Exception:pass
+   try:al.emit(e,db,kind,outcome='failed',severity='ERROR' if kind=='store_write_blocked' else 'WARN',component='worker_heartbeat',heartbeat_status=status,error_code=code)
+   except Exception:pass
+  return False
+ if _HEARTBEAT_WRITE_FAILURES:
+  failures=dict(_HEARTBEAT_WRITE_FAILURES);_HEARTBEAT_WRITE_FAILURES.clear()
+  try:e.log('heartbeat_write_recovered',failed_writes=failures)
+  except Exception:pass
+ return True
 def stale_budget(e,status):
  """Seconds a heartbeat may age before the worker counts as stale."""
  if status=='backoff':return e.CFG['backoff_heartbeat_stale_seconds']

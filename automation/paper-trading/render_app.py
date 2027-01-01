@@ -60,6 +60,26 @@ WORKER_STOP_TIMEOUT_SECONDS = 20
 # Main-loop tick (read-usage guard): the supervisor re-checks the worker
 # and refreshes the /health store fields at most once per tick. Was 5 s.
 SUPERVISOR_TICK_SECONDS = 60
+# Crash-loop cap (1 Jan 2027): more than this many worker exits inside
+# 10 minutes means the worker is crash-looping; the restart wait then
+# grows exponentially (120, 240, 300 s cap) instead of the normal
+# 5..60 s ladder, and /health reasons.worker says worker_crash_loop.
+WORKER_CRASH_LOOP_RESTARTS_10M = 5
+WORKER_CRASH_LOOP_BACKOFF_SECONDS = (120, 240, 300)
+# Boot migrate retry while the store refuses writes (degraded boot).
+MIGRATE_RETRY_SECONDS = 300
+
+_WRITE_BLOCK_MARKERS = ('blocked', 'writes are forbidden', 'quota',
+                        'rows written limit')
+
+
+def store_write_blocked(ex):
+    """True when a store error says the database refuses writes (Turso
+    monthly write quota: 'Operation was blocked: SQL write operations
+    are forbidden (writes are blocked, ...)' / helper code BLOCKED)."""
+    text = ' '.join([type(ex).__name__, str(ex),
+                     str(getattr(ex, 'detail', '') or '')]).lower()
+    return any(m in text for m in _WRITE_BLOCK_MARKERS)
 
 # Default scan-retry Fyers reserve (I23 on Render), used only when
 # config market_data.scan_retry_reserve_requests is missing: 856 =
@@ -446,6 +466,13 @@ class Worker:
         backoff = WORKER_BACKOFF_SECONDS[
             min(self.backoff_idx, len(WORKER_BACKOFF_SECONDS) - 1)]
         self.backoff_idx += 1
+        recent = [t for t in self.restart_times
+                  if time.time() - t <= 600]
+        if len(recent) > WORKER_CRASH_LOOP_RESTARTS_10M:
+            # Crash-loop cap: exponential, longer than the normal ladder.
+            step = len(recent) - WORKER_CRASH_LOOP_RESTARTS_10M - 1
+            backoff = max(backoff, WORKER_CRASH_LOOP_BACKOFF_SECONDS[
+                min(step, len(WORKER_CRASH_LOOP_BACKOFF_SECONDS) - 1)])
         self.next_start = time.time() + backoff
         self.state = 'crashed'
         return 'crashed'
@@ -497,6 +524,10 @@ class Supervisor:
         self.started_at = time.time()
         self.stopping = False
         self.store_error = None
+        # Set when boot migrate failed because the store refuses writes;
+        # cleared when a later migrate retry succeeds.
+        self.store_write_blocked = None
+        self._migrate_retry_at = 0.0
         self._job_thread = None
         # One-shot boot actions (Tasks 1-2) run once per supervisor
         # boot, on the first tick where the lease is held.
@@ -1674,6 +1705,19 @@ class Supervisor:
     def tick(self, now=None):
         now = now or datetime.now(IST)
         self.last_tick_at = time.time()
+        self._retry_migrate()
+        # Independent of the renewal thread: once the last confirmed
+        # lease is older than LEASE_LOST_SECONDS, stop the worker and
+        # do not run jobs unless the lease is acquired again below.
+        last_confirm = getattr(self, 'last_lease_renew_at', None)
+        if getattr(self, 'lease_held', False) and last_confirm is not None                 and time.time() - last_confirm >= rl.LEASE_LOST_SECONDS:
+            self.lease_held = False
+            self.lease.held = False
+            if self.worker is not None:
+                self.worker.stop()
+                self.worker = None
+            print('lease lost: no confirmed renewal for >= %d s; worker stopped'
+                  % rl.LEASE_LOST_SECONDS, flush=True)
         # The background refresher (due-checked, at most once per
         # RENDER_HEALTH_REFRESH_S): /health serves its cache. A job
         # finish forces one refresh (SM-16, <=60 s to /health).
@@ -1703,15 +1747,33 @@ class Supervisor:
             self.last_snapshot = self.snapshot(flag)
             return self.last_snapshot
         if not self.lease_held:
-            self.lease_held = self.lease.acquire()
+            try:
+                self.lease_held = self.lease.acquire()
+            except Exception as ex:
+                # Lease acquire is a write. When the store refuses it
+                # (quota) this used to raise out of tick; stay up, hold
+                # no lease, run no worker (no fills without a lease).
+                self.lease_held = False
+                self._note_store_error(ex)
             if self.lease_held:
                 self.last_lease_renew_at = time.time()
+                # Writes work again (lease acquire is a write). A boot
+                # migrate that was refused is retried by _retry_migrate,
+                # which clears the flag itself.
+                if self.store_write_blocked and not getattr(
+                        self, '_migrate_retry_needed', False):
+                    self.store_write_blocked = None
             if self.lease_held != lease_was_held:
                 # The lease was just acquired in this tick, after the
                 # start-of-tick refresh read no lease row: refresh
                 # again so the snapshot shows the held lease.
                 self._refresh_health_store(force=True)
             if not self.lease_held:
+                # No lease: never keep a worker running (it could fill
+                # while another runner owns the lease).
+                if self.worker is not None:
+                    self.worker.stop()
+                    self.worker = None
                 self.last_snapshot = self.snapshot(flag)
                 return self.last_snapshot
         # One-shot boot actions (probe + run-once) on the first tick
@@ -1731,9 +1793,69 @@ class Supervisor:
     def renew_lease(self):
         """Called by the renewal thread every 20 s while the lease is held."""
         if self.lease_held:
-            self.lease_held = self.lease.renew()
+            try:
+                renewed = self.lease.renew()
+            except Exception as ex:
+                # Renewal write failed (e.g. writes blocked). Keep the
+                # lease only while the last successful renew/acquire is
+                # younger than LEASE_LOST_SECONDS (< TTL 150 s); after
+                # that the lease may have expired and been taken over,
+                # so drop it and stop the worker: no fills without a
+                # confirmed lease.
+                self._note_store_error(ex)
+                last = self.last_lease_renew_at
+                # Renewals are 45 s apart. Do not wait for the next
+                # attempt if that attempt would leave too little time
+                # to stop the worker before the 150 s lease expires.
+                if last is None or time.time() - last >= rl.LEASE_LOST_SECONDS or                         time.time() - last + rl.LEASE_RENEW_SECONDS >=                         rl.LEASE_TTL_SECONDS - WORKER_STOP_TIMEOUT_SECONDS:
+                    self.lease_held = False
+                    self.lease.held = False
+                    if self.worker is not None:
+                        try:
+                            self.worker.stop()
+                        except Exception:
+                            pass
+                        self.worker = None
+                    print('lease lost: renewal failing for >= %d s; worker '
+                          'stopped until the lease is re-acquired'
+                          % rl.LEASE_LOST_SECONDS, flush=True)
+                return
+            self.lease_held = renewed
             if self.lease_held:
                 self.last_lease_renew_at = time.time()
+            elif self.worker is not None:
+                # Another owner took the lease over.
+                try:
+                    self.worker.stop()
+                except Exception:
+                    pass
+                self.worker = None
+
+    def _note_store_error(self, ex):
+        if store_write_blocked(ex):
+            if not self.store_write_blocked:
+                print('store_write_blocked: %s' % type(ex).__name__,
+                      flush=True)
+            self.store_write_blocked = 'store_write_blocked'
+
+    def _retry_migrate(self):
+        """Degraded boot: retry the schema migrate every
+        MIGRATE_RETRY_SECONDS until writes are accepted again."""
+        if not getattr(self, 'store_write_blocked', None):
+            return
+        if time.time() < self._migrate_retry_at:
+            return
+        self._migrate_retry_at = time.time() + MIGRATE_RETRY_SECONDS
+        try:
+            rs.migrate(self.store)
+        except Exception as ex:
+            if not store_write_blocked(ex):
+                print('migrate retry failed: %s' % type(ex).__name__,
+                      flush=True)
+            return
+        self.store_write_blocked = None
+        self._migrate_retry_needed = False
+        print('store writes restored: migrate ok', flush=True)
 
     def snapshot(self, flag):
         """Build the /health payload from memory only (Task 3).
@@ -1751,7 +1873,9 @@ class Supervisor:
         if cache is None:
             cache = rh.EMPTY_HEALTH_CACHE
         fields = cache.get('fields') or {}
-        reasons = cache.get('reasons') or {}
+        reasons = dict(cache.get('reasons') or {})
+        if getattr(self, 'store_write_blocked', None):
+            reasons['store'] = 'store_write_blocked'
         worker = (self.worker.describe() if self.worker is not None
                   else {'state': 'stopped', 'pid': None, 'rss_mb': 0,
                         'restarts': 0, 'restarts_10m': 0,
@@ -1770,6 +1894,8 @@ class Supervisor:
             consecutive_failures=fields.get(
                 'worker_consecutive_failures'),
             last_quote_ok_at=fields.get('worker_last_quote_ok_at'))
+        if worker.get('restarts_10m', 0) > WORKER_CRASH_LOOP_RESTARTS_10M:
+            reasons['worker'] = 'worker_crash_loop'
         stopped = getattr(self, '_auth_loop_stopped', None)
         if stopped is not None:
             # The worker was deliberately stopped after repeated
@@ -1784,6 +1910,8 @@ class Supervisor:
             state = 'stopping'
         elif self.store_error is not None or worker['state'] in (
                 'crashed', 'stopped_auth_loop'):
+            state = 'degraded'
+        elif getattr(self, 'store_write_blocked', None):
             state = 'degraded'
         elif breakers:
             # A breaker is protective, not a failure: the supervisor is
@@ -1907,6 +2035,12 @@ class _Handler(BaseHTTPRequestHandler):
         code, payload = rh.health_response(
             self.server.supervisor.last_snapshot
             or self.server.supervisor.snapshot(None))
+        # Render restarts an instance after 60 s of failed health
+        # checks. Restarting cannot lift a database write block, so
+        # keep this degraded process alive (HTTP 200) while the body
+        # still reports ok=false, state=degraded and store_write_blocked.
+        if code != 200 and payload.get('state') != 'stopping' and                 (payload.get('reasons') or {}).get('store') == 'store_write_blocked':
+            code = 200
         body = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
@@ -1981,7 +2115,21 @@ def main(argv=None):
             return 0
         return 3
     store = rs.open_store_from_env()
-    rs.migrate(store)
+    boot_write_blocked = None
+    try:
+        rs.migrate(store)
+    except Exception as ex:
+        # 30-31 Dec 2026: the write quota made migrate raise at boot,
+        # the process exited 1 and Render restarted it (~110 crashes on
+        # 31 Dec). Stay up degraded instead: /health keeps serving and
+        # reports store_write_blocked; the lease (a write) cannot be
+        # acquired, so no worker runs and no fill is placed. Any other
+        # migrate error still fails the boot as before.
+        if not store_write_blocked(ex):
+            raise
+        boot_write_blocked = 'store_write_blocked'
+        print('store_write_blocked: boot migrate refused by the store; '
+              'supervisor starting degraded', flush=True)
     ok, namespace = check_namespace()
     if not ok:
         print('namespace refused; supervisor not starting', flush=True)
@@ -1989,6 +2137,11 @@ def main(argv=None):
     mode = rm.render_mode()
     owner_id = rl.make_owner_id('render')
     sup = Supervisor(store, namespace, mode, owner_id)
+    if boot_write_blocked:
+        sup.store_write_blocked = boot_write_blocked
+        sup._migrate_retry_needed = True
+        sup._migrate_retry_at = time.time() + MIGRATE_RETRY_SECONDS
+        sup.last_snapshot = sup.snapshot(None)
 
     httpd = ThreadingHTTPServer(('0.0.0.0', args.port), _Handler)
     httpd.supervisor = sup
