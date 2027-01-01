@@ -114,6 +114,13 @@ HTTP_4XX_RETRY_S = 3600
 MAX_RETRY_AFTER_S = 24 * 3600
 MAX_ERROR_BODY_BYTES = 64 * 1024
 REMINDER_INTERVAL_S = {'SEV1': 2 * 3600, 'SEV2': 4 * 3600}
+
+
+def reminders_enabled(env=None):
+    """Opt-in reminders via ALERT_REMINDERS_ENABLED=1 (default False: once per finding per session day)."""
+    env = os.environ if env is None else env
+    raw = str(env.get('ALERT_REMINDERS_ENABLED') or '').strip().lower()
+    return raw in ('1', 'true', 'yes', 'on')
 # Process memory: keys sent successfully this process, with the
 # time of the last successful send (the guard when the delivery
 # table cannot be read, and the clock reminders are measured
@@ -978,6 +985,9 @@ def send_alert(db, namespace, finding, env=None, transport=None,
                 last_sent = None
     is_reminder = False
     if last_sent is not None:
+        if not reminders_enabled(env):
+            return {**base, 'status': 'already_delivered',
+                    'channel': primary}
         interval = REMINDER_INTERVAL_S.get(severity, 2 * 3600)
         if now_dt - last_sent < timedelta(seconds=interval):
             return {**base, 'status': 'already_delivered',
@@ -1085,7 +1095,7 @@ def send_message(db, namespace, message, detector, correlation_id,
     return result
 
 
-def _classify_open(db, namespace, finding, now_dt):
+def _classify_open(db, namespace, finding, now_dt, env=None):
     """(status, is_reminder, key) for one OPEN finding.
 
     status is 'due', 'already_delivered' or 'throttled' -- the same
@@ -1106,6 +1116,8 @@ def _classify_open(db, namespace, finding, now_dt):
                 last_sent = None
     is_reminder = False
     if last_sent is not None:
+        if not reminders_enabled(env):
+            return 'already_delivered', False, key
         interval = REMINDER_INTERVAL_S.get(severity, 2 * 3600)
         if now_dt - last_sent < timedelta(seconds=interval):
             return 'already_delivered', False, key
@@ -1264,7 +1276,7 @@ def deliver_open_findings(db, namespace, session_day, findings,
     classified = []
     for finding in candidates:
         status, is_reminder, key = _classify_open(
-            db, namespace, finding, now_dt)
+            db, namespace, finding, now_dt, env=env)
         classified.append((finding, status, is_reminder, key))
     due = [(f, reminder, k)
            for f, status, reminder, k in classified if status == 'due']

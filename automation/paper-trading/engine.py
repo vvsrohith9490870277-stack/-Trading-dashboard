@@ -1785,7 +1785,7 @@ def _monitor(db,api):
  # The monitor may spend the session reserve of the Fyers day budget; nobody else may (I20).
  try:api.budget_purpose='monitor'
  except Exception:pass
- quotes=api.quotes(symbols);t=now();al.emit(sys.modules[__name__],db,'quote_response',request_started_at=request_started,response_received_at=t,duration_ms=round((time.monotonic()-request_clock)*1000),symbols_count=len(symbols))
+ quotes=quotes_waiting_out_restart_latch(api,symbols);t=now();al.emit(sys.modules[__name__],db,'quote_response',request_started_at=request_started,response_received_at=t,duration_ms=round((time.monotonic()-request_clock)*1000),symbols_count=len(symbols))
  quote_rows=[]
  for sym,q in quotes.items():
   ok,why=valid_quote(q,t);quote_rows.append({'symbol':sym,'price':q.get('price'),'quote_at':q.get('quote_at'),'accepted':ok,'reason':why,'request_started_at':request_started,'response_received_at':t})

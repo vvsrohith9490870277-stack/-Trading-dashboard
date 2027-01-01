@@ -10,9 +10,9 @@ import os
 import socket
 import time
 
-LEASE_TTL_SECONDS = 90
-LEASE_RENEW_SECONDS = 20
-LEASE_LOST_SECONDS = 60  # renewal failing this long -> the lease is lost
+LEASE_TTL_SECONDS = 150
+LEASE_RENEW_SECONDS = 45
+LEASE_LOST_SECONDS = 120  # renewal failing this long -> the lease is lost
 
 
 def make_owner_id(kind='render'):

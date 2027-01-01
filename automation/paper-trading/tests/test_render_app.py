@@ -1144,7 +1144,7 @@ class JobGuardTests(unittest.TestCase):
                              'command': 'adaptive-eod',
                              'timeout_s': 1200,
                              'rss_cap_mb': 407})('adaptive_eod')
-            self.assertEqual(seen['cmd'][-1], 'adaptive-eod')
+            self.assertTrue(seen['cmd'][1].endswith('live/adaptive_runner.py'))
             self.assertEqual(seen['timeout'], 1200)
             self.assertEqual(seen['rss_cap_mb'], 407)
             sup._job_runner({'name': 'scan',

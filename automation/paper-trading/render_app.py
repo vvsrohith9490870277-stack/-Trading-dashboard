@@ -730,6 +730,20 @@ class Supervisor:
                 if not topup.exists():
                     return rj.archive_topup_stub_result()
                 cmd = rj.archive_topup_argv(job, sys.executable, topup)
+            elif job['name'] == 'adaptive_eod':
+                # Dispatch adaptive_runner.py directly (same pattern as
+                # adaptive_archive above) so an idle engine.py parent
+                # (~50 MB RSS) does not sit inside tree_rss_mb while
+                # adaptive_daily.py / candidate_shadow.py run.
+                from pathlib import Path as _Path
+                runner_py = (_Path(__file__).resolve().parents[2]
+                             / 'live' / 'adaptive_runner.py')
+                if runner_py.is_file():
+                    day_ist = datetime.now(IST).date().isoformat()
+                    cmd = [sys.executable, str(runner_py), 'eod',
+                           '--session', day_ist]
+                else:
+                    cmd = [sys.executable, 'engine.py', job['command']]
             else:
                 cmd = [sys.executable, 'engine.py', job['command']]
                 args = job.get('args') or []
@@ -844,6 +858,20 @@ class Supervisor:
                     # caps attempts at two).
                     res['report_status'] = 'partial'
                     res['report_error'] = 'report_unreadable'
+            if job['name'] == 'surveillance_snapshot' and \
+                    res.get('exit_code') == 0:
+                snap = parsed.get('evening_snapshot') if isinstance(parsed, dict) else None
+                written = isinstance(snap, dict) and snap.get('written') is True
+                reason = snap.get('reason') if isinstance(snap, dict) else None
+                if not written and not isinstance(parsed, dict):
+                    import re as _re
+                    m_wr = _re.search(r'"evening_snapshot"\s*:\s*\{[^}]*"written"\s*:\s*(true|false)', tail_text)
+                    if m_wr and m_wr.group(1) == 'true':
+                        written = True
+                if not written:
+                    res = dict(res)
+                    res['exit_code'] = 1
+                    res['report_error'] = str(reason or 'evening_snapshot_not_written')
             return res
         return runner
 
@@ -888,7 +916,10 @@ class Supervisor:
                     # wrote, so /health.schedule shows it.
                     status, error = 'retry', 'child_exit_75'
                 elif isinstance(exit_code, int) and exit_code != 0:
-                    status, error = 'error', 'child_exit_%s' % exit_code
+                    status, error = 'error', (
+                        str(result.get('report_error'))
+                        if result.get('report_error')
+                        else 'child_exit_%s' % exit_code)
                 else:
                     # A BLOCKED adaptive simulation is not a success:
                     # the day was not simulated, so record 'blocked'

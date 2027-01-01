@@ -70,6 +70,7 @@ CATCH_UP_SYNC_HISTORY_UNTIL = dtime(19, 0)
 # fire a burst of attempts back to back — even when the breaker
 # reopens, the next attempt still waits out the gap.
 SCAN_RETRY_MIN_SPACING = timedelta(minutes=15)
+MAX_SCAN_CATCH_UP_ATTEMPTS = 4
 
 # Jobs the scheduler catches up after a restart. Every other job runs
 # at its next slot only. sync_history (missed 17:30, or one retry
@@ -384,6 +385,9 @@ def catch_up_due_jobs(schedule, now, completed, config, last_attempt=None,
             continue
         if name == 'scan':
             if now.time() >= deadline:
+                continue
+            outcome = last_outcome.get('scan') or {}
+            if (outcome.get('attempt') or 0) >= MAX_SCAN_CATCH_UP_ATTEMPTS:
                 continue
             last = last_attempt.get('scan')
             if last is not None:

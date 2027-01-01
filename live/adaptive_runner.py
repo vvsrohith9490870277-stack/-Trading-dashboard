@@ -9,7 +9,7 @@
   shadow check can read the results.
 - backfill (P1, minimal UDiFF era): guarded NSE Bhavcopy fetch into the LOCAL archive; refuses before the 11 Nov EOD.
 """
-import argparse, fcntl, json, os, re, resource, subprocess, sys, time
+import argparse, fcntl, gc, json, os, re, resource, subprocess, sys, time
 from contextlib import contextmanager
 from datetime import datetime, date, time as dt_time
 from pathlib import Path
@@ -550,6 +550,7 @@ def eod(day, no_wait=False, ro=None):
     timings = {}
     with _timed(timings, 'snapshot'):
         out['snapshot'] = market_snapshot.refresh(ro)
+    gc.collect()
     # WP-52.4 regime hook: right after the snapshot refresh (fresh
     # market.sqlite), fail-soft and reported, never fails the job.
     with _timed(timings, 'regime'):

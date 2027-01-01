@@ -53,7 +53,7 @@ def refresh(ro=None, log=print):
                         (cur.isoformat(), nxt.isoformat()))
         c.executemany('INSERT OR REPLACE INTO daily_ohlcv(trade_date,symbol,open,high,low,close,volume,turnover,source,loaded_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
                       [(r['trade_date'], r['symbol'], r['open'], r['high'], r['low'], r['close'], r['volume'], r['turnover'], r['source'], r['loaded_at']) for r in rows])
-        total += len(rows); cur = nxt + timedelta(days=1)
+        total += len(rows); del rows; cur = nxt + timedelta(days=1)
     report['daily_ohlcv_rows_copied'] = total
     for t, col in (('index_ohlcv', 'trade_date'), ('paper_price_bands', 'trade_date'), ('paper_corporate_actions', 'ex_date')):
         rows = ro.query(f'SELECT * FROM {t} WHERE {col}>=?', (start,))

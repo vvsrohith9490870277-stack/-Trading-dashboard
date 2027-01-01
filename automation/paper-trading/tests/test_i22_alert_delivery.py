@@ -406,17 +406,18 @@ class Phase1DeliveryTests(unittest.TestCase):
 
     def test_reminder_sev1_every_two_hours(self):
         transport = FakeTransport()
+        env = {**self.env, 'ALERT_REMINDERS_ENABLED': '1'}
         first = i22_alert.send_alert(
-            self.db, NS, _finding(), env=self.env, transport=transport,
+            self.db, NS, _finding(), env=env, transport=transport,
             now='2026-12-04T09:15:00+05:30')
         self.assertTrue(first['delivered'])
         self.assertFalse(first['reminder'])
         one_hour = i22_alert.send_alert(
-            self.db, NS, _finding(), env=self.env, transport=transport,
+            self.db, NS, _finding(), env=env, transport=transport,
             now='2026-12-04T10:15:00+05:30')
         self.assertEqual(one_hour['status'], 'already_delivered')
         reminder = i22_alert.send_alert(
-            self.db, NS, _finding(), env=self.env, transport=transport,
+            self.db, NS, _finding(), env=env, transport=transport,
             now='2026-12-04T11:16:00+05:30')
         self.assertTrue(reminder['delivered'])
         self.assertTrue(reminder['reminder'])
@@ -424,26 +425,27 @@ class Phase1DeliveryTests(unittest.TestCase):
         self.assertEqual(len(transport.calls), 2)
         # The reminder resets the clock: one minute later, no re-send.
         again = i22_alert.send_alert(
-            self.db, NS, _finding(), env=self.env, transport=transport,
+            self.db, NS, _finding(), env=env, transport=transport,
             now='2026-12-04T11:17:00+05:30')
         self.assertEqual(again['status'], 'already_delivered')
 
     def test_reminder_sev2_every_four_hours(self):
         transport = FakeTransport()
+        env = {**self.env, 'ALERT_REMINDERS_ENABLED': '1'}
         sev2 = _finding(detector='worker_down',
                         correlation_id='worker_down:2026-12-04',
                         finding_id='fid-worker-1', severity='SEV2',
                         details={'first_check': '09:17:00'})
         first = i22_alert.send_alert(
-            self.db, NS, sev2, env=self.env, transport=transport,
+            self.db, NS, sev2, env=env, transport=transport,
             now='2026-12-04T09:15:00+05:30')
         self.assertTrue(first['delivered'])
         two_hours = i22_alert.send_alert(
-            self.db, NS, sev2, env=self.env, transport=transport,
+            self.db, NS, sev2, env=env, transport=transport,
             now='2026-12-04T11:15:00+05:30')
         self.assertEqual(two_hours['status'], 'already_delivered')
         reminder = i22_alert.send_alert(
-            self.db, NS, sev2, env=self.env, transport=transport,
+            self.db, NS, sev2, env=env, transport=transport,
             now='2026-12-04T13:16:00+05:30')
         self.assertTrue(reminder['delivered'])
         self.assertTrue(reminder['reminder'])
