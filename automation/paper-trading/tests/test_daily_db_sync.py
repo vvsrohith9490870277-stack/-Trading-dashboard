@@ -270,12 +270,18 @@ class SyncTest(unittest.TestCase):
             'INSERT INTO paper_monitor_health(namespace,pid,'
             'heartbeat_at,status,detail_json) VALUES(?,?,?,?,?)',
             ('paper_v2', 1, '2026-12-11T19:00:00', 'ok', '{}'))
-        # A table the plan does not know: never copied.
-        self.src_conn.execute(
-            'CREATE TABLE paper_mystery(id INTEGER PRIMARY KEY,'
-            ' note TEXT)')
-        self.src_conn.execute(
-            "INSERT INTO paper_mystery VALUES(1, 'surprise')")
+        self.src_conn.commit()
+
+    def _seed_unplanned(self, names=('paper_mystery',)):
+        # Tables the plan does not know: never copied, and (since
+        # the 2027-01-01 fix) the run must report partial/exit 3
+        # instead of a silent ok.
+        for name in names:
+            self.src_conn.execute(
+                'CREATE TABLE %s(id INTEGER PRIMARY KEY,'
+                ' note TEXT)' % name)
+            self.src_conn.execute(
+                "INSERT INTO %s VALUES(1, 'surprise')" % name)
         self.src_conn.commit()
 
     def _run(self, **kw):
@@ -350,15 +356,104 @@ class SyncTest(unittest.TestCase):
             ['paper_monitor_health']['reason'])
 
     def test_unknown_table_skipped_not_copied(self):
+        # Fail-closed: an unplanned source table is never copied,
+        # so the run is partial/exit 3 (not a silent ok) while the
+        # planned tables still copy exactly as before.
         self._seed_mixed()
+        self._seed_unplanned()
         report, code = self._run()
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 3)
+        self.assertEqual(report['status'], 'partial')
+        target = report['targets']['db1']
+        self.assertEqual(target['status'], 'partial')
+        self.assertEqual(target['unplanned'], ['paper_mystery'])
+        self.assertGreater(target['written'], 0)
+        self.assertEqual(len(self._tgt_rows('paper_signals')), 2)
         # The unknown table is never created on the target at all.
         names = {r[0] for r in self.tgt_conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertNotIn('paper_mystery', names)
-        entry = report['targets']['db1']['tables']['paper_mystery']
+        entry = target['tables']['paper_mystery']
         self.assertIn('not in table plan', entry['reason'])
+        # The compact summary (survives the stdout tail) names it.
+        summary = report['summary']['targets']['db1']
+        self.assertEqual(summary['unplanned_count'], 1)
+        self.assertEqual(summary['unplanned_tables'],
+                         ['paper_mystery'])
+        self.assertNotIn('capped_count', summary)
+
+    def test_no_unplanned_tables_stays_ok(self):
+        # Boundary: complete plan -> ok/exit 0, empty lists.
+        self._seed_mixed()
+        report, code = self._run()
+        self.assertEqual(code, 0)
+        self.assertEqual(report['status'], 'ok')
+        self.assertEqual(report['targets']['db1']['unplanned'], [])
+        summary = report['summary']['targets']['db1']
+        self.assertNotIn('unplanned_count', summary)
+        self.assertNotIn('capped_count', summary)
+
+    def test_unplanned_dry_run_partial_and_writes_nothing(self):
+        self._seed_mixed()
+        self._seed_unplanned()
+        report, code = self._run(dry_run=True)
+        self.assertEqual(code, 3)
+        self.assertEqual(report['status'], 'partial')
+        self.assertEqual(self.target.batches, 0)
+        self.assertEqual(len(self._tgt_rows('paper_signals')), 0)
+
+    def test_unplanned_rerun_idempotent_still_partial(self):
+        self._seed_mixed()
+        self._seed_unplanned()
+        self._run()
+        first = len(self._tgt_rows('paper_signals'))
+        report, code = self._run()
+        self.assertEqual(code, 3)
+        self.assertEqual(len(self._tgt_rows('paper_signals')), first)
+
+    def test_many_unplanned_summary_names_bounded(self):
+        # Boundary: summary names at most SUMMARY_TABLE_NAMES_MAX,
+        # count stays exact, full list stays in the report.
+        self._seed_mixed()
+        names = tuple('paper_mystery_%02d' % i
+                      for i in range(dds.SUMMARY_TABLE_NAMES_MAX + 3))
+        self._seed_unplanned(names)
+        report, code = self._run()
+        self.assertEqual(code, 3)
+        self.assertEqual(report['targets']['db1']['unplanned'],
+                         sorted(names))
+        summary = report['summary']['targets']['db1']
+        self.assertEqual(summary['unplanned_count'], len(names))
+        self.assertEqual(len(summary['unplanned_tables']),
+                         dds.SUMMARY_TABLE_NAMES_MAX)
+
+    def test_capped_table_named_in_summary(self):
+        self._seed_mixed()
+        with mock.patch.dict(dds.PLAN['paper_pnl'], {'cap': 1}):
+            report, code = self._run()
+        self.assertEqual(code, 3)
+        summary = report['summary']['targets']['db1']
+        self.assertEqual(summary['capped_count'], 1)
+        self.assertEqual(summary['capped_tables'], ['paper_pnl'])
+        self.assertNotIn('unplanned_count', summary)
+
+    def test_utc_now_uses_ist_window_and_market_guard(self):
+        # 13:30 UTC == 19:00 IST: outside market hours, window
+        # start is the IST date minus WINDOW_DAYS.
+        from datetime import timezone
+        self._seed_mixed()
+        report, code = self._run(
+            now=datetime(2026, 12, 11, 13, 30,
+                         tzinfo=timezone.utc))
+        self.assertEqual(code, 0)
+        self.assertEqual(report['window_start'], '2026-12-08')
+        # 04:00 UTC == 09:30 IST: inside market hours, refused.
+        report, code = self._run(
+            now=datetime(2026, 12, 11, 4, 0,
+                         tzinfo=timezone.utc))
+        self.assertEqual(code, 2)
+        self.assertEqual(report['status'],
+                         'market_hours_refused')
 
     # -- idempotency ------------------------------------------------------
     def test_idempotent_rerun_writes_same_rows_without_duplication(self):
