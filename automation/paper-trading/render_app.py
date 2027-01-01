@@ -906,9 +906,13 @@ class Supervisor:
             return res
         return runner
 
-    def _run_job_sync(self, job, now=None):
+    def _run_job_sync(self, job, now=None, record_day=None):
         now = now or datetime.now(IST)
-        day = now.date().isoformat()
+        # record_day: the trade_date the run is recorded under. Only
+        # the manual morning recovery sync passes it (the previous
+        # trading day whose bar it loads); the child process itself
+        # always uses the wall clock, so the target bar is unchanged.
+        day = record_day or now.date().isoformat()
         # Record the run in render_job_runs (the scheduler's record);
         # a job that already completed today is never started (the
         # guard lives in record_job_start as well as in the due

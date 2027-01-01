@@ -200,10 +200,15 @@ def _job_run_row(store, namespace, job, trade_date):
 def record_job_start(store, namespace, job, trade_date, started_at=None):
     """Mark a job started. Returns False (and writes nothing) when the
     job already completed for this trade_date — the idempotency guard,
-    so a restart can never re-run a finished job."""
+    so a restart can never re-run a finished job. A sync_history 'ok'
+    row that finished before that day's 16:00 cutoff is a morning
+    recovery of the previous bar (legacy stamping, before 1 Jan 2027
+    fix) and does not block the day's own evening sync."""
     row = _job_run_row(store, namespace, job, trade_date)
     if row is not None and row.get('status') == 'ok':
-        return False
+        if not (job == 'sync_history'
+                and sync_row_is_morning_recovery(row, trade_date)):
+            return False
     started_at = started_at or _now_iso()
     store.execute(
         'INSERT INTO render_job_runs(namespace, job, trade_date, status,'
@@ -268,20 +273,97 @@ def job_completed_today(store, namespace, job, trade_date):
     return bool(rows) and rows[0].get('status') == 'ok'
 
 
+# A daily bar counts as completed only at/after completed_bar_cutoff
+# (config.json, 16:00 IST). A sync_history run that finished before
+# 16:00 on its stamped trade_date therefore loaded the PREVIOUS
+# trading day's bar (engine.completed_day), i.e. it was a morning
+# recovery, and must not count as that trade_date's evening sync.
+SYNC_EVENING_CUTOFF = dtime(16, 0)
+
+
+def sync_row_is_morning_recovery(row, trade_date):
+    """True when an ok sync_history row stamped `trade_date` finished
+    before `trade_date` 16:00 IST (so it synced an earlier bar).
+
+    Rows stamped before this fix's change (1 Jan 2027: the 08:18
+    morning recovery was stamped trade_date 2027-01-01). An
+    unparsable/missing timestamp counts as NOT a morning recovery
+    (fail closed: the ok row keeps counting as done)."""
+    if not row or row.get('status') != 'ok':
+        return False
+    at = _parse_ts(row.get('finished_at') or row.get('started_at'))
+    if at is None:
+        return False
+    try:
+        day = datetime.strptime(str(trade_date), '%Y-%m-%d').date()
+    except ValueError:
+        return False
+    return at < datetime.combine(day, SYNC_EVENING_CUTOFF, tzinfo=IST)
+
+
+def sync_history_done_for_day(store, namespace, trade_date):
+    """True when sync_history finished ok for `trade_date`'s OWN bar,
+    in either job table. Unlike job_completed_today, an ok row that is
+    a legacy morning recovery (finished before 16:00 that day) does
+    not count. Read errors raise (callers fail closed)."""
+    rows = store.execute(
+        'SELECT status, started_at, finished_at FROM render_job_runs'
+        ' WHERE namespace=? AND job=? AND trade_date=?',
+        (namespace, 'sync_history', trade_date))
+    if rows and rows[0].get('status') == 'ok' and \
+            not sync_row_is_morning_recovery(rows[0], trade_date):
+        return True
+    try:
+        rows = store.execute(
+            'SELECT status, started_at, finished_at FROM paper_job_runs'
+            ' WHERE namespace=? AND job=? AND session_day=?',
+            (namespace, 'sync_history', trade_date))
+    except Exception:
+        return False
+    return bool(rows) and rows[0].get('status') == 'ok' and \
+        not sync_row_is_morning_recovery(rows[0], trade_date)
+
+
+def last_stored_bar(store):
+    """Latest trade_date in daily_ohlcv (ISO string), or None when the
+    table is missing, empty or unreadable. One indexed MAX read."""
+    try:
+        rows = store.execute(
+            'SELECT MAX(trade_date) AS d FROM daily_ohlcv')
+    except Exception:
+        return None
+    if not rows:
+        return None
+    d = rows[0].get('d')
+    return str(d)[:10] if d else None
+
+
 def completed_jobs_today(store, namespace, trade_date):
-    """{job names completed ok today}, from both job tables."""
+    """{job names completed ok today}, from both job tables.
+
+    sync_history counts only when its ok row is the day's own evening
+    sync, not a legacy morning recovery stamped on this date (see
+    sync_row_is_morning_recovery)."""
     out = set()
+    sync_rows = []
     for table, day_col in (('render_job_runs', 'trade_date'),
                            ('paper_job_runs', 'session_day')):
         try:
             rows = store.execute(
-                'SELECT job FROM %s'
+                'SELECT job, status, started_at, finished_at FROM %s'
                 ' WHERE namespace=? AND %s=? AND status=?'
                 % (table, day_col),
                 (namespace, trade_date, 'ok'))
-            out |= {r['job'] for r in rows}
         except Exception:
             continue
+        for r in rows:
+            if r['job'] == 'sync_history':
+                sync_rows.append(r)
+                continue
+            out.add(r['job'])
+    if any(not sync_row_is_morning_recovery(r, trade_date)
+           for r in sync_rows):
+        out.add('sync_history')
     return out
 
 
@@ -530,7 +612,16 @@ def schedule_state(store, namespace, trade_date, schedule, config,
         if not name:
             continue
         last = _last_job_status(store, namespace, name, trade_date)
-        if last.get('status') == 'ok':
+        done = last.get('status') == 'ok'
+        if done and name == 'sync_history':
+            # A legacy morning recovery stamped on today is not
+            # today's evening sync: keep showing today's slot.
+            try:
+                done = sync_history_done_for_day(
+                    store, namespace, trade_date)
+            except Exception:
+                done = True
+        if done:
             start = datetime.combine(now.date() + timedelta(days=1),
                                      dtime(0, 0), tzinfo=IST)
             nxt = next_slot(job, start, config)

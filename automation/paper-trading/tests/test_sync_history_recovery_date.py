@@ -1,0 +1,257 @@
+"""sync_history morning-recovery date bug (1 Jan 2027).
+
+Fri 1 Jan 2027 08:18 IST: a manual morning recovery sync_history loaded
+the missing 31 Dec bars but was recorded as a sync_history ok run for
+trade_date 2027-01-01. So (a) the 1 Jan 17:30 evening sync never ran
+(and the manual trigger refused already_ran / 1-per-day), and (b) on
+Mon 4 Jan the morning recovery check saw the 1 Jan ok row and refused
+to recover, so the 08:45 scan would read 31 Dec bars.
+
+Local SqliteStore, fake clock, fake runner: no Fyers, no Turso, no
+network.
+"""
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+
+import manual_trigger as mt
+import render_app as ra
+import render_full_schedule as rfs
+import render_schedule as rsch
+from test_manual_trigger import _ManualMixin, _at
+
+IST = ZoneInfo('Asia/Kolkata')
+FRI = datetime(2027, 1, 1, tzinfo=IST)   # trading day
+MON = datetime(2027, 1, 4, tzinfo=IST)   # next trading day
+NS = 'paper_v2'
+
+
+def _utc(day, hour, minute):
+    return datetime(day.year, day.month, day.day, hour, minute,
+                    tzinfo=IST).astimezone(timezone.utc).strftime(
+                        '%Y-%m-%dT%H:%M:%S')
+
+
+class RecoveryDateTests(_ManualMixin, unittest.TestCase):
+    def _trigger(self, sup, routine, at, **kw):
+        res = mt.trigger(sup, routine, reason='test recovery',
+                         caller='tester', now=at, **kw)
+        self._last_thread = res.get('thread')
+        self._join(res.get('thread'))
+        return res
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = self._store()
+        self.store.execute(
+            'CREATE TABLE IF NOT EXISTS daily_ohlcv('
+            'trade_date TEXT NOT NULL, symbol TEXT NOT NULL,'
+            ' open REAL, high REAL, low REAL, close REAL,'
+            ' volume INTEGER, turnover REAL, source TEXT,'
+            ' loaded_at TEXT, PRIMARY KEY(trade_date, symbol))')
+        self.sup = self._sup(self.store)
+
+    def _bars(self, last_day):
+        self.store.execute(
+            'INSERT OR IGNORE INTO daily_ohlcv(trade_date, symbol,'
+            ' open, high, low, close, volume) VALUES(?, ?, 1, 1, 1, 1, 1)',
+            (last_day, 'NSE:TEST'))
+
+    def _legacy_morning_row(self, day='2027-01-01'):
+        """The 1 Jan 08:18 recovery as recorded by 31b6b33: ok rows
+        stamped on the trigger day, finished 08:38 IST."""
+        d = datetime.strptime(day, '%Y-%m-%d')
+        self.store.execute(
+            'INSERT INTO render_job_runs(namespace, job, trade_date,'
+            " status, started_at, finished_at) VALUES(?, 'sync_history',"
+            " ?, 'ok', ?, ?)",
+            (NS, day, _utc(d, 8, 18), _utc(d, 8, 38)))
+        self.store.execute(
+            'INSERT INTO paper_job_runs(namespace, job, session_day,'
+            ' attempt, status, owner_id, claimed_unix, lease_until_unix,'
+            " started_at, finished_at, exit_code) VALUES(?, 'sync_history',"
+            " ?, 1, 'ok', 'render:h:1:1', 0, 0, ?, ?, 0)",
+            (NS, day, _utc(d, 8, 18), _utc(d, 8, 38)))
+
+    def _legacy_morning_audit(self, day='2027-01-01'):
+        d = datetime.strptime(day, '%Y-%m-%d')
+        self.store.execute(
+            'INSERT INTO paper_manual_trigger_audit(namespace, routine,'
+            ' trigger_day, run_id, triggered_at, reason, caller, result,'
+            " detail_json) VALUES(?, 'sync_history', ?, ?, ?, 'morning"
+            " recovery', 'grok', 'ok', ?)",
+            (NS, day, 'manual-sync_history-%s-9b92c3d4' % day.replace('-', ''),
+             _utc(d, 8, 18), json.dumps({'reason': 'missed'})))
+
+    def _rows(self, day):
+        return self.store.execute(
+            'SELECT trade_date, status FROM render_job_runs'
+            " WHERE namespace=? AND job='sync_history' AND trade_date=?",
+            (NS, day))
+
+    def _evening_due(self, now):
+        sched = rsch.load_schedule(mode='live')
+        completed = rfs.completed_jobs_today(self.store, NS,
+                                             now.date().isoformat())
+        due = rfs.catch_up_due_jobs(sched, now, completed,
+                                    self.sup.config)
+        normal = rsch.due_jobs(sched, now=now, last_run={})
+        names = {j['name'] for j in due} | {j['name'] for j in normal}
+        return 'sync_history' in names and 'sync_history' not in completed
+
+    # -- new behaviour: recorded against the recovered day ----------
+
+    def test_morning_recovery_recorded_on_previous_trading_day(self):
+        self._seed_ok('sync_history', '2026-12-30')  # irrelevant day
+        self._bars('2026-12-30')
+        # Thu 31 Dec evening sync missing.
+        res = self._trigger(self.sup, 'sync_history', _at(FRI, 8, 18))
+        self.assertEqual(res['http_status'], 202, res)
+        self.assertEqual(self.calls, ['sync_history'])
+        self.assertEqual([r['status'] for r in self._rows('2026-12-31')],
+                         ['ok'])
+        self.assertEqual(self._rows('2027-01-01'), [])
+        paper = self.store.execute(
+            "SELECT session_day, status FROM paper_job_runs"
+            " WHERE job='sync_history' AND session_day='2027-01-01'")
+        self.assertEqual(paper, [])
+
+    # -- (a) evening slot of the same day ---------------------------
+
+    def test_a_evening_sync_runs_after_morning_recovery(self):
+        self._bars('2026-12-30')
+        res = self._trigger(self.sup, 'sync_history', _at(FRI, 8, 18))
+        self.assertEqual(res['http_status'], 202, res)
+        self.assertTrue(self._evening_due(_at(FRI, 17, 30)))
+        self.assertTrue(self._evening_due(_at(FRI, 18, 30)))
+        self.assertTrue(rfs.record_job_start(
+            self.store, NS, 'sync_history', '2027-01-01'))
+
+    def test_a_legacy_morning_row_does_not_block_evening(self):
+        self._legacy_morning_row()
+        self._legacy_morning_audit()
+        self.assertTrue(self._evening_due(_at(FRI, 17, 30)))
+        self.assertTrue(rfs.record_job_start(
+            self.store, NS, 'sync_history', '2027-01-01'))
+
+    def test_a_legacy_manual_evening_trigger_allowed(self):
+        self._legacy_morning_row()
+        self._legacy_morning_audit()
+        d = mt.decide(self.sup, 'sync_history', now=_at(FRI, 18, 30))
+        self.assertTrue(d['ok'], d)
+
+    def test_a_evening_manual_trigger_after_new_morning_recovery(self):
+        self._bars('2026-12-30')
+        res = self._trigger(self.sup, 'sync_history', _at(FRI, 8, 18))
+        self.assertEqual(res['http_status'], 202, res)
+        d = mt.decide(self.sup, 'sync_history', now=_at(FRI, 18, 30))
+        self.assertTrue(d['ok'], d)
+
+    def test_a_health_next_run_is_today_1730_after_legacy_morning(self):
+        self._legacy_morning_row()
+        sched = rsch.load_schedule(mode='live')
+        st = rfs.schedule_state(self.store, NS, '2027-01-01', sched,
+                                self.sup.config, now=_at(FRI, 12, 0))
+        self.assertEqual(st['jobs']['sync_history']['next_run_at'],
+                         _at(FRI, 17, 30).isoformat())
+
+    # -- (b) Monday morning recovery --------------------------------
+
+    def test_b_monday_recovery_after_new_friday_morning_recovery(self):
+        self._bars('2026-12-30')
+        res = self._trigger(self.sup, 'sync_history', _at(FRI, 8, 18))
+        self.assertEqual(res['http_status'], 202, res)
+        # Friday evening sync also missed: 1 Jan bars never stored.
+        d = mt.decide(self.sup, 'sync_history', now=_at(MON, 8, 18))
+        self.assertTrue(d['ok'], d)
+        self.assertTrue(d['detail'].get('morning_recovery_sync'))
+        self.assertEqual(d['detail'].get('recovery_day'), '2027-01-01')
+
+    def test_b_monday_legacy_morning_row_allows_recovery(self):
+        # 31b6b33 stamped Fri 08:18 recovery ok on 2027-01-01.
+        self._legacy_morning_row()
+        self._bars('2026-12-31')
+        d = mt.decide(self.sup, 'sync_history', now=_at(MON, 8, 18))
+        self.assertTrue(d['ok'], d)
+        self.assertEqual(d['detail'].get('recovery_day'), '2027-01-01')
+
+    def test_b_monday_fallback_prev_evening_ok_but_bars_stale(self):
+        # Previous day's sync recorded ok in the evening, yet the
+        # stored bars stop before that day: recovery must be allowed.
+        self.store.execute(
+            'INSERT INTO render_job_runs(namespace, job, trade_date,'
+            " status, started_at, finished_at) VALUES(?, 'sync_history',"
+            " '2027-01-01', 'ok', ?, ?)",
+            (NS, _utc(FRI, 17, 30), _utc(FRI, 17, 50)))
+        self._bars('2026-12-31')
+        d = mt.decide(self.sup, 'sync_history', now=_at(MON, 8, 18))
+        self.assertTrue(d['ok'], d)
+        self.assertTrue(d['detail'].get('stale_bars_fallback'))
+        res = self._trigger(self.sup, 'sync_history', _at(MON, 8, 18))
+        self.assertEqual(res['http_status'], 202, res)
+        self.assertEqual(self.calls, ['sync_history'])
+        self.assertEqual([r['status'] for r in self._rows('2027-01-01')],
+                         ['ok'])
+        self.assertEqual(self._rows('2027-01-04'), [])
+
+    # -- guards unchanged -------------------------------------------
+
+    def test_monday_no_recovery_when_friday_evening_sync_ok(self):
+        self.store.execute(
+            'INSERT INTO render_job_runs(namespace, job, trade_date,'
+            " status, started_at, finished_at) VALUES(?, 'sync_history',"
+            " '2027-01-01', 'ok', ?, ?)",
+            (NS, _utc(FRI, 17, 30), _utc(FRI, 17, 50)))
+        self._bars('2027-01-01')
+        d = mt.decide(self.sup, 'sync_history', now=_at(MON, 8, 18))
+        self.assertFalse(d['ok'], d)
+
+    def test_evening_sync_ok_still_already_ran(self):
+        self.store.execute(
+            'INSERT INTO render_job_runs(namespace, job, trade_date,'
+            " status, started_at, finished_at) VALUES(?, 'sync_history',"
+            " '2027-01-01', 'ok', ?, ?)",
+            (NS, _utc(FRI, 17, 30), _utc(FRI, 17, 50)))
+        d = mt.decide(self.sup, 'sync_history', now=_at(FRI, 18, 30))
+        self.assertFalse(d['ok'], d)
+        self.assertEqual(d['reason'], 'already_ran')
+        self.assertFalse(self._evening_due(_at(FRI, 17, 45)))
+
+    def test_evening_one_per_day_limit_still_applies(self):
+        self._legacy_morning_audit()
+        res = self._trigger(self.sup, 'sync_history', _at(FRI, 18, 30))
+        self.assertEqual(res['http_status'], 202, res)
+        # Make the evening run not-ok so already_ran does not mask
+        # the audit limit.
+        for t, c in (('render_job_runs', 'trade_date'),
+                     ('paper_job_runs', 'session_day')):
+            self.store.execute(
+                "UPDATE %s SET status='error' WHERE job='sync_history'"
+                " AND %s='2027-01-01'" % (t, c))
+        d = mt.decide(self.sup, 'sync_history', now=_at(FRI, 18, 50))
+        self.assertFalse(d['ok'], d)
+        self.assertEqual(d['reason'], 'already_triggered_today')
+
+    def test_morning_guards_market_lease_turso(self):
+        self._legacy_morning_row()
+        self._bars('2026-12-31')
+        self.sup.lease_held = False
+        d = mt.decide(self.sup, 'sync_history', now=_at(MON, 8, 18))
+        self.assertEqual(d['reason'], 'no_lease')
+        self.sup.lease_held = True
+        d = mt.decide(self.sup, 'sync_history', now=_at(MON, 8, 30))
+        self.assertEqual(d['reason'], 'token_refresh_window')
+        d = mt.decide(self.sup, 'sync_history', now=_at(MON, 10, 0))
+        self.assertEqual(d['reason'], 'market_hours')
+
+
+if __name__ == '__main__':
+    unittest.main()

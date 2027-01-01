@@ -382,7 +382,8 @@ def _missing_dependency(store, namespace, routine, day, config, now,
     return None
 
 
-def _triggers_today(store, namespace, routine, trade_date):
+def _triggers_today(store, namespace, routine, trade_date,
+                    evening_sync=False):
     """Accepted manual triggers for a routine today (count).
 
     Rows with result 'dry_run' or 'refused:*' do not count: a probe
@@ -396,7 +397,44 @@ def _triggers_today(store, namespace, routine, trade_date):
         ' AND result != ? AND result NOT LIKE ?'
         % AUDIT_TABLE,
         (namespace, routine, trade_date, 'dry_run', 'refused%'))
-    return int(rows[0]['n']) if rows else 0
+    n = int(rows[0]['n']) if rows else 0
+    if n and evening_sync:
+        # A morning recovery sync recovers the PREVIOUS trading day;
+        # it must not use up the evening sync's one manual trigger.
+        n -= _morning_recovery_triggers(store, namespace, routine,
+                                        trade_date)
+    return max(n, 0)
+
+
+def _morning_recovery_triggers(store, namespace, routine, trade_date):
+    """Accepted triggers today that were morning recovery syncs:
+    detail_json.morning_recovery_sync true (written since the 1 Jan
+    2027 fix), or triggered before 16:00 IST that day (a sync before
+    the completed-bar cutoff can only load the previous bar)."""
+    rows = store.execute(
+        'SELECT triggered_at, detail_json FROM %s'
+        ' WHERE namespace=? AND routine=? AND trigger_day=?'
+        ' AND result != ? AND result NOT LIKE ?'
+        % AUDIT_TABLE,
+        (namespace, routine, trade_date, 'dry_run', 'refused%'))
+    count = 0
+    for r in rows or []:
+        try:
+            d = json.loads(r.get('detail_json') or '{}')
+        except Exception:
+            d = {}
+        if isinstance(d, dict) and d.get('morning_recovery_sync'):
+            count += 1
+            continue
+        at = rfs._parse_ts(r.get('triggered_at'))
+        try:
+            day = datetime.strptime(str(trade_date), '%Y-%m-%d').date()
+        except ValueError:
+            continue
+        if at is not None and at.date() == day and \
+                at.time() < rfs.SYNC_EVENING_CUTOFF:
+            count += 1
+    return count
 
 
 def decide(sup, routine, now=None, lock_held=False,
@@ -449,14 +487,31 @@ def decide(sup, routine, now=None, lock_held=False,
     # only. Every other gate (market/token/lease/audit/1-per-day)
     # still applies.
     morning_recovery_sync = False
+    recovery_day = None
+    stale_bars_fallback = False
     if routine == 'sync_history' and \
             SCAN_WINDOW[0] <= now.time() <= SCAN_WINDOW[1]:
         prev = previous_trading_day(day, config)
-        if prev is not None and not rfs.job_completed_today(
-                store, namespace, 'sync_history', prev.isoformat()):
-            morning_recovery_sync = True
-            window = (datetime.combine(day, SCAN_WINDOW[0], tzinfo=IST),
-                      datetime.combine(day, SCAN_WINDOW[1], tzinfo=IST))
+        if prev is not None:
+            try:
+                prev_done = rfs.sync_history_done_for_day(
+                    store, namespace, prev.isoformat())
+            except Exception:
+                prev_done = True  # fail closed: no recovery on bad read
+            if not prev_done:
+                morning_recovery_sync = True
+            else:
+                # Any-morning fallback: the previous trading day's
+                # sync record says ok, but the stored bars stop before
+                # that day, so its bar was never stored.
+                last_bar = rfs.last_stored_bar(store)
+                if last_bar is not None and last_bar < prev.isoformat():
+                    morning_recovery_sync = True
+                    stale_bars_fallback = True
+            if morning_recovery_sync:
+                recovery_day = prev.isoformat()
+                window = (datetime.combine(day, SCAN_WINDOW[0], tzinfo=IST),
+                          datetime.combine(day, SCAN_WINDOW[1], tzinfo=IST))
     override_active = _override_active(routine, day)
     if override_active:
         detail['market_hours_override'] = True
@@ -520,6 +575,9 @@ def decide(sup, routine, now=None, lock_held=False,
                     'window': window_iso}
         if morning_recovery_sync:
             detail['morning_recovery_sync'] = True
+            detail['recovery_day'] = recovery_day
+            if stale_bars_fallback:
+                detail['stale_bars_fallback'] = True
         elif routine == 'scan_finalise':
             pass  # missed from its 09:10 slot; window closes 09:15
         elif routine == 'scan':
@@ -541,8 +599,19 @@ def decide(sup, routine, now=None, lock_held=False,
         return {'ok': False, 'reason': 'job_record_unreadable',
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
-    if (render_row and render_row.get('status') == 'ok') or \
-            (paper_row and paper_row.get('status') == 'ok'):
+    ran_render = bool(render_row and render_row.get('status') == 'ok')
+    ran_paper = bool(paper_row and paper_row.get('status') == 'ok')
+    if routine == 'sync_history' and not morning_recovery_sync:
+        # A legacy morning recovery stamped on today (ok, finished
+        # before 16:00) did not load today's bar: today's evening
+        # sync has not run.
+        if ran_render and rfs.sync_row_is_morning_recovery(
+                render_row, trade_date):
+            ran_render = False
+        if ran_paper and rfs.sync_row_is_morning_recovery(
+                paper_row, trade_date):
+            ran_paper = False
+    if ran_render or ran_paper:
         return {'ok': False, 'reason': 'already_ran',
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
@@ -559,8 +628,10 @@ def decide(sup, routine, now=None, lock_held=False,
         return {'ok': False, 'reason': 'missing_dependency',
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
+    evening_sync = routine == 'sync_history' and not morning_recovery_sync
     try:
-        used = _triggers_today(store, namespace, routine, trade_date)
+        used = _triggers_today(store, namespace, routine, trade_date,
+                               evening_sync=evening_sync)
     except Exception as ex:
         if auto_create_audit and _is_missing_table_error(ex):
             try:
@@ -569,7 +640,8 @@ def decide(sup, routine, now=None, lock_held=False,
                       % AUDIT_TABLE, flush=True)
                 detail['audit_table_created'] = True
                 used = _triggers_today(
-                    store, namespace, routine, trade_date)
+                    store, namespace, routine, trade_date,
+                    evening_sync=evening_sync)
             except Exception:
                 return {'ok': False, 'reason': 'audit_unavailable',
                         'detail': detail, 'job': job,
@@ -599,7 +671,8 @@ def decide(sup, routine, now=None, lock_held=False,
             'window': window_iso}
 
 
-def claim_slot(store, namespace, job_name, trade_date, now):
+def claim_slot(store, namespace, job_name, trade_date, now,
+               allow_ok=False):
     """Atomically claim the scheduler's job-slot key for a manual run.
 
     One conditional upsert on render_job_runs: it wins only when no
@@ -638,7 +711,8 @@ def claim_slot(store, namespace, job_name, trade_date, now):
             ' ON CONFLICT(namespace, job, trade_date) DO UPDATE SET'
             " status='running', started_at=excluded.started_at,"
             ' finished_at=NULL, error_code=NULL'
-            " WHERE render_job_runs.status NOT IN ('running', 'ok')",
+            + (" WHERE render_job_runs.status != 'running'" if allow_ok
+               else " WHERE render_job_runs.status NOT IN ('running', 'ok')"),
             (namespace, job_name, trade_date, 'running', _now_iso()))
     except Exception:
         return False, prior
@@ -722,7 +796,8 @@ def new_run_id(routine, trade_date):
 
 
 def _background_run(sup, job, routine, trade_date, run_id, audit_id,
-                    now, override_active=False):
+                    now, override_active=False, record_day=None,
+                    audit_detail=None):
     """Run the job the way the scheduler runs it, then settle up.
 
     Calls the supervisor's _run_job_sync — the same function the
@@ -738,10 +813,14 @@ def _background_run(sup, job, routine, trade_date, run_id, audit_id,
         for attempt in range(max_tries):
             if override_active:
                 _wait_for_engine_lock_free()
-            sup._run_job_sync(job, now)
+            if record_day and record_day != trade_date:
+                sup._run_job_sync(job, now, record_day=record_day)
+            else:
+                sup._run_job_sync(job, now)
             try:
                 last = rfs._last_job_status(
-                    sup.store, sup.namespace, routine, trade_date)
+                    sup.store, sup.namespace, routine,
+                    record_day or trade_date)
                 outcome = (last or {}).get('status') or 'ok'
             except Exception:
                 outcome = 'ok'
@@ -752,8 +831,9 @@ def _background_run(sup, job, routine, trade_date, run_id, audit_id,
                       ' lock_retry=%d' % (routine, run_id, attempt + 1),
                       flush=True)
         if audit_id is not None:
-            update_audit_result(sup.store, audit_id, outcome,
-                                {'run_id': run_id})
+            settled = {'run_id': run_id}
+            settled.update(audit_detail or {})
+            update_audit_result(sup.store, audit_id, outcome, settled)
         print('manual_trigger routine=%s run_id=%s result=%s'
               % (routine, run_id, outcome), flush=True)
     except Exception as ex:
@@ -834,8 +914,18 @@ def trigger(sup, routine, reason='', caller='manual', dry_run=False,
                                 'detail': decision['detail']},
                     'thread': None}
         job = decision['job']
-        claimed, prior = claim_slot(store, namespace, routine,
-                                    trade_date, now)
+        ddetail = decision.get('detail') or {}
+        # A morning recovery sync is recorded and claimed on the
+        # previous trading day whose bar it loads, so it never
+        # satisfies today's evening sync_history slot.
+        record_day = trade_date
+        if routine == 'sync_history' and \
+                ddetail.get('morning_recovery_sync') and \
+                ddetail.get('recovery_day'):
+            record_day = ddetail['recovery_day']
+        claimed, prior = claim_slot(
+            store, namespace, routine, record_day, now,
+            allow_ok=bool(ddetail.get('stale_bars_fallback')))
         if not claimed:
             _audit_best_effort(store, namespace, routine, trade_date,
                                run_id, reason, caller,
@@ -846,14 +936,17 @@ def trigger(sup, routine, reason='', caller='manual', dry_run=False,
                                 'routine': routine},
                     'thread': None}
         try:
+            accepted_detail = {'reason': decision['reason']}
+            if record_day != trade_date:
+                accepted_detail['morning_recovery_sync'] = True
+                accepted_detail['recovery_day'] = record_day
             audit_id = write_audit(store, namespace, routine,
                                    trade_date, run_id, reason, caller,
-                                   'accepted',
-                                   {'reason': decision['reason']})
+                                   'accepted', accepted_detail)
         except Exception:
             # The accepted trigger has no audit marker: roll the
             # claim back and refuse rather than run unaudited.
-            rollback_claim(store, namespace, routine, trade_date,
+            rollback_claim(store, namespace, routine, record_day,
                            prior)
             return {'http_status': 503,
                     'payload': {'status': 'error',
@@ -868,6 +961,10 @@ def trigger(sup, routine, reason='', caller='manual', dry_run=False,
             target=_background_run,
             args=(sup, job, routine, trade_date, run_id, audit_id,
                   now, override_active),
+            kwargs={'record_day': record_day,
+                    'audit_detail': (accepted_detail
+                                     if record_day != trade_date
+                                     else None)},
             daemon=True)
         try:
             sup._job_thread = thread
@@ -877,7 +974,7 @@ def trigger(sup, routine, reason='', caller='manual', dry_run=False,
             thread.start()
         except Exception:
             # The thread never started: roll everything back.
-            rollback_claim(store, namespace, routine, trade_date,
+            rollback_claim(store, namespace, routine, record_day,
                            prior)
             update_audit_result(store, audit_id, 'error',
                                 {'run_id': run_id,
