@@ -62,7 +62,7 @@ function AdaptiveEvidence({live}) {
     {kind === 'live_paper' && (paperFills.length
       ? <ul className="ad-feed" aria-label="Adaptive paper fills">{paperFills.map((f, i) => <li key={`${f.strategy}-${f.symbol}-${i}`}>
           <Tag tone="good">PAPER BUY</Tag>
-          <div><span className="ad-sym">{ticker(f.symbol)}</span><small>{strategyCode(f.strategy)} · {strategyName(f.strategy)} · {f.qty} @ {inr(f.entry_price)} · entry {f.entry_at}</small></div>
+          <div><span className="ad-sym">{ticker(f.symbol)}</span><small>{strategyCode(f.strategy)} · {strategyName(f.strategy)} · {f.qty} @ {inr(f.entry_price)} · entry {f.entry_at}{f.mark_price !== null && f.mark_price !== undefined ? ` · daily close ${inr(f.mark_price)} on ${f.mark_date ?? '—'} (not a live price) · unrealized ${signedInr(f.unrealized_pnl)}` : ' · daily close unavailable'}</small></div>
         </li>)}</ul>
       : <p className="ad-muted" role="note">{payload?.emptyReason ?? 'No adaptive paper fills yet — the simulated paper book holds no open fills.'}</p>)}
     <SortTable caption="adaptive evidence by strategy" rows={rows} rowKey={r => r.id} pageSize={rows.length} columns={[

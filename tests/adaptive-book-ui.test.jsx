@@ -349,7 +349,9 @@ describe('AdaptiveEngine analytics pin + evidence toggle', () => {
     const analyticsCalls = calls.filter(u => u.includes('view=analytics'));
     expect(analyticsCalls.length).toBeGreaterThan(0);
     expect(analyticsCalls.some(u => !new URLSearchParams(u.split('?')[1]).has('book'))).toBe(true);
-    expect(analyticsCalls.some(u => { const q = new URLSearchParams(u.split('?')[1]); return q.get('book') === 'adaptive' && q.get('evidence') === 'live_shadow'; })).toBe(true);
+    expect(analyticsCalls.some(u => { const q = new URLSearchParams(u.split('?')[1]); return q.get('book') === 'adaptive' && q.get('evidence') === 'live_paper'; })).toBe(true);
+    // Default is Live paper (owner decision 1 Jan 2027); shadow stays one tap away.
+    expect(analyticsCalls.some(u => { const q = new URLSearchParams(u.split('?')[1]); return q.get('book') === 'adaptive' && q.get('evidence') === 'live_shadow'; })).toBe(false);
   });
 
   it('shows 17 candidates, toggle switches live-shadow to replay, never summed', async () => {

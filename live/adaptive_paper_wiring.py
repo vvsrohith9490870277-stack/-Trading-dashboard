@@ -1,7 +1,10 @@
 """Wiring: signal source + quote source for adaptive paper morning fill.
 
 Signal source: adaptive_top_picks rank-1 fillable picks, latest bar_date
-before session_day (namespace adaptive_v1). Quote source: adapter over
+before session_day (namespace adaptive_v1), plus SELL signals for open
+adaptive_paper_v1 positions whose own strategy exit rule fired on stored
+daily_ohlcv closes since entry (live/adaptive_paper_exits.py, owner
+decision 1 Jan 2027). SELLs are listed before BUYs. Quote source: adapter over
 engine MarketData.quotes() output {symbol:{price,quote_at}} -> morning
 fill {symbol:{price,quote_date}}. Disabled by default: run_wired_fill
 requires ADAPTIVE_PAPER_LIVE=1 (checked in morning fill) and schedule
@@ -44,8 +47,23 @@ def run_wired_fill(db, session_day, quote_fn, env=None, policy=None):
     if not cs.paper_enabled(env):
         return {'status': 'disabled', 'reason': 'ADAPTIVE_PAPER_LIVE_not_1',
                 'filled': 0, 'skipped': []}
-    signals = pending_signals(db, session_day, policy=policy)
+    buys = pending_signals(db, session_day, policy=policy)
+    # Exits first, then entries -- the shadow engine fills pending SELLs
+    # before BUYs at the open (adaptive_engine.py:1320-1322), so a sleeve
+    # slot freed by its strategy's exit rule can be refilled by that
+    # sleeve's rank-1 pick in the same 09:16 run.
+    import adaptive_paper_exits as ape
+    try:
+        sells, exit_checks = ape.exit_signals(db, session_day)
+    except Exception as e:  # exits unavailable: hold positions, still do BUYs
+        sells, exit_checks = [], [{'exit': False,
+                                   'reason': 'exit_evaluation_unavailable',
+                                   'error': type(e).__name__}]
+    signals = sells + buys
     quotes = adapt_quotes(quote_fn(sorted({s['symbol'] for s in signals}))) \
         if signals else {}
-    return amf.run_morning_fill(db, signals, quotes, session_day,
-                                env=env, policy=policy)
+    out = amf.run_morning_fill(db, signals, quotes, session_day,
+                               env=env, policy=policy)
+    out['exit_checks'] = exit_checks
+    out['exit_signals'] = len(sells)
+    return out

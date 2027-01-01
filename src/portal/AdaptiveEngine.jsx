@@ -70,7 +70,7 @@ export default function AdaptiveEngine({refreshKey = 0} = {}) {
   const analytics = usePinnedAnalytics(refreshKey);
   const shadow = analytics.data?.adaptive?.shadow_candidates ?? null;
   const [trendId, setTrendId] = useState(1);
-  const [evidenceKind, setEvidenceKind] = useState('live_shadow');
+  const [evidenceKind, setEvidenceKind] = useState('live_paper');
   // Candidate metrics: Senior adaptive analytics, evidence string +
   // strategies[]; switching kind refetches with evidence= param.
   const adaptiveRead = usePinnedAnalytics(refreshKey, `/api/dashboard?view=analytics&book=adaptive&evidence=${evidenceKind}`);

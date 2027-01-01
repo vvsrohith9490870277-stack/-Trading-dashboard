@@ -21,7 +21,9 @@ async function fixture(){
  CREATE TABLE adaptive_candidate_daily(namespace TEXT NOT NULL,strategy INTEGER NOT NULL,trade_date TEXT NOT NULL,equity_paise INTEGER NOT NULL,mode TEXT NOT NULL,simulated INTEGER NOT NULL,recorded_at TEXT NOT NULL,PRIMARY KEY(namespace,strategy,trade_date));
  CREATE TABLE adaptive_candidate_trades(namespace TEXT NOT NULL,strategy INTEGER NOT NULL,symbol TEXT NOT NULL,entry_date TEXT NOT NULL,exit_date TEXT,qty INTEGER NOT NULL,entry_price REAL NOT NULL,exit_price REAL,net_pnl_paise INTEGER,mode TEXT NOT NULL,simulated INTEGER NOT NULL,recorded_at TEXT NOT NULL,PRIMARY KEY(namespace,strategy,symbol,entry_date));
  CREATE TABLE market_regime_daily(trade_date TEXT PRIMARY KEY,regime_raw TEXT,regime TEXT,inputs_json TEXT,policy_version TEXT,computed_at TEXT);
- CREATE TABLE dashboard_daily_summary(book TEXT NOT NULL,view TEXT NOT NULL,trade_date TEXT NOT NULL,payload_json TEXT NOT NULL,computed_at TEXT NOT NULL,PRIMARY KEY(book,view,trade_date));`);
+ CREATE TABLE dashboard_daily_summary(book TEXT NOT NULL,view TEXT NOT NULL,trade_date TEXT NOT NULL,payload_json TEXT NOT NULL,computed_at TEXT NOT NULL,PRIMARY KEY(book,view,trade_date));
+ CREATE TABLE daily_ohlcv(trade_date TEXT NOT NULL,symbol TEXT NOT NULL,open REAL,high REAL,low REAL,close REAL,volume REAL,PRIMARY KEY(trade_date,symbol));
+ CREATE INDEX daily_ohlcv_symbol_trade_date_idx ON daily_ohlcv(symbol,trade_date);`);
  const t=(strategy,symbol,entry,exit,qty,ep,xp,pnl,mode)=>({sql:'INSERT INTO adaptive_candidate_trades VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',args:['adaptive_v1',strategy,symbol,entry,exit,qty,ep,xp,pnl,mode,1,'2026-12-17T12:00:00Z']});
  await db.batch([
   t(101,'ABB-EQ','2026-12-01','2026-12-08',10,100,120,20000,'shadow'),
@@ -162,7 +164,7 @@ describe('read budget: LIMITs, namespace, EXPLAIN SEARCH not SCAN',()=>{
  });
  it('EXPLAIN shows SEARCH (PK seek), never SCAN, on the fixture',async()=>{
   const db=await fixture();
-  const args={overviewTrades:['adaptive_v1','shadow','adaptive_v1','shadow'],overviewPositions:['adaptive_v1','shadow',null,null,null,null,20,0],analyticsTrades:['adaptive_v1','shadow'],analyticsDaily:['adaptive_v1','shadow'],positionsCount:['adaptive_v1','shadow',null,null,null,null],positionsRows:['adaptive_v1','shadow',null,null,null,null,25,0],tradesCount:['adaptive_v1','shadow',null,null,null,null],tradesRows:['adaptive_v1','shadow',null,null,null,null,25,0]};
+  const args={positionsRowsMarked:['adaptive_v1','shadow',null,null,null,null,25,0,25],overviewTrades:['adaptive_v1','shadow','adaptive_v1','shadow'],overviewPositions:['adaptive_v1','shadow',null,null,null,null,20,0],analyticsTrades:['adaptive_v1','shadow'],analyticsDaily:['adaptive_v1','shadow'],positionsCount:['adaptive_v1','shadow',null,null,null,null],positionsRows:['adaptive_v1','shadow',null,null,null,null,25,0],tradesCount:['adaptive_v1','shadow',null,null,null,null],tradesRows:['adaptive_v1','shadow',null,null,null,null,25,0]};
   for(const [name,sql] of Object.entries(ADAPTIVE_SQL)){
    const plan=(await db.execute({sql:'EXPLAIN QUERY PLAN '+sql,args:args[name]})).rows.map(r=>String(r.detail)).join(' | ');
    expect(plan,name).toMatch(/SEARCH adaptive_candidate/);expect(plan,name).not.toMatch(/SCAN adaptive_candidate/);
@@ -187,5 +189,33 @@ describe('dashboard_daily_summary dispatch (S4 reader wiring)',()=>{
   const miss=await capture(db,{view:'overview',book:'adaptive',evidence:'replay'});
   expect(miss.out.totals.closedTrades).toBe(1);expect(miss.out.source).toBe('live');
   expect(miss.seen.length).toBeLessThanOrEqual(3);
+ });
+});
+
+// Owner decision 1 Jan 2027: unrealized P&L from the latest stored daily close.
+describe('adaptive marks from the latest stored daily close',()=>{
+ const withBars=async db=>{
+  for(const [d,c] of [['2026-12-15',2900],['2026-12-16',3100],['2026-12-17',3300]])await db.execute({sql:'INSERT INTO daily_ohlcv(trade_date,symbol,open,high,low,close) VALUES(?,?,?,?,?,?)',args:[d,'TCS-EQ',c,c,c,c]});};
+ it('overview: marks open positions at the latest daily close and labels it',async()=>{
+  const db=await fixture();await withBars(db);
+  const {out,seen}=await capture(db,{view:'overview',book:'adaptive'});
+  expect(out.positions[0]).toMatchObject({symbol:'TCS-EQ',mark_price:3300,mark_date:'2026-12-17',mark_basis:'daily_close',mark_state:'daily_close',unrealized_pnl:3000});
+  expect(out.positions[0].mark_basis_label).toMatch(/daily close/i);
+  expect(out.totals).toMatchObject({unrealized:3000,total:3150,missingMarks:0});
+  expect(seen.filter(s=>/FROM daily_ohlcv/.test(s.sql)).length).toBe(1);
+  expect(seen.length).toBeLessThanOrEqual(3);
+ });
+ it('positions: same daily-close mark',async()=>{
+  const db=await fixture();await withBars(db);
+  const pos=await capture(db,{view:'positions',book:'adaptive',strategy:'205'});
+  expect(pos.out.rows[0]).toMatchObject({mark_price:3300,mark_date:'2026-12-17',unrealized_pnl:3000});
+  expect(pos.seen.length).toBeLessThanOrEqual(3);
+ });
+ it('no stored close: mark stays missing and unrealized stays null',async()=>{
+  const db=await fixture();await withBars(db);
+  await db.execute("DELETE FROM daily_ohlcv");
+  const {out}=await capture(db,{view:'overview',book:'adaptive'});
+  expect(out.positions[0]).toMatchObject({mark_price:null,mark_state:'missing',unrealized_pnl:null});
+  expect(out.totals.unrealized).toBeNull();
  });
 });
