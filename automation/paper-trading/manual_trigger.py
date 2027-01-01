@@ -672,7 +672,7 @@ def decide(sup, routine, now=None, lock_held=False,
 
 
 def claim_slot(store, namespace, job_name, trade_date, now,
-               allow_ok=False):
+               allow_ok=False, allow_legacy_morning=False):
     """Atomically claim the scheduler's job-slot key for a manual run.
 
     One conditional upsert on render_job_runs: it wins only when no
@@ -686,7 +686,7 @@ def claim_slot(store, namespace, job_name, trade_date, now,
     prior = None
     try:
         rows = store.execute(
-            'SELECT status, started_at FROM render_job_runs'
+            'SELECT status, started_at, finished_at FROM render_job_runs'
             ' WHERE namespace=? AND job=? AND trade_date=?',
             (namespace, job_name, trade_date))
         if rows:
@@ -704,6 +704,28 @@ def claim_slot(store, namespace, job_name, trade_date, now,
             ' AND started_at < ?',
             ('error', 'stale_running_takeover', namespace, job_name,
              trade_date, cutoff))
+        condition = (
+            " WHERE render_job_runs.status != 'running'" if allow_ok
+            else " WHERE render_job_runs.status NOT IN ('running', 'ok')")
+        extra = ()
+        if (allow_legacy_morning and not allow_ok
+                and job_name == 'sync_history' and rows
+                and rfs.sync_row_is_morning_recovery(rows[0], trade_date)):
+            # Same legacy-row predicate as decide(): a pre-fix morning
+            # recovery ok row did not load this day's bar. Match the
+            # exact row read above so the upsert stays atomic and
+            # never takes a running row or a genuine evening ok row.
+            seen = rows[0]
+            parts = ["render_job_runs.status='ok'"]
+            args = []
+            for col in ('started_at', 'finished_at'):
+                if seen.get(col) is None:
+                    parts.append('render_job_runs.%s IS NULL' % col)
+                else:
+                    parts.append('render_job_runs.%s=?' % col)
+                    args.append(seen.get(col))
+            condition += " OR (" + " AND ".join(parts) + ")"
+            extra = tuple(args)
         n = store.affected_rows(
             'INSERT INTO render_job_runs(namespace, job, trade_date,'
             ' status, started_at, finished_at, error_code)'
@@ -711,9 +733,9 @@ def claim_slot(store, namespace, job_name, trade_date, now,
             ' ON CONFLICT(namespace, job, trade_date) DO UPDATE SET'
             " status='running', started_at=excluded.started_at,"
             ' finished_at=NULL, error_code=NULL'
-            + (" WHERE render_job_runs.status != 'running'" if allow_ok
-               else " WHERE render_job_runs.status NOT IN ('running', 'ok')"),
-            (namespace, job_name, trade_date, 'running', _now_iso()))
+            + condition,
+            (namespace, job_name, trade_date, 'running', _now_iso())
+            + extra)
     except Exception:
         return False, prior
     return n == 1, prior
@@ -925,7 +947,8 @@ def trigger(sup, routine, reason='', caller='manual', dry_run=False,
             record_day = ddetail['recovery_day']
         claimed, prior = claim_slot(
             store, namespace, routine, record_day, now,
-            allow_ok=bool(ddetail.get('stale_bars_fallback')))
+            allow_ok=bool(ddetail.get('stale_bars_fallback')),
+            allow_legacy_morning=(routine == 'sync_history'))
         if not claimed:
             _audit_best_effort(store, namespace, routine, trade_date,
                                run_id, reason, caller,

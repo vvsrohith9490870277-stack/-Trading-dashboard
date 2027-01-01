@@ -14,7 +14,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -251,6 +251,132 @@ class RecoveryDateTests(_ManualMixin, unittest.TestCase):
         self.assertEqual(d['reason'], 'token_refresh_window')
         d = mt.decide(self.sup, 'sync_history', now=_at(MON, 10, 0))
         self.assertEqual(d['reason'], 'market_hours')
+
+
+class RealTriggerClaimTests(unittest.TestCase):
+    """Drive the real trigger(), including the atomic claim."""
+    setUp = RecoveryDateTests.setUp
+    tearDown = RecoveryDateTests.tearDown
+    _store = RecoveryDateTests._store
+    _sup = RecoveryDateTests._sup
+    _join = RecoveryDateTests._join
+    _bars = RecoveryDateTests._bars
+    _legacy_morning_row = RecoveryDateTests._legacy_morning_row
+    _legacy_morning_audit = RecoveryDateTests._legacy_morning_audit
+    _rows = RecoveryDateTests._rows
+    _trigger = RecoveryDateTests._trigger
+
+    def _capture_claim(self):
+        original = self.sup._job_runner
+        self.claimed = None
+
+        def runner(job):
+            run = original(job)
+            def wrapped(name):
+                self.claimed = [
+                    (r['trade_date'], r['status'])
+                    for r in self._rows('2027-01-01')]
+                return run(name)
+            return wrapped
+        self.sup._job_runner = runner
+
+    def _set_render(self, status, started, finished=None):
+        self.store.execute(
+            "DELETE FROM render_job_runs WHERE namespace=? AND"
+            " job='sync_history' AND trade_date='2027-01-01'", (NS,))
+        self.store.execute(
+            'INSERT INTO render_job_runs(namespace, job, trade_date,'
+            " status, started_at, finished_at) VALUES(?, 'sync_history',"
+            " '2027-01-01', ?, ?, ?)",
+            (NS, status, started, finished))
+
+    def _accepted_audits(self):
+        return [r for r in self.store.execute(
+            "SELECT * FROM paper_manual_trigger_audit"
+            " WHERE routine='sync_history'")
+            if r['result'] != 'dry_run'
+            and not str(r['result']).startswith('refused')]
+
+    def _assert_refused(self, res, reason):
+        self.assertEqual(res['http_status'], 409, res)
+        self.assertEqual(res['payload']['reason'], reason, res)
+        self.assertEqual(self.calls, [])
+        self.assertFalse(mt.JOB_LOCK.locked())
+
+    def test_a_evening_trigger_overrides_legacy_morning_row(self):
+        self._legacy_morning_row()
+        self._legacy_morning_audit()
+        self._capture_claim()
+        res = self._trigger(self.sup, 'sync_history', _at(FRI, 19, 40))
+        self.assertEqual(res['http_status'], 202, res)
+        self.assertEqual(self.claimed, [('2027-01-01', 'running')])
+        self.assertEqual(self.calls, ['sync_history'])
+        self.assertEqual([r['status'] for r in self._rows('2027-01-01')],
+                         ['ok'])
+        self.assertTrue(rfs.sync_history_done_for_day(
+            self.store, NS, '2027-01-01'))
+        self.assertEqual(len(self._accepted_audits()), 2)
+
+    def test_b_monday_trigger_recovers_over_legacy_friday_row(self):
+        self._legacy_morning_row()
+        self._legacy_morning_audit()
+        self._bars('2026-12-31')
+        self._capture_claim()
+        res = self._trigger(self.sup, 'sync_history', _at(MON, 8, 15))
+        self.assertEqual(res['http_status'], 202, res)
+        self.assertEqual(self.claimed, [('2027-01-01', 'running')])
+        self.assertEqual(self.calls, ['sync_history'])
+        self.assertEqual([r['status'] for r in self._rows('2027-01-01')],
+                         ['ok'])
+        self.assertEqual(self._rows('2027-01-04'), [])
+
+    def test_c_running_row_is_still_refused(self):
+        for at in (_at(FRI, 19, 40), _at(MON, 8, 15)):
+            with self.subTest(at=at.isoformat()):
+                self._set_render(
+                    'running',
+                    (at - timedelta(minutes=2)).astimezone(
+                        timezone.utc).strftime('%Y-%m-%dT%H:%M:%S'))
+                res = self._trigger(self.sup, 'sync_history', at)
+                # Monday's recovery claims Friday's row; the atomic
+                # claim refuses that row if it is still running.
+                self._assert_refused(
+                    res, 'already_running' if at.date() == FRI.date()
+                    else 'claim_failed')
+                self.assertEqual(
+                    [r['status'] for r in self._rows('2027-01-01')],
+                    ['running'])
+
+    def test_d_genuine_evening_ok_row_is_still_refused(self):
+        self._set_render('ok', _utc(FRI, 17, 30), _utc(FRI, 17, 50))
+        self._bars('2027-01-01')
+        res = self._trigger(self.sup, 'sync_history', _at(FRI, 19, 40))
+        self._assert_refused(res, 'already_ran')
+        claimed, _ = mt.claim_slot(
+            self.store, NS, 'sync_history', '2027-01-01',
+            _at(FRI, 19, 40))
+        self.assertFalse(claimed)
+        mon = self._trigger(self.sup, 'sync_history', _at(MON, 8, 15))
+        self.assertEqual(mon['http_status'], 409, mon)
+        self.assertEqual(self.calls, [])
+        self.assertEqual([r['status'] for r in self._rows('2027-01-01')],
+                         ['ok'])
+
+    def test_e_evening_audit_limit_applies_after_legacy_recovery(self):
+        self._legacy_morning_row()
+        self._legacy_morning_audit()
+        first = self._trigger(self.sup, 'sync_history', _at(FRI, 19, 40))
+        self.assertEqual(first['http_status'], 202, first)
+        for table, col in (('render_job_runs', 'trade_date'),
+                           ('paper_job_runs', 'session_day')):
+            self.store.execute(
+                "UPDATE %s SET status='error' WHERE job='sync_history'"
+                " AND %s='2027-01-01'" % (table, col))
+        self.calls.clear()
+        second = self._trigger(self.sup, 'sync_history',
+                               _at(FRI, 19, 50))
+        self._assert_refused(second, 'already_triggered_today')
+        self.assertEqual(len(self._accepted_audits()), 2)
 
 
 if __name__ == '__main__':
