@@ -1,0 +1,4 @@
+# Real fill log and generated reports are local/manual data: never commit.
+*
+!.gitignore
+!fill_log.sample.csv
