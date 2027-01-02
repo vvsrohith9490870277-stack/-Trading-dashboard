@@ -418,9 +418,11 @@ class SchedulerTests(PlanAssertions, unittest.TestCase):
             store = RecordingStore(_store(tmp, engine=False))
             sup = self._sup(store)
             fri = lambda h, m: datetime(2026, 11, 20, h, m, tzinfo=IST)
-            # 20:00 Friday: scan and EOD done, every slot passed: idle.
+            # 20:00 Friday: scan, EOD and the B08 evening catch-up
+            # jobs done, every slot passed: idle.
             import render_jobs as rj
-            for name in ('scan', 'eod'):
+            for name in ('scan', 'eod', 'evening_action_digest',
+                         'audit_export', 'surveillance_snapshot'):
                 rj.run_job(store.inner, NS, name, '2026-11-20', owner_id='o',
                            runner=lambda n: {'exit_code': 0})
             sup._manage_jobs(now=fri(20, 0))

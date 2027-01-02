@@ -904,6 +904,18 @@ class Supervisor:
                     m_wr = _re.search(r'"evening_snapshot"\s*:\s*\{[^}]*"written"\s*:\s*(true|false)', tail_text)
                     if m_wr and m_wr.group(1) == 'true':
                         written = True
+                    elif reason is None:
+                        # B08: the full report exceeds the stdout
+                        # tail, so the parsed dict is gone; keep the
+                        # snapshot refusal reason (e.g.
+                        # source_not_live_ok_asm) instead of recording
+                        # only the generic not-written error.
+                        m_reason = _re.search(
+                            r'"evening_snapshot"\s*:\s*\{[^}]*'
+                            r'"reason"\s*:\s*"([A-Za-z0-9_]+)"',
+                            tail_text)
+                        if m_reason:
+                            reason = m_reason.group(1)
                 if not written:
                     res = dict(res)
                     res['exit_code'] = 1

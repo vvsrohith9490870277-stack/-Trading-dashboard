@@ -96,6 +96,24 @@ class OutageRecovery1JanTests(unittest.TestCase):
         self.assertEqual(res["exit_code"], 1)
         self.assertEqual(res["report_error"], "source_failed")
 
+    def test_surveillance_snapshot_truncated_tail_keeps_reason(self):
+        # B08: the full report (flagged-symbol lists) exceeds the
+        # 2000-char stdout tail, so only the tail survives; the
+        # recorded error must still name why no snapshot was written
+        # instead of the generic evening_snapshot_not_written.
+        sup = ra.Supervisor.__new__(ra.Supervisor)
+        sup._child_env = lambda: {}
+        job = {"name": "surveillance_snapshot", "command": "surveillance-snapshot"}
+        runner = sup._job_runner(job)
+        tail = ('"flagged_symbols": ["AAA", "BBB"], '
+                '"evening_snapshot": {"written": false, '
+                '"reason": "source_not_live_ok_asm"}}')
+        fake = {"exit_code": 0, "stdout_tail": tail, "stderr_tail": ""}
+        with mock.patch.object(ra, "run_job_streaming", return_value=fake):
+            res = runner("surveillance_snapshot")
+        self.assertEqual(res["exit_code"], 1)
+        self.assertEqual(res["report_error"], "source_not_live_ok_asm")
+
     def test_surveillance_snapshot_ok_when_written_true(self):
         sup = ra.Supervisor.__new__(ra.Supervisor)
         sup._child_env = lambda: {}
