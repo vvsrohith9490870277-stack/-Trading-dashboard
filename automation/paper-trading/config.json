@@ -108,7 +108,6 @@
     "request_timeout_seconds": 30,
     "auth_circuit_open_seconds": 1800,
     "rate_limit_fail_fast": true,
-    "rate_limit_cooloff_seconds": 180,
     "quotes_batch_first": true,
     "quotes_fallback_note": "Primary path is one /data/quotes request per cycle (chunked at quotes_max_symbols_per_request). Freshness uses exchange ltt when present and never midnight tt. If ltt is absent during a verified open session, quote_at is the response time (FYERS documented quotes fields have no ltt, only tt). Depth is used only when official open or auction price is missing. A shared per-second/minute/day budget (headroom vs the Standard plan) is enforced and logged; history sync cannot spend the session-monitor reserve.",
     "fyers_plan": "standard",
