@@ -63,9 +63,12 @@ class ScheduleTests(unittest.TestCase):
         by_name = {j['name']: j for j in sched['jobs']}
         self.assertEqual(by_name['adaptive_eod']['timeout_s'], 1200)
         self.assertEqual(by_name['adaptive_eod']['rss_cap_mb'], 407)
+        # N6: realmoney_report carries its own 5-minute timeout only.
+        self.assertEqual(by_name['realmoney_report']['timeout_s'], 300)
         for name, job in by_name.items():
-            if name != 'adaptive_eod':
+            if name not in ('adaptive_eod', 'realmoney_report'):
                 self.assertNotIn('timeout_s', job, name)
+            if name != 'adaptive_eod':
                 self.assertNotIn('rss_cap_mb', job, name)
 
     def test_times_are_ist(self):

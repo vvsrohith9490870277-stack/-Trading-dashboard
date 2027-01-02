@@ -497,3 +497,31 @@ def run_evening_digest_job(store, namespace, session_day, owner_id,
 
     return run_job(store, namespace, 'evening_action_digest',
                    session_day, owner_id, runner)
+
+
+# N6 realmoney evening report (2 Jan 2027): read-only JSON report
+# after the existing evening jobs (scheduled 19:15 IST, after
+# adaptive_eod 17:45 and db_sync 19:00). Its own 5-minute timeout;
+# a failure is a normal job failure only and never affects the
+# paper engine or other jobs.
+REALMONEY_JOB = 'realmoney_report'
+REALMONEY_TIMEOUT_S = 300
+
+
+def realmoney_argv(python, repo_root, today):
+    """Argv for the realmoney_report child: the realmoney package
+    CLI at the repo root, read-only against the live DB."""
+    from pathlib import Path as _Path
+    script = _Path(repo_root) / 'realmoney' / 'evening_report.py'
+    return [python, str(script), '--date', today.isoformat()]
+
+
+def run_realmoney_job_isolated(runner):
+    """Failure isolation: any exception becomes a normal failed-job
+    result dict instead of propagating into the scheduler."""
+    try:
+        return runner(REALMONEY_JOB)
+    except Exception as ex:  # noqa: BLE001 - isolation is the point
+        return {'exit_code': 1,
+                'report_error': 'realmoney_report_failed:%s'
+                                % type(ex).__name__}

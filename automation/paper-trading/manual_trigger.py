@@ -120,7 +120,7 @@ JOB_LOCK = threading.Lock()
 ALLOWED_ROUTINES = frozenset({
     'preflight', 'scan', 'scan_finalise', 'eod', 'support',
     'sync_history', 'adaptive_archive', 'adaptive_eod', 'revalue',
-    'audit_export',
+    'audit_export', 'realmoney_report',
 })
 
 # Weekend catch-up (2 Jan 2027): under the same env-guarded one-day

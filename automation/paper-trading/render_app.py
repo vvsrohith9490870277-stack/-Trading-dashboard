@@ -761,6 +761,16 @@ class Supervisor:
                 if not topup.exists():
                     return rj.archive_topup_stub_result()
                 cmd = rj.archive_topup_argv(job, sys.executable, topup)
+            elif job['name'] == rj.REALMONEY_JOB:
+                # N6: read-only evening report child (realmoney/
+                # evening_report.py); isolated, 5-minute timeout
+                # from the schedule entry, writes only the local
+                # state JSON served by GET /realmoney/latest.
+                from pathlib import Path as _Path
+                repo_root = _Path(__file__).resolve().parents[2]
+                cmd = rj.realmoney_argv(
+                    sys.executable, repo_root,
+                    datetime.now(IST).date())
             elif job['name'] == 'adaptive_eod':
                 # Dispatch adaptive_runner.py directly (same pattern as
                 # adaptive_archive above) so an idle engine.py parent
@@ -2047,8 +2057,38 @@ class Supervisor:
             self.lease_held = False
 
 
+def realmoney_latest_payload():
+    """(code, payload) for GET /realmoney/latest: the latest
+    evening report JSON file plus generated_at (IST). File-backed
+    (state/realmoney_latest.json, REALMONEY_REPORT_PATH override);
+    no DB read or write. 404 until the first report exists."""
+    from pathlib import Path as _Path
+    path = _Path(os.environ.get('REALMONEY_REPORT_PATH') or
+                 _Path(__file__).resolve().parents[2] / 'state' /
+                 'realmoney_latest.json')
+    try:
+        report = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return 404, {'status': 'not_available',
+                     'reason': 'realmoney_report_not_generated_yet',
+                     'generated_at': None, 'report': None}
+    return 200, {'status': 'ok',
+                 'generated_at': report.get('generated_at'),
+                 'generated_at_ist': report.get('generated_at_ist'),
+                 'report': report}
+
+
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == '/realmoney/latest':
+            code, payload = realmoney_latest_payload()
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path != '/health':
             self.send_response(404)
             self.end_headers()
