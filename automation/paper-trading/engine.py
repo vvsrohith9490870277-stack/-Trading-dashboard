@@ -1750,6 +1750,19 @@ def _refresh_full_sleeves(day, positions):
     for k in [k for k in _FULL_SLEEVES if k[0] == NS and k[1] == day]:
         if counts.get(k[2], 0) < limit:
             _FULL_SLEEVES.discard(k)
+_PASS_NOTED=set()
+def _note_passed_over(db,s,t,day,cause,rule):
+ """B07: a pending signal passed over in the monitor (duplicate
+ strategy+symbol already filled this poll, or session-sticky skip)
+ gets one SKIP decision per session, so no pending signal is left
+ without a recorded reason."""
+ if not s.get('id'):return
+ key=(NS,day,s.get('id'),cause)
+ if key in _PASS_NOTED:return
+ for k in [k for k in _PASS_NOTED if k[1]!=day]:_PASS_NOTED.discard(k)
+ _PASS_NOTED.add(key)
+ try:decide(db,s,t,'SKIP',cause,rule,{'quantity':0,'recorded_once_per_session':True})
+ except Exception:pass
 def _note_full_sleeve(db,s,t,day):
  """A BUY passed over because its sleeve filled earlier in this poll gets one SKIP decision per session (not one per poll)."""
  key=(NS,day,s.get('id'))
@@ -1822,10 +1835,12 @@ def _monitor(db,api):
  actions+=signals;day=t.date().isoformat();actions.sort(key=lambda s:entry_priority(day,s));_refresh_full_sleeves(day,positions);full_sleeves={k[2] for k in _FULL_SLEEVES if k[0]==NS and k[1]==day};sticky=0;confirmed=set()
  for s in actions:
   key=(s['strategy'],s['symbol'])
-  if key in used:continue
+  if key in used:
+   _note_passed_over(db,s,t,day,'DUPLICATE_STRATEGY_SYMBOL_FILLED_THIS_POLL','one_fill_per_strategy_symbol_per_poll');continue
   if s.get('side')!='SELL' and s.get('strategy') in full_sleeves:
    _note_full_sleeve(db,s,t,day);continue
-  if _sticky_skip(day,s):sticky+=1;continue
+  if _sticky_skip(day,s):
+   sticky+=1;_note_passed_over(db,s,t,day,_SESSION_SKIPS.get((day,s.get('id')),'SESSION_STICKY_SKIP'),'session_sticky_skip_recorded_once');continue
   q=quotes.get(s['symbol'])
   if s.get('stop') and not s.get('pending_exit') and q:
    al.emit(sys.modules[__name__],db,'risk_hit',strategy=7,symbol=s['symbol'],price=q.get('open') if s.get('rule')=='trail_gap' else s.get('stop_level'),quote_at=q.get('quote_at'),threshold=s.get('stop_level'),reason=s.get('rule') or 'observed_stop_crossing',target_defined=False)
