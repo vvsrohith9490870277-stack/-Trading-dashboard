@@ -46,8 +46,9 @@ How it works
   target or source URL mentioning it is refused outright.
 
 Exit codes: 0 ok / dry-run / target-not-configured; 1 fatal error;
-2 market-hours refusal; 3 partial (a table failed, hit its cap, or
-the total cap was reached -- needs attention, not a silent pass).
+2 market-hours refusal; 3 partial (a table failed, hit its cap, the
+total cap was reached, or a source table is not in the plan and so
+was not copied at all -- needs attention, not a silent pass).
 
 No engine import here: the Turso clients are `node db.mjs`
 subprocesses, so this module stays importable in bare test
@@ -90,6 +91,11 @@ BATCH_ROWS = 200
 # in memory at a time, however large the table window is. The page
 # is written and dropped before the next page is read.
 PAGE_ROWS = 2000
+# Table names listed per category in the compact summary (the last
+# stdout line, which must survive the supervisor's tail): enough to
+# name the offenders, bounded so the summary stays compact however
+# many tables are capped/unplanned. Full lists stay in the report.
+SUMMARY_TABLE_NAMES_MAX = 5
 
 TARGET_URL_ENV = 'TURSO_SYNC_TARGET_URL'
 TARGET_TOKEN_ENV = 'TURSO_SYNC_TARGET_AUTH_TOKEN'
@@ -909,6 +915,7 @@ def sync_targets(source, targets, now, window_days=WINDOW_DAYS,
                              'error': _error_label(ex),
                              'tables': {}, 'read': 0, 'written': 0,
                              'skipped': 0, 'capped': [],
+                             'unplanned': [],
                              'failed': ['<source tables>']}
                 for st in states}
     for entry in _TABLE_PLAN:
@@ -1070,15 +1077,24 @@ def sync_targets(source, targets, now, window_days=WINDOW_DAYS,
                 'skipped': a['fetched'] - a['intended'],
                 'capped': hit_cap,
                 'would_write': a['intended'] if dry_run else 0}
+    # Fail-closed on an incomplete plan: a source table with no plan
+    # entry is never copied, so the target silently falls behind on
+    # it -- and once its rows age out of the window the gap is
+    # permanent. That must surface as partial/exit 3 the same night
+    # (2026-12-21/22 plan gaps), not hide behind an ok status with
+    # only a per-table reason nobody is alerted on. Planned tables
+    # still copy exactly as before; only the verdict changes.
+    unplanned = sorted(source_tables - set(PLAN))
     reports = {}
     for st in states:
         tables = st['tables']
-        for table in sorted(source_tables - set(PLAN)):
+        for table in unplanned:
             tables[table] = {'read': 0, 'written': 0, 'skipped': 0,
                              'reason': 'not in table plan -- add an'
                              ' explicit entry before copying'}
         status = 'ok'
-        if st['failed'] or st['capped'] or st['total_cap_hit']:
+        if (st['failed'] or st['capped'] or st['total_cap_hit']
+                or unplanned):
             status = 'partial'
         if dry_run and status == 'ok':
             status = 'dry_run'
@@ -1088,6 +1104,7 @@ def sync_targets(source, targets, now, window_days=WINDOW_DAYS,
             'written': sum(t['written'] for t in tables.values()),
             'skipped': sum(t['skipped'] for t in tables.values()),
             'capped': st['capped'], 'failed': st['failed'],
+            'unplanned': list(unplanned),
             'total_cap_hit': st['total_cap_hit']}
     return reports
 
@@ -1230,13 +1247,30 @@ def report_summary(report):
                 break
             if first_table is None:
                 first_table = table
-        out['targets'][name] = {
+        # Capped/unplanned tables named here too: a partial caused
+        # only by a cap hit or an unplanned table previously left
+        # the surviving summary line saying "partial" with no table
+        # named, so the cause was invisible in the job record tail.
+        capped = list(rep.get('capped') or [])
+        unplanned = list(rep.get('unplanned') or [])
+        entry = {
             'target_fingerprint': rep.get('target_fingerprint'),
             'status': rep.get('status'), 'read': rep.get('read'),
             'written': rep.get('written'),
             'failed_count': len(rep.get('failed') or []),
             'first_failed_table': first_table,
             'first_error': first_error}
+        # Only when non-empty: the summary line has a <500-char
+        # budget for two targets, so empty categories add nothing.
+        if capped:
+            entry['capped_count'] = len(capped)
+            entry['capped_tables'] = \
+                capped[:SUMMARY_TABLE_NAMES_MAX]
+        if unplanned:
+            entry['unplanned_count'] = len(unplanned)
+            entry['unplanned_tables'] = \
+                unplanned[:SUMMARY_TABLE_NAMES_MAX]
+        out['targets'][name] = entry
     if report.get('error'):
         out['error'] = report['error']
     return out
