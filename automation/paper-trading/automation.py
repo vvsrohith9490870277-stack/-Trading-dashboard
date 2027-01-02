@@ -237,6 +237,53 @@ def funnel(e,db,bar_date=None):
   decisions[str(r['cause'])]=int(r['n'])
  return {'as_of_bar':bar,'adv_floor_inr':e.cap.POLICY['adv_floor_inr'],'adv_lookback_sessions':lookback,'adv_floor_review':e.cap.POLICY['adv_floor_review'],'stages':{'universe_evaluated':sum(pre_counts.values()),'prefilter_pass':pre_counts['PASS'],**totals},'prefilter_counts':pre_counts,'by_strategy':per_strat,'recorded_decision_causes':decisions,'overlap':ov,'public_labels':PUBLIC_LABELS}
 
+def pnl_snapshot_report(r, day, source):
+    """paper_pnl report_json shape (dashboard dailyHistory) from a
+    finance/EOD report. B16: paper_pnl was written only by the
+    worker's periodic pnl(), so a crash-loop day (31 Dec) never got
+    a dailyHistory row; EOD/revalue/backfill now derive it from the
+    same finance figures. Unknown figures stay None, never guessed."""
+    def inr(paise):
+        return None if paise is None else round(paise / 100, 2)
+    return {
+        'namespace': r.get('namespace'),
+        'day': str(day),
+        'as_of_IST': r.get('as_of_IST'),
+        'daily_mark_to_market_pnl_INR': inr(r.get('daily_gross_paise')),
+        'latest_known_total_pnl_INR': inr(r.get('gross_total_paise')),
+        'realized_on_closures_today_INR': inr(
+            r.get('realized_on_closures_today_paise')),
+        'valuation_is_live': False,
+        'missing_daily_basis_symbols': (
+            [] if r.get('daily_baseline_known', True)
+            else ['daily_baseline_unknown']),
+        'missing_marks': r.get('missing_marks') or [],
+        'closing_valuation_complete': r.get('closing_valuation_complete'),
+        'daily_baseline_day': r.get('daily_baseline_day'),
+        'daily_baseline_known': r.get('daily_baseline_known'),
+        'source': source,
+    }
+
+def write_pnl_snapshot(e, db, day, t, r, source, insert_only=False):
+    """Write the paper_pnl row for `day` from finance report `r`.
+    insert_only (past-day revalue/backfill) never overwrites a live
+    snapshot the worker wrote that day. Returns True if a row for
+    the day exists afterwards."""
+    report = pnl_snapshot_report(r, day, source)
+    if source == 'backfill_from_paper_eod':
+        report['backfilled_from'] = 'paper_eod'
+    sql = ('INSERT INTO paper_pnl(namespace,day,as_of,report_json)'
+           ' VALUES(?,?,?,?)')
+    if insert_only:
+        sql = sql.replace('INSERT INTO', 'INSERT OR IGNORE INTO', 1)
+    else:
+        sql += (' ON CONFLICT(namespace,day) DO UPDATE SET'
+                ' as_of=excluded.as_of,report_json=excluded.report_json')
+    db.batch([(sql, (e.NS, str(day), t.isoformat(), e.js(report)))])
+    return bool(db.query(
+        'SELECT 1 FROM paper_pnl WHERE namespace=? AND day=? LIMIT 1',
+        (e.NS, str(day))))
+
 def _closing_quality(r, close, t, near_seconds, official=False):
  quality=[]
  for x in r['mark_observations']:
@@ -298,7 +345,11 @@ def _eod(e,db):
    r['previous_snapshot_path']=str(out/('eod-'+str(t.date())+'-prior-'+stamp+'.json'))
   except Exception:
    pass
- db.batch([('INSERT INTO paper_eod(namespace,day,as_of,report_json) VALUES(?,?,?,?) ON CONFLICT(namespace,day) DO UPDATE SET as_of=excluded.as_of,report_json=excluded.report_json',(e.NS,str(t.date()),t.isoformat(),e.js({**r,'untradeable':ut_report})))]);return {**r,'untradeable':ut_report}
+ db.batch([('INSERT INTO paper_eod(namespace,day,as_of,report_json) VALUES(?,?,?,?) ON CONFLICT(namespace,day) DO UPDATE SET as_of=excluded.as_of,report_json=excluded.report_json',(e.NS,str(t.date()),t.isoformat(),e.js({**r,'untradeable':ut_report})))])
+ # B16: EOD also writes today's paper_pnl (dailyHistory source) so
+ # a day the worker never ran still gets its row.
+ write_pnl_snapshot(e,db,t.date(),t,r,'eod')
+ return {**r,'untradeable':ut_report}
 
 def performance(e,db,r,day):
  """EOD/report metrics from the real ledger (paper_v1 only): closed-trade expectancy, drawdown on EOD snapshots,
@@ -395,6 +446,9 @@ def revalue_eod(e,db,day,fetch=None,historical=False,replace_complete=False,dry_
   return {'status':'dry_run','written':False,'would_write':True,'day':str(d),'closing_valuation_complete':r['closing_valuation_complete'],'daily_gross_paise':r['daily_gross_paise'],'daily_net_accrued_paise':r['daily_net_accrued_paise'],'gross_total_paise':r.get('gross_total_paise'),'net_total_accrued_paise':r.get('net_total_accrued_paise'),'baseline_day':r['daily_baseline_day'],'baseline_known':known,'replaced_snapshot':bool(existing),'previous_snapshot_path':None,'before':before,'after':after}
  if existing:r['previous_snapshot_as_of']=existing[0]['as_of'];r['previous_snapshot_path']=_preserve_prior(e,d,existing[0])
  db.batch([('INSERT INTO paper_eod(namespace,day,as_of,report_json) VALUES(?,?,?,?) ON CONFLICT(namespace,day) DO UPDATE SET as_of=excluded.as_of,report_json=excluded.report_json',(e.NS,str(d),t.isoformat(),e.js(r)))])
+ # B16: a revalued past day also restores its missing paper_pnl
+ # row (insert-only; never overwrites a live worker snapshot).
+ write_pnl_snapshot(e,db,d,t,r,'revalue_eod',insert_only=True)
  al.emit(e,db,'eod_revalued',day=str(d),source=fetched['source'],closing_valuation_complete=r['closing_valuation_complete'],daily_net_accrued_paise=r['daily_net_accrued_paise'],net_total_accrued_paise=r.get('net_total_accrued_paise'),replaced_snapshot=bool(existing))
  return {'status':'written','day':str(d),'written':True,'closing_valuation_complete':r['closing_valuation_complete'],'daily_gross_paise':r['daily_gross_paise'],'daily_net_accrued_paise':r['daily_net_accrued_paise'],'gross_total_paise':r.get('gross_total_paise'),'net_total_accrued_paise':r.get('net_total_accrued_paise'),'baseline_day':r['daily_baseline_day'],'baseline_known':known,'replaced_snapshot':bool(existing),'previous_snapshot_path':r.get('previous_snapshot_path')}
 
