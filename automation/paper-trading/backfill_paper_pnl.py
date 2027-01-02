@@ -44,6 +44,9 @@ def backfill(db, namespace, day, apply=False, now=None):
 
     Returns a status dict; writes only when apply=True and the row
     is missing and paper_eod exists. Idempotent."""
+    if namespace == 'paper_v1':
+        raise ValueError(
+            'paper_v1 is refused: backfill targets paper_v2 only')
     day = str(day)
     existing = db.query(
         'SELECT day,as_of FROM paper_pnl WHERE namespace=? AND day=?',
@@ -65,6 +68,9 @@ def backfill(db, namespace, day, apply=False, now=None):
     report.setdefault('namespace', namespace)
     snapshot = au.pnl_snapshot_report(
         report, day, 'backfill_from_paper_eod')
+    if snapshot.get('realized_on_closures_today_INR') is None:
+        snapshot['realized_on_closures_today_INR'] = \
+            au.realized_on_day(db, namespace, day)
     snapshot['backfilled_from'] = 'paper_eod'
     if not apply:
         return {'status': 'dry_run', 'day': day, 'written': False,
@@ -80,10 +86,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--day', required=True,
                         help='session day, e.g. 2026-12-31')
-    parser.add_argument('--namespace', default='paper_v1')
+    parser.add_argument('--namespace', default='paper_v2')
     parser.add_argument('--apply', action='store_true',
                         help='actually write (default: dry-run)')
     args = parser.parse_args(argv)
+    if args.namespace == 'paper_v1':
+        parser.error('paper_v1 is refused: use paper_v2')
     import engine
     db = engine.DB()
     out = backfill(db, args.namespace, args.day, apply=args.apply,

@@ -264,12 +264,30 @@ def pnl_snapshot_report(r, day, source):
         'source': source,
     }
 
-def write_pnl_snapshot(e, db, day, t, r, source, insert_only=False):
+def realized_on_day(db, namespace, day):
+    """Net realized P&L (INR) from trades closed on session_day:
+    SUM(paper_closed_trades.net_pnl_paise)/100 for that day.
+    None only when the table cannot be read."""
+    try:
+        rows = db.query(
+            'SELECT COALESCE(SUM(net_pnl_paise),0) AS total'
+            ' FROM paper_closed_trades WHERE namespace=?'
+            ' AND substr(closed_at,1,10)=?',
+            (namespace, str(day)))
+    except Exception:
+        return None
+    return round(rows[0]['total'] / 100, 2) if rows else 0.0
+
+
+def write_pnl_snapshot(e, db, day, t, r, source, insert_only=True):
     """Write the paper_pnl row for `day` from finance report `r`.
-    insert_only (past-day revalue/backfill) never overwrites a live
-    snapshot the worker wrote that day. Returns True if a row for
-    the day exists afterwards."""
+    Insert-if-missing by default (B16 rework): an existing worker
+    snapshot for the day is never overwritten by EOD/revalue/
+    backfill. Returns True if a row exists afterwards."""
     report = pnl_snapshot_report(r, day, source)
+    if report.get('realized_on_closures_today_INR') is None:
+        report['realized_on_closures_today_INR'] = realized_on_day(
+            db, e.NS, day)
     if source == 'backfill_from_paper_eod':
         report['backfilled_from'] = 'paper_eod'
     sql = ('INSERT INTO paper_pnl(namespace,day,as_of,report_json)'
@@ -348,7 +366,7 @@ def _eod(e,db):
  db.batch([('INSERT INTO paper_eod(namespace,day,as_of,report_json) VALUES(?,?,?,?) ON CONFLICT(namespace,day) DO UPDATE SET as_of=excluded.as_of,report_json=excluded.report_json',(e.NS,str(t.date()),t.isoformat(),e.js({**r,'untradeable':ut_report})))])
  # B16: EOD also writes today's paper_pnl (dailyHistory source) so
  # a day the worker never ran still gets its row.
- write_pnl_snapshot(e,db,t.date(),t,r,'eod')
+ write_pnl_snapshot(e,db,t.date(),t,r,'eod',insert_only=True)
  return {**r,'untradeable':ut_report}
 
 def performance(e,db,r,day):

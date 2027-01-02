@@ -103,3 +103,77 @@ class B16DailyHistoryPnl(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class B16ReworkTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixtures.PaperTests.setUpClass.__func__(cls)
+
+    @classmethod
+    def tearDownClass(cls):
+        fixtures.PaperTests.tearDownClass.__func__(cls)
+    setUp = B16DailyHistoryPnl.setUp
+    seed_adv = B16DailyHistoryPnl.seed_adv
+    signal = B16DailyHistoryPnl.signal
+    quote = B16DailyHistoryPnl.quote
+    pnl_rows = B16DailyHistoryPnl.pnl_rows
+    """Review rework: (a) EOD must not overwrite worker snapshot,
+    (b) realized from closed trades that session_day,
+    (c) backfill defaults paper_v2, refuses paper_v1, dry-run."""
+
+    def test_eod_keeps_existing_worker_snapshot_untouched(self):
+        day = str(T.date())
+        worker = {'namespace': e.NS, 'day': day, 'source': 'worker',
+                  'daily_mark_to_market_pnl_INR': 123.45}
+        self.db.batch([(
+            'INSERT INTO paper_pnl(namespace,day,as_of,report_json)'
+            ' VALUES(?,?,?,?)',
+            (e.NS, day, T.replace(hour=15, minute=35).isoformat(),
+             json.dumps(worker)))])
+        e.fill(self.db, self.signal(), self.quote(2500), T)
+        self.db.batch([(
+            'UPDATE paper_positions SET mark_price=2510,mark_at=?'
+            ' WHERE namespace=?',
+            (T.replace(hour=15, minute=29).isoformat(), e.NS))])
+        e.now = lambda: T.replace(hour=16, minute=10)
+        a.eod(e, self.db)
+        rows = self.pnl_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(json.loads(rows[0]['report_json']), worker)
+        self.assertEqual(rows[0]['as_of'],
+                         T.replace(hour=15, minute=35).isoformat())
+
+    def test_realized_computed_from_closed_trades_that_day(self):
+        day = str(T.date())
+        self.db.batch([
+            ('INSERT INTO paper_closed_trades(namespace,book,'
+             'strategy,trade_id,net_pnl_paise,closed_at)'
+             ' VALUES(?,?,?,?,?,?)',
+             (e.NS, 'capped', 1, 't1', 15000,
+              day + 'T10:00:00+05:30')),
+            ('INSERT INTO paper_closed_trades(namespace,book,'
+             'strategy,trade_id,net_pnl_paise,closed_at)'
+             ' VALUES(?,?,?,?,?,?)',
+             (e.NS, 'capped', 1, 't2', -5000,
+              day + 'T14:00:00+05:30')),
+            ('INSERT INTO paper_closed_trades(namespace,book,'
+             'strategy,trade_id,net_pnl_paise,closed_at)'
+             ' VALUES(?,?,?,?,?,?)',
+             (e.NS, 'capped', 1, 't0', 99900,
+              '2026-01-01T10:00:00+05:30')),
+        ])
+        e.now = lambda: T.replace(hour=16, minute=10)
+        a.eod(e, self.db)
+        report = json.loads(self.pnl_rows()[0]['report_json'])
+        self.assertEqual(
+            report['realized_on_closures_today_INR'], 100.0)
+
+    def test_backfill_refuses_paper_v1_and_defaults_paper_v2(self):
+        with self.assertRaises(ValueError):
+            bf.backfill(self.db, 'paper_v1', '2026-12-31',
+                        apply=True)
+        import inspect
+        src = inspect.getsource(bf.main)
+        self.assertIn("default='paper_v2'", src)
+        self.assertNotIn("default='paper_v1'", src)
