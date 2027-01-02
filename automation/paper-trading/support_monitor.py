@@ -40,6 +40,11 @@ MAX_BACKOFF_MULTIPLIER = 6  # sleep at most interval * 6 after errors
 
 # Thresholds (brief 23 Nov 2026).
 HEARTBEAT_STALE_S = 180       # worker heartbeat stale > 3 min
+# A deploy restart replaces the supervisor and worker together; the
+# stored heartbeat then predates this process. It is not worker
+# silence until the new worker has had the full stale threshold to
+# beat, so the restart grace equals that threshold (B17).
+DEPLOY_RESTART_GRACE_S = HEARTBEAT_STALE_S
 STALE_MARK_S = 600            # open position with no mark > 10 min
 DEDUP_WINDOW_S = 1800         # same code+symbol within 30 min
 SESSION_OPEN_MARGIN_MIN = 5   # monitor starts 5 min before the open
@@ -122,6 +127,26 @@ def in_monitor_window(config, now):
     return aware_start <= now < aware_end
 
 
+def in_trading_session(config, now):
+    """True inside the actual calendar session, half-open [open, close).
+
+    Distinct from in_monitor_window, whose 5-minute-before /
+    10-minute-after margins keep the book checks running around the
+    session. The worker only runs inside the session itself
+    (render_app._worker_window_open stops it at the close), so a
+    heartbeat ageing in the after-close margin is expected, not
+    stale (B17: fired 15:36:35 IST, age 370 s, session finished
+    15:30:24). Outside the verified calendar or on a non-trading
+    day this is False, like the monitor window.
+    """
+    window = session_window_for(config, now.date())
+    if not window:
+        return False
+    start = datetime.combine(now.date(), window[0]).replace(tzinfo=IST)
+    end = datetime.combine(now.date(), window[1]).replace(tzinfo=IST)
+    return start <= now < end
+
+
 # -- findings -----------------------------------------------------------
 def _finding(severity, code, symbol, detail):
     return {'severity': severity, 'code': code, 'symbol': symbol,
@@ -196,11 +221,29 @@ def check(snapshot):
     if not in_session:
         return findings
 
-    # (a) worker heartbeat stale > 3 min during the session. No
-    # heartbeat row yet means the worker never reported (not a stale
-    # heartbeat); only a present-but-old heartbeat flags.
+    # (a) worker heartbeat stale > 3 min during the trading session.
+    # No heartbeat row yet means the worker never reported (not a
+    # stale heartbeat); only a present-but-old heartbeat flags. The
+    # gate is the actual session, not the monitor window: in the
+    # before-open / after-close margins the worker is meant to be
+    # stopped, so its ageing heartbeat must not flag (B17). A
+    # snapshot without the field (older callers) falls back to the
+    # monitor-window flag rather than suppressing the check.
     hb_age = snapshot.get('heartbeat_age_s')
-    if hb_age is not None and hb_age > HEARTBEAT_STALE_S:
+    heartbeat_expected = snapshot.get('in_trading_session', in_session)
+    # Deploy restart: while this supervisor's uptime is within the
+    # grace and the heartbeat predates it, the age measures the
+    # restart, not worker silence. An unknown or negative uptime
+    # never suppresses (fail closed); once the grace passes, a
+    # still-stale heartbeat flags as usual.
+    uptime = snapshot.get('supervisor_uptime_s')
+    deploy_restart = (
+        isinstance(uptime, (int, float))
+        and not isinstance(uptime, bool)
+        and 0 <= uptime <= DEPLOY_RESTART_GRACE_S
+        and hb_age is not None and hb_age > uptime)
+    if (heartbeat_expected and not deploy_restart
+            and hb_age is not None and hb_age > HEARTBEAT_STALE_S):
         findings.append(_finding(
             'ERROR', 'worker_heartbeat_stale', None,
             {'age_s': hb_age, 'threshold_s': HEARTBEAT_STALE_S}))
@@ -275,8 +318,39 @@ def check(snapshot):
 
 
 # -- fetching -----------------------------------------------------------
+def _supervisor_uptime_s(health_snapshot, now, supervisor_started_at):
+    """Seconds since this supervisor (deploy) started, or None.
+
+    The Monitor's own start time is authoritative: it is built at
+    supervisor boot, before the first /health snapshot exists. The
+    health snapshot's uptime is the fallback for direct callers. A
+    missing, unparseable or negative value is unknown (None), and
+    check() then never suppresses a stale heartbeat on restart
+    grounds.
+    """
+    if supervisor_started_at is not None:
+        try:
+            uptime = (now - supervisor_started_at).total_seconds()
+        except (TypeError, AttributeError):
+            return None
+        return uptime if uptime >= 0 else None
+    if isinstance(health_snapshot, dict):
+        value = health_snapshot.get('uptime_seconds')
+        if value is None:
+            value = health_snapshot.get('uptime_s')
+        if isinstance(value, bool):
+            return None
+        try:
+            uptime = float(value)
+        except (TypeError, ValueError):
+            return None
+        return uptime if uptime >= 0 else None
+    return None
+
+
 def fetch_snapshot(store, namespace_configured, namespace_effective,
-                   config, health_snapshot, now):
+                   config, health_snapshot, now,
+                   supervisor_started_at=None):
     """Fetch one cycle's snapshot from the store (SELECT only).
 
     Bounded queries only (LIMIT, current-day namespace); at most 5
@@ -294,6 +368,9 @@ def fetch_snapshot(store, namespace_configured, namespace_effective,
     tomorrow = (now.date() + timedelta(days=1)).isoformat()
     snapshot = {
         'now_ist': now, 'in_session': in_monitor_window(config, now),
+        'in_trading_session': in_trading_session(config, now),
+        'supervisor_uptime_s': _supervisor_uptime_s(
+            health_snapshot, now, supervisor_started_at),
         'namespace_configured': namespace_configured,
         'namespace_effective': namespace_effective,
         'heartbeat_age_s': None, 'health_ok': None, 'quote_probe': None,
@@ -447,7 +524,7 @@ class Monitor:
     """
 
     def __init__(self, store, namespace, config, health_snapshot_fn,
-                 now_fn=None, state_fn=None):
+                 now_fn=None, state_fn=None, started_at=None):
         self.store = store
         self.namespace = namespace
         # Configured namespace (config.json) for the mismatch check.
@@ -455,6 +532,11 @@ class Monitor:
         self.config = config
         self.health_snapshot_fn = health_snapshot_fn
         self.now_fn = now_fn or (lambda: datetime.now(IST))
+        # Built at supervisor boot (start_monitor_thread), so this
+        # is the deploy-restart clock for the heartbeat grace (B17),
+        # available before the first /health snapshot exists.
+        self.started_at = (started_at if started_at is not None
+                           else self.now_fn())
         self.state_fn = state_fn
         self.enabled = monitor_enabled()
         self.interval_s = monitor_interval_seconds()
@@ -507,7 +589,8 @@ class Monitor:
                 health = None
             snapshot, reads = fetch_snapshot(
                 self.store, self.namespace_configured, self.namespace,
-                self.config, health, now)
+                self.config, health, now,
+                supervisor_started_at=self.started_at)
             self.reads_total += reads
             findings = check(snapshot)
             try:

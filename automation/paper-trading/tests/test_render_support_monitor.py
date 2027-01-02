@@ -121,6 +121,59 @@ class CheckHeartbeatTests(unittest.TestCase):
         snap = _base_snapshot(heartbeat_age_s=3600, in_session=False)
         self.assertEqual(sm.check(snap), [])
 
+    def test_stale_heartbeat_after_close_in_monitor_margin_ignored(self):
+        # B17 (1 Jan): session finished 15:30:24, finding fired
+        # 15:36:35 with age 370 s. 15:36 is inside the monitor
+        # window (to 15:40) but outside the trading session, and
+        # the worker is meant to be stopped then.
+        snap = _base_snapshot(
+            heartbeat_age_s=370, in_session=True,
+            in_trading_session=False)
+        self.assertEqual(sm.check(snap), [])
+
+    def test_stale_heartbeat_before_open_in_monitor_margin_ignored(self):
+        # The 09:10-09:15 monitor margin is likewise outside the
+        # trading session; an overnight-old heartbeat is expected.
+        snap = _base_snapshot(
+            heartbeat_age_s=3600, in_session=True,
+            in_trading_session=False)
+        self.assertEqual(sm.check(snap), [])
+
+    def test_stale_heartbeat_during_deploy_restart_is_ignored(self):
+        # B17: a deploy restart replaces the supervisor/worker; the
+        # heartbeat row still predates the restart, so its age is
+        # not worker silence until the grace has passed.
+        snap = _base_snapshot(
+            heartbeat_age_s=370, in_session=True,
+            in_trading_session=True, supervisor_uptime_s=30)
+        self.assertEqual(sm.check(snap), [])
+
+    def test_deploy_restart_grace_boundary(self):
+        # Grace equals the stale threshold: uptime 180 s still
+        # suppresses, 181 s reports the stale heartbeat again.
+        for uptime, expected in ((180, []),
+                                 (181, ['worker_heartbeat_stale'])):
+            with self.subTest(uptime=uptime):
+                snap = _base_snapshot(
+                    heartbeat_age_s=370, in_session=True,
+                    in_trading_session=True,
+                    supervisor_uptime_s=uptime)
+                self.assertEqual(
+                    [x['code'] for x in sm.check(snap)], expected)
+
+    def test_stale_heartbeat_in_session_still_flags(self):
+        # Long after any restart, in-session staleness still flags,
+        # and an unknown uptime never suppresses it (fail closed).
+        for uptime in (3600, None):
+            with self.subTest(uptime=uptime):
+                snap = _base_snapshot(
+                    heartbeat_age_s=181, in_session=True,
+                    in_trading_session=True,
+                    supervisor_uptime_s=uptime)
+                self.assertEqual(
+                    [x['code'] for x in sm.check(snap)],
+                    ['worker_heartbeat_stale'])
+
 
 class CheckHealthTests(unittest.TestCase):
     """Check (b): /health ok=false or quote_probe errors."""
@@ -363,10 +416,11 @@ class FetchSnapshotTests(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def _fetch(self, **over):
-        health = {'ok': True, 'quote_probe': None}
+    def _fetch(self, now=MONDAY_1030, health=None, **over):
+        if health is None:
+            health = {'ok': True, 'quote_probe': None}
         snap, reads = sm.fetch_snapshot(
-            self.store, NS, NS, CONFIG, health, MONDAY_1030)
+            self.store, NS, NS, CONFIG, health, now)
         snap.update(over)
         return snap, reads
 
@@ -389,6 +443,44 @@ class FetchSnapshotTests(unittest.TestCase):
         self.assertEqual(snap['heartbeat_age_s'], 300)
         codes = [x['code'] for x in sm.check(snap)]
         self.assertIn('worker_heartbeat_stale', codes)
+
+    def test_heartbeat_after_close_is_not_stale_finding(self):
+        # B17 exact shape: 15:36:35 IST, heartbeat age 370 s,
+        # session already finished. The monitor window is still
+        # open (to 15:40) but the trading session is not.
+        now = datetime(2026, 11, 23, 15, 36, 35, tzinfo=IST)
+        hb = (now - timedelta(seconds=370)).isoformat()
+        self.store.execute(
+            'INSERT INTO paper_monitor_health'
+            ' (namespace, pid, heartbeat_at, status, detail_json)'
+            ' VALUES (?, 1, ?, ?, ?)',
+            (NS, hb, 'stopped', '{}'))
+        snap, _reads = self._fetch(now=now)
+        self.assertTrue(snap['in_session'])
+        self.assertFalse(snap['in_trading_session'])
+        self.assertEqual(snap['heartbeat_age_s'], 370)
+        self.assertEqual(sm.check(snap), [])
+
+    def test_heartbeat_during_deploy_restart_is_not_stale_finding(self):
+        # In-session, heartbeat predates a deploy restart 20 s ago:
+        # suppressed. Once uptime passes the 180 s grace, the same
+        # stale heartbeat flags again.
+        hb = (MONDAY_1030 - timedelta(seconds=370)).isoformat()
+        self.store.execute(
+            'INSERT INTO paper_monitor_health'
+            ' (namespace, pid, heartbeat_at, status, detail_json)'
+            ' VALUES (?, 1, ?, ?, ?)',
+            (NS, hb, 'healthy', '{}'))
+        for uptime, expected in ((20, []),
+                                 (181, ['worker_heartbeat_stale'])):
+            with self.subTest(uptime=uptime):
+                health = {'ok': True, 'quote_probe': None,
+                          'uptime_seconds': uptime}
+                snap, _reads = self._fetch(health=health)
+                self.assertTrue(snap['in_trading_session'])
+                self.assertEqual(snap['supervisor_uptime_s'], uptime)
+                self.assertEqual(
+                    [x['code'] for x in sm.check(snap)], expected)
 
     def test_stale_position_and_s7_breach_are_found(self):
         old = (MONDAY_1030 - timedelta(minutes=20)).isoformat()
@@ -608,6 +700,32 @@ class RunnerTests(unittest.TestCase):
             else:
                 os.environ['SUPPORT_MONITOR_ENABLED'] = old
 
+    def test_deploy_restart_grace_uses_monitor_start(self):
+        # B17 wiring: the Monitor is built at supervisor boot, so
+        # its start time is the deploy-restart clock even when the
+        # health snapshot carries no uptime yet. Inside the grace
+        # a pre-restart heartbeat does not flag; after it, it does.
+        hb = (MONDAY_1030 - timedelta(seconds=370)).isoformat()
+
+        class HeartbeatStore:
+            def execute(self, sql, args=()):
+                if 'paper_monitor_health' in sql:
+                    return [{'heartbeat_at': hb,
+                             'status': 'healthy'}]
+                return []
+
+        for started_ago, expected in ((30, 0), (181, 1)):
+            with self.subTest(started_ago=started_ago):
+                mon = sm.Monitor(
+                    HeartbeatStore(), NS, CONFIG,
+                    lambda: {'ok': True},
+                    now_fn=lambda: MONDAY_1030,
+                    started_at=MONDAY_1030 - timedelta(
+                        seconds=started_ago))
+                state = mon.cycle()
+                self.assertEqual(
+                    state['last_findings_count'], expected)
+
     def test_serve_forever_runs_cycles_and_stops(self):
         mon = self._monitor()
         calls = {'n': 0}
@@ -787,6 +905,22 @@ class SessionCrossCheckTests(unittest.TestCase):
                 self.assertEqual(
                     sm.session_window_for(CONFIG, day),
                     rapp.session_window(CONFIG, day))
+
+    def test_trading_session_boundaries(self):
+        # Actual session 09:15-15:30, half-open: the close itself
+        # is outside, so a heartbeat ageing after it never flags.
+        cases = [
+            (datetime(2026, 11, 23, 9, 14, 59, tzinfo=IST), False),
+            (datetime(2026, 11, 23, 9, 15, tzinfo=IST), True),
+            (datetime(2026, 11, 23, 15, 29, 59, tzinfo=IST), True),
+            (datetime(2026, 11, 23, 15, 30, tzinfo=IST), False),
+            (datetime(2026, 11, 23, 15, 36, 35, tzinfo=IST), False),
+            (datetime(2026, 11, 28, 10, 30, tzinfo=IST), False),
+        ]
+        for now, expected in cases:
+            with self.subTest(now=now):
+                self.assertEqual(
+                    sm.in_trading_session(CONFIG, now), expected)
 
     def test_monitor_window_margins(self):
         # Regular 09:15-15:30 session -> monitor window 09:10-15:40.
