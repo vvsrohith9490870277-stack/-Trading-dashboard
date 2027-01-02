@@ -8,10 +8,16 @@ stores trades locally only, and publishes backtest_runs /
 backtest_windows / backtest_equity_monthly via publish_run.
 
 Fail-closed: without --publish it is a dry run (prints summary,
-writes nothing to any store).  --publish-db <sqlite path> publishes
-to a local SQLite store (tests / staging); --publish with no
---publish-db uses the Turso store from the environment and refuses
-the archive DB by URL denylist.  No live DB is touched by tests.
+writes nothing to any store); --dry-run makes that explicit and
+conflicts with --publish.  --publish-db <sqlite path> publishes
+to a local SQLite store (tests / staging) and requires --publish
+(without it the CLI refuses instead of silently dry-running, B22);
+--publish with no --publish-db uses the Turso store from the
+environment (DB2: backtest_runs / backtest_windows /
+backtest_equity_monthly summary rows only) and refuses the archive
+DB by URL denylist.  A missing local warehouse file is an error
+naming the seed step; it is never created empty by a refresh run.
+No live DB is touched by tests.
 """
 import argparse
 import dataclasses
@@ -237,8 +243,12 @@ def main(argv=None, conn=None, store=None, log=print):
                              'local universe')
     parser.add_argument('--local-db', default=None)
     parser.add_argument('--publish', action='store_true')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='explicit dry run (default without '
+                             '--publish); writes nothing')
     parser.add_argument('--publish-db', default=None,
-                        help='local SQLite publish target (staging)')
+                        help='local SQLite publish target (staging); '
+                             'requires --publish')
     parser.add_argument('--host-role', default='senior-muse')
     parser.add_argument('--code-sha', default='local')
     args = parser.parse_args(argv)
@@ -246,8 +256,29 @@ def main(argv=None, conn=None, store=None, log=print):
     own_conn = conn is None
     try:
         assert_db_url_allowed(db_url)
+        if args.dry_run and args.publish:
+            log('error: --dry-run and --publish conflict; '
+                'nothing was published')
+            return 2
+        if args.publish_db and not args.publish:
+            # B22: never let a staging refresh look successful
+            # while silently publishing nothing.
+            log('error: --publish-db requires --publish; '
+                'nothing was published (add --publish, or drop '
+                '--publish-db for a dry run)')
+            return 2
         if conn is None:
-            conn = warehouse.connect(resolve_local_db(args.local_db))
+            local_db = resolve_local_db(args.local_db)
+            if str(local_db) != ':memory:' \
+                    and not local_db.exists():
+                # B22: warehouse.connect() would create an empty
+                # DB on the wrong host and mask the missing seed.
+                log('error: local warehouse not found: %s; seed it '
+                    'first (scripts/seed_local_18y_ohlcv.py) or '
+                    'pass --local-db; nothing was published'
+                    % local_db)
+                return 2
+            conn = warehouse.connect(local_db)
         if args.publish and store is None:
             if args.publish_db:
                 store = SqliteStore(args.publish_db)

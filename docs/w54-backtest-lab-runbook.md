@@ -6,6 +6,53 @@ Publishing writes compact summary rows only (`backtest_runs`,
 Dry-run is the default everywhere; nothing publishes without
 `--publish` (lab) / `--publish-lab` (morning).
 
+## B22: why the snapshot goes stale, and what a refresh writes
+
+There is **no scheduler** for this refresh in the repo or on
+Render: the only trigger is the manual Primary/Failover run below
+on the host that holds the seeded local warehouse. If that run
+does not happen, `backtest_overview` keeps serving the last
+published run (check `run.data_snapshot_date` in the Honesty
+Strip) and `signal_backtest` for a newer `trade_date` returns
+`status:"stale"` with `latest_trade_date` (older snapshots exist;
+stale rows are never served as today's) or
+`status:"awaiting_first_run"` with `latest_trade_date:null`
+(nothing ever published for or before that date).
+
+Write targets, exactly:
+
+- `run_backtest_lab.py` without `--publish` (or with `--dry-run`):
+  writes nothing anywhere. `--publish-db` without `--publish` is
+  refused (exit 2), never a silent dry run.
+- `--publish --publish-db <path>`: local SQLite staging only.
+- `--publish` without `--publish-db`: **writes DB2** (Turso from
+  `TURSO_DATABASE_URL`) — compact `backtest_runs` /
+  `backtest_windows` / `backtest_equity_monthly` rows only,
+  idempotent by `run_id`; archive DB refused by URL denylist.
+- `morning_signal_backtest.py` without `--dry-run`: **writes DB2**
+  `signal_backtest_snapshots` (plus lab tables with
+  `--publish-lab`). With `--dry-run` it computes and writes
+  nothing (no schema DDL either); candidates are still read,
+  bounded, from the store.
+- A missing local warehouse file fails closed (exit 2, seed step
+  named) before any store write; the refresh never creates an
+  empty warehouse on the wrong host.
+
+Offline proof before any DB2 publish (synthetic/staging only):
+
+```bash
+python3 scripts/run_backtest_lab.py --strategy all --all-brokers --dry-run
+python3 scripts/run_backtest_lab.py --strategy all --all-brokers \
+    --publish --publish-db /path/to/staging.sqlite
+python3 scripts/morning_signal_backtest.py --runner-id junior-muse \
+    --dry-run --publish-lab --broker groww
+```
+
+Verify a real refresh by effect, not exit code: the new
+`data_snapshot_date` in `backtest_overview` and
+`status:"ready"` + `latest_trade_date` = trade date in
+`signal_backtest`.
+
 ## Initial seeding (local warehouse)
 
 Seed/delta the local Bhavcopy warehouse first, then verify a

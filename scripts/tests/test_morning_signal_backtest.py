@@ -227,6 +227,61 @@ class MorningRunnerTests(unittest.TestCase):
         runs = store.query('SELECT COUNT(*) AS n FROM backtest_runs')
         self.assertEqual(runs[0]['n'], 7)
 
+    def test_b22_dry_run_writes_nothing(self):
+        store = make_store()
+        changes = store.conn.total_changes
+        code = self.run_main(store, '--runner-id', 'junior-muse',
+                             '--dry-run', '--publish-lab')
+        self.assertEqual(code, 0)
+        self.assertEqual(store.conn.total_changes, changes)
+        self.assertEqual(self.snapshots(store), [])
+        self.assertEqual(
+            store.query('SELECT COUNT(*) AS n FROM backtest_runs')
+            [0]['n'], 0)
+        self.assertTrue(any(
+            m.startswith('dry_run rows=1') for m in self.logs))
+        self.assertTrue(any(
+            m.startswith('dry_run run_id=') for m in self.logs))
+
+    def test_b22_dry_run_without_schema_writes_no_ddl(self):
+        # No summary tables at all: dry run must not create them.
+        store = SqliteStore()
+        store.batch([{'sql': 'CREATE TABLE paper_signals '
+                             '(namespace TEXT, id TEXT, '
+                             'strategy INTEGER, symbol TEXT, '
+                             'eligible_date TEXT, side TEXT)',
+                      'args': []}])
+        store.batch([{
+            'sql': 'INSERT INTO paper_signals VALUES (?, ?, ?, ?, ?, ?)',
+            'args': ['paper_v2', 'sig-1', 1, 'ACME-EQ',
+                     TRADE_DATE, 'BUY']}])
+        changes = store.conn.total_changes
+        code = self.run_main(store, '--runner-id', 'junior-muse',
+                             '--dry-run', '--if-missing')
+        self.assertEqual(code, 0)
+        self.assertEqual(store.conn.total_changes, changes)
+        names = {r['name'] for r in store.query(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertNotIn('signal_backtest_snapshots', names)
+        self.assertNotIn('backtest_runs', names)
+
+    def test_b22_missing_warehouse_refused_not_created(self):
+        import os
+        import tempfile
+        store = make_store()
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, 'absent', 'warehouse.sqlite')
+            code = runner.main(
+                ['--trade-date', TRADE_DATE,
+                 '--runner-id', 'junior-muse',
+                 '--local-db', missing],
+                store=store, log=self.logs.append, now=NOW)
+            self.assertEqual(code, 2)
+            self.assertFalse(os.path.exists(missing))
+        self.assertEqual(self.snapshots(store), [])
+        self.assertTrue(any(
+            'local warehouse not found' in m for m in self.logs))
+
     def test_normalize_symbol(self):
         self.assertEqual(runner.normalize_symbol('RELIANCE-EQ'),
                          'RELIANCE')

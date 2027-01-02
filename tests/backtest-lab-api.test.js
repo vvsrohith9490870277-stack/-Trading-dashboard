@@ -18,7 +18,22 @@ it('missing tables return awaiting_first_run 200-shape, never throw',async()=>{
  const a=await readBacktestView({view:'backtest_overview',strategy:1,broker:'groww'},select);
  expect(a).toMatchObject({ok:true,status:'awaiting_first_run',run:null,windows:[],equity:[]});
  const b=await readBacktestView({view:'signal_backtest',trade_date:'2026-12-21'},select);
- expect(b).toMatchObject({ok:true,status:'awaiting_first_run',snapshots:[]});
+ expect(b).toMatchObject({ok:true,status:'awaiting_first_run',snapshots:[],latest_trade_date:null,strategy_edges:[]});
+});
+it('B22: empty date with older snapshots is stale, never awaiting_first_run, and serves no stale rows',async()=>{
+ const db=await fixture();
+ await db.execute({sql:"INSERT INTO signal_backtest_snapshots VALUES('2026-12-22','ABC','INE1',1,'scan','junior-muse','r1',3,NULL,NULL,NULL,NULL,2015,1,'2026-12-22T08:52:00+05:30')",args:[]});
+ const {select,sqls}=tracked(db);
+ const a=await readBacktestView({view:'signal_backtest',trade_date:'2027-01-02'},select);
+ expect(a).toMatchObject({ok:true,status:'stale',trade_date:'2027-01-02',latest_trade_date:'2026-12-22',snapshots:[],strategy_edges:[]});
+ for(const sql of sqls)expect(sql).toMatch(/LIMIT \d+/);
+ // A date before the first snapshot is still awaiting, not stale.
+ const b=await readBacktestView({view:'signal_backtest',trade_date:'2026-12-21'},select);
+ expect(b).toMatchObject({status:'awaiting_first_run',latest_trade_date:null,snapshots:[]});
+ // The published date itself is ready and reports its own date.
+ const c=await readBacktestView({view:'signal_backtest',trade_date:'2026-12-22'},select);
+ expect(c).toMatchObject({status:'ready',latest_trade_date:'2026-12-22'});
+ expect(c.snapshots).toHaveLength(1);
 });
 it('populated overview: bounded LIMITs, explicit columns, zero trade-table queries, <=52 rows',async()=>{
  const db=await fixture();

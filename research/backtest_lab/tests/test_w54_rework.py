@@ -3,9 +3,12 @@ real lab runner publishing.  Offline temp SQLite only."""
 import importlib.util
 import json
 import math
+import os
 import sqlite3
 import sys
+import tempfile
 import unittest
+from unittest import mock
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -169,6 +172,45 @@ class LabRunnerTests(unittest.TestCase):
         n = self.store.query(
             'SELECT COUNT(*) AS n FROM backtest_runs')[0]['n']
         self.assertEqual(n, 1)
+
+    def test_b22_publish_db_without_publish_refused(self):
+        # A staging refresh must never look successful while
+        # silently dry-running and publishing nothing.
+        with tempfile.TemporaryDirectory() as tmp:
+            staging = os.path.join(tmp, 'staging.sqlite')
+            with mock.patch.dict(
+                    os.environ, {'TURSO_DATABASE_URL': ''}):
+                code = lab.main(
+                    ['--strategy', '1', '--publish-db', staging],
+                    conn=self.conn, log=self.logs.append)
+            self.assertEqual(code, 2)
+            self.assertFalse(os.path.exists(staging))
+            self.assertTrue(any(
+                '--publish-db requires --publish' in m
+                for m in self.logs))
+
+    def test_b22_dry_run_publish_conflict_refused(self):
+        with mock.patch.dict(
+                os.environ, {'TURSO_DATABASE_URL': ''}):
+            code = lab.main(
+                ['--strategy', '1', '--dry-run', '--publish'],
+                conn=self.conn, log=self.logs.append)
+        self.assertEqual(code, 2)
+        self.assertTrue(any('conflict' in m for m in self.logs))
+
+    def test_b22_missing_warehouse_refused_not_created(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, 'absent', 'warehouse.sqlite')
+            with mock.patch.dict(
+                    os.environ, {'TURSO_DATABASE_URL': ''}):
+                code = lab.main(
+                    ['--strategy', '1', '--local-db', missing],
+                    log=self.logs.append)
+            self.assertEqual(code, 2)
+            self.assertFalse(os.path.exists(missing))
+            self.assertTrue(any(
+                'local warehouse not found' in m
+                for m in self.logs))
 
 
 if __name__ == '__main__':

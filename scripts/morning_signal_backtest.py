@@ -20,8 +20,16 @@ stop/target overlay (S7 also carries its frozen 10% trailing
 stop).  Optional --publish-lab also publishes the
 Backtest Lab summary runs (strategies 1..7) to the same store.
 
-Exit codes: 0 published / already published / nothing new,
-2 missing input data, 3 summary-hash conflict, 1 other failure.
+--dry-run (B22) computes snapshots (and lab runs with
+--publish-lab) and writes nothing: no schema DDL, no snapshot
+rows, no lab rows.  Candidates are still read (bounded) from the
+store, so a dry run against DB2 is read-only, never a publish.
+A missing local warehouse file is an error naming the seed step
+and is checked before any store write; it is never created empty.
+
+Exit codes: 0 published / already published / nothing new /
+dry run, 2 missing input data, 3 summary-hash conflict,
+1 other failure.
 """
 import argparse
 import importlib.util
@@ -165,15 +173,18 @@ def _load_lab_runner():
 
 
 def publish_lab(store, conn, brokers=('groww',), host_role='senior-muse',
-                db_url=None, config=DEFAULT_CONFIG, log=print):
-    """Publish Backtest Lab runs for strategies 1..7 x brokers.
+                db_url=None, config=DEFAULT_CONFIG, log=print,
+                publish=True):
+    """Publish (or dry-run) Backtest Lab runs 1..7 x brokers.
 
     Idempotent (run_id from summary_hash); trades stay local.
+    publish=False is the B22 dry-run path: computes every run and
+    writes nothing to the store.
     """
     lab = _load_lab_runner()
     return lab.run_matrix(
         conn, store, [str(i) for i in range(1, 8)], list(brokers),
-        publish=True, host_role=host_role, db_url=db_url,
+        publish=publish, host_role=host_role, db_url=db_url,
         config=config, log=log)
 
 
@@ -182,9 +193,13 @@ def run_morning(store, conn, trade_date, runner_id, computed_at,
                 namespace=DEFAULT_NAMESPACE, db_url=None,
                 config=DEFAULT_CONFIG, log=print,
                 publish_lab_flag=False, brokers=('groww',),
-                force_lab=False):
+                force_lab=False, dry_run=False):
     """Core runner.  Returns a result dict; raises on conflict /
-    missing data so the CLI can map exit codes."""
+    missing data so the CLI can map exit codes.
+
+    dry_run=True (B22) writes nothing at all: no schema DDL, no
+    snapshot publish, lab runs computed with publish=False.
+    """
     assert_db_url_allowed(db_url)
 
     def _lab(result):
@@ -192,20 +207,23 @@ def run_morning(store, conn, trade_date, runner_id, computed_at,
             result = dict(result)
             result['lab_runs'] = publish_lab(
                 store, conn, brokers=brokers, host_role=runner_id,
-                db_url=db_url, config=config, log=log)
+                db_url=db_url, config=config, log=log,
+                publish=not dry_run)
         return result
 
     if runner_id not in RUNNER_IDS:
         raise ValueError('runner_id must be one of %r' % (RUNNER_IDS,))
-    if not schema_present(store):
+    have_schema = schema_present(store)
+    if not have_schema and not dry_run:
         ensure_schema(store)
+        have_schema = True
     candidates = fetch_candidates(store, trade_date, namespace, config)
     scan = scan_hash(candidates, trade_date)
     if if_missing and not only_new_symbols:
         existing = store.query(
             'SELECT runner_id FROM signal_backtest_snapshots '
             'WHERE trade_date = ? AND scan_hash = ? LIMIT 1',
-            (trade_date, scan))
+            (trade_date, scan)) if have_schema else []
         if existing:
             log('already_published_by=%s' % existing[0]['runner_id'])
             result = {'status': 'already_published',
@@ -225,7 +243,8 @@ def run_morning(store, conn, trade_date, runner_id, computed_at,
         existing_rows = store.query(
             'SELECT symbol, strategy_id FROM '
             'signal_backtest_snapshots WHERE trade_date = ? LIMIT ?',
-            (trade_date, config.max_snapshot_rows_per_run))
+            (trade_date, config.max_snapshot_rows_per_run)) \
+            if have_schema else []
         done = {(r['symbol'], r['strategy_id'])
                 for r in existing_rows}
         candidates = [c for c in candidates
@@ -242,6 +261,12 @@ def run_morning(store, conn, trade_date, runner_id, computed_at,
     rows = [compute_snapshot(conn, candidate, trade_date, scan,
                              runner_id, computed_at, config)
             for candidate in candidates]
+    if dry_run:
+        log('dry_run rows=%d scan_hash=%s runner=%s '
+            '(nothing published)'
+            % (len(rows), scan, runner_id))
+        return _lab({'status': 'dry_run', 'scan_hash': scan,
+                'rows_written': 0, 'rows_computed': len(rows)})
     published = publish_snapshots(store, rows, db_url=db_url,
                                   config=config)
     log('published rows=%d scan_hash=%s runner=%s'
@@ -280,6 +305,9 @@ def main(argv=None, store=None, conn=None, log=print, now=None):
                              'publish lab runs even if Primary '
                              'already published (default: zero '
                              'DB2 writes on failover)')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='compute only; write nothing (no '
+                             'schema DDL, snapshots or lab rows)')
     args = parser.parse_args(argv)
 
     now = now or datetime.now(IST)
@@ -292,13 +320,24 @@ def main(argv=None, store=None, conn=None, log=print, now=None):
     own_conn = conn is None
     try:
         assert_db_url_allowed(db_url)
+        if conn is None:
+            # B22 preflight before any store contact: a missing
+            # warehouse must not create an empty local DB or write
+            # schema DDL to DB2 and then fail on missing ISINs.
+            local_db = resolve_local_db(args.local_db)
+            if str(local_db) != ':memory:' \
+                    and not local_db.exists():
+                log('error: local warehouse not found: %s; seed '
+                    'it first (scripts/seed_local_18y_ohlcv.py) '
+                    'or pass --local-db; nothing was published'
+                    % local_db)
+                return 2
+            conn = warehouse.connect(local_db)
         if store is None:
             if not db_url:
                 log('error: TURSO_DATABASE_URL is not set')
                 return 2
             store = _real_store(db_url)
-        if conn is None:
-            conn = warehouse.connect(resolve_local_db(args.local_db))
         brokers = (list(BROKER_KEYS) if args.all_brokers
                    else [args.broker])
         run_morning(store, conn, trade_date, runner_id,
@@ -306,7 +345,8 @@ def main(argv=None, store=None, conn=None, log=print, now=None):
                     only_new_symbols=args.only_new_symbols,
                     namespace=namespace, db_url=db_url, log=log,
                     publish_lab_flag=args.publish_lab,
-                    brokers=brokers, force_lab=args.force_lab)
+                    brokers=brokers, force_lab=args.force_lab,
+                    dry_run=args.dry_run)
         return 0
     except SummaryHashConflict as exc:
         log('conflict: %s' % exc)

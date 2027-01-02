@@ -32,6 +32,15 @@ export async function readBacktestOverview(options,select,now=new Date()){
 export async function readSignalBacktest(options,select,now=new Date()){
  try{
   const snapshots=await select(`SELECT ${SIGNAL_COLUMNS} FROM signal_backtest_snapshots WHERE trade_date=? ORDER BY strategy_id,symbol LIMIT ${BACKTEST_LIMITS.signalSnapshots}`,[options.trade_date]);
+  if(!snapshots.length){
+   // B22: an empty date is not always "awaiting first run".  One
+   // bounded probe distinguishes never-published from stale
+   // (older snapshots exist); stale rows are never served as the
+   // requested date's snapshots (fail closed, edges empty).
+   const latest=await select('SELECT trade_date FROM signal_backtest_snapshots WHERE trade_date<? ORDER BY trade_date DESC LIMIT 1',[options.trade_date]);
+   const latestTradeDate=latest[0]?.trade_date??null;
+   return {ok:true,status:latestTradeDate?'stale':'awaiting_first_run',view:'signal_backtest',readAt:now.toISOString(),trade_date:options.trade_date,latest_trade_date:latestTradeDate,snapshots:[],strategy_edges:[]};
+  }
   // Live strategy edge for Action Sheet badges: one bounded windows read
   // keyed by the snapshots' own strategy_run_id (no extra run lookup).
   // Missing windows table degrades to snapshots-only, never a 500.
@@ -42,8 +51,8 @@ export async function readSignalBacktest(options,select,now=new Date()){
     strategy_edges=await select(`SELECT r.strategy_id,w.window,w.profit_factor,w.win_pct,w.closed_trades FROM backtest_windows w JOIN backtest_runs r ON r.run_id=w.run_id WHERE w.window=? AND w.run_id IN (${runIds.map(()=>'?').join(',')}) ORDER BY r.strategy_id LIMIT ${BACKTEST_LIMITS.strategyEdges}`,[STRATEGY_EDGE_WINDOW,...runIds]);
    }catch(error){if(!isMissingTable(error))throw error;}
   }
-  return {ok:true,status:snapshots.length?'ready':'awaiting_first_run',view:'signal_backtest',readAt:now.toISOString(),trade_date:options.trade_date,snapshots,strategy_edges};
- }catch(error){if(isMissingTable(error))return {...awaiting('signal_backtest',now),trade_date:options.trade_date};throw error;}
+  return {ok:true,status:'ready',view:'signal_backtest',readAt:now.toISOString(),trade_date:options.trade_date,latest_trade_date:options.trade_date,snapshots,strategy_edges};
+ }catch(error){if(isMissingTable(error))return {...awaiting('signal_backtest',now),trade_date:options.trade_date,latest_trade_date:null,strategy_edges:[]};throw error;}
 }
 export async function readBacktestView(options,select,now=new Date()){
  if(options.view==='backtest_overview')return readBacktestOverview(options,select,now);
