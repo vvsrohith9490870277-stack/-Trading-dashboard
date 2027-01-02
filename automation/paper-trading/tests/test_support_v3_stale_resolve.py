@@ -113,11 +113,14 @@ class V3StaleResolve(unittest.TestCase):
         scan_id = self.seed_old('scan_missed')
         mon_id = self.seed_old('monitor_staleness')
         # Today also bad: no scan, one late monitor check only.
+        # B15: today's own monitor_staleness supersedes the old one
+        # (fresh evidence, not age), so it resolves; scan_missed has
+        # no cleared evidence and stays OPEN.
         self.ev(f'{DAY}T12:00:00+05:30', 'monitor_completed')
         out = self.run_det()
-        self.assertEqual(out.get('resolved_stale_v3', 0), 0)
+        self.assertEqual(out.get('resolved_stale_v3', 0), 1)
         self.assertEqual(self.status_of(scan_id)[0], 'OPEN')
-        self.assertEqual(self.status_of(mon_id)[0], 'OPEN')
+        self.assertEqual(self.status_of(mon_id)[0], 'RESOLVED')
 
     def test_partial_day_monitor_clean_is_not_enough(self):
         scan_id = self.seed_old('scan_missed')

@@ -1664,6 +1664,10 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
     check_types = ('monitor_completed', 'monitor_idle', 'worker_check')
     last_check_at = None
     streak = None
+    # B15: fresh evidence for resolving stale lock_blocked_gap:
+    # checks flowing today and no lock gap detected today.
+    lock_gap_today = False
+    checks_today = 0
     for ev in events:
         et = ev['event_type']
         if et == 'worker_waiting':
@@ -1676,6 +1680,7 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
             if reason == 'singleton_busy':
                 streak['waits'] += 1
         elif et in check_types:
+            checks_today += 1
             at = parse_ist(ev['source_at'])
             if streak is not None:
                 gap_s = (at - streak['gap_start']).total_seconds()
@@ -1687,6 +1692,7 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
                         observation_only=observation_only, recorded_at=stamp, event_id=streak['first']['event_id'],
                     )
                     results.append({**ep, 'detector': 'lock_blocked_gap'})
+                    lock_gap_today = True
                 streak = None
             last_check_at = at
     for ev in events:
@@ -1701,6 +1707,13 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
                     observation_only=observation_only, recorded_at=stamp, event_id=ev['event_id'],
                 )
                 results.append({**ep, 'detector': 'lock_blocked_gap'})
+                lock_gap_today = True
+    if checks_today and not lock_gap_today:
+        v3_cleared['lock_blocked_gap'] = {
+            'basis': 'lock_contention_absent_checks_flowing',
+            'checks_today': checks_today,
+            'lock_gap_today': False,
+        }
 
     # 4. Worker errors -> error_taxonomy_gap (SEV3)
     # A1: events that classify to a known class (support_taxonomy) are no
@@ -2244,7 +2257,8 @@ STALE_RESOLVE_SEVERITIES = ('SEV1', 'SEV2', 'CRITICAL', 'ERROR')
 # OPEN forever. They resolve only on fresh evidence from a later
 # trading day (scan completed on time / full-session monitor
 # coverage clean); age alone never resolves. Bounded per pass.
-V3_STALE_RESOLVE_DETECTORS = ('scan_missed', 'monitor_staleness')
+V3_STALE_RESOLVE_DETECTORS = ('scan_missed', 'monitor_staleness',
+                              'lock_blocked_gap')
 V3_STALE_RESOLVE_LIMIT = 100
 # I13 year-end warning: warn from 16 days before an end date, so a
 # calendar / charge policy still ending 31 Dec 2026 warns from
@@ -2929,9 +2943,13 @@ def _resolve_stale_v3_findings(db, namespace, day, cleared, stamp):
     Returns (resolved_count, errors)."""
     cleared = {d: cleared[d] for d in V3_STALE_RESOLVE_DETECTORS
                if d in (cleared or {})}
-    if not cleared:
-        return 0, []
-    placeholders = ','.join('?' * len(cleared))
+    # B15: monitor_staleness is always considered so an older OPEN
+    # finding superseded by a newer OPEN one resolves even when no
+    # clean day has occurred since; the newer finding itself (the
+    # live alert) stays OPEN. Fresh evidence is the newer finding,
+    # never age alone.
+    detectors = sorted(set(cleared) | {'monitor_staleness'})
+    placeholders = ','.join('?' * len(detectors))
     try:
         rows = db.query(
             'SELECT finding_id,detector,correlation_id,status,'
@@ -2944,9 +2962,30 @@ def _resolve_stale_v3_findings(db, namespace, day, cleared, stamp):
             ' WHERE namespace=f.namespace'
             ' AND finding_id=f.finding_id)'
             ' ORDER BY session_day DESC, finding_id LIMIT ?',
-            (namespace, day, *cleared, V3_STALE_RESOLVE_LIMIT))
+            (namespace, day, *detectors, V3_STALE_RESOLVE_LIMIT))
+        monitor_rows = db.query(
+            'SELECT finding_id,status,session_day,details_json'
+            ' FROM support_findings f'
+            ' WHERE namespace=? AND session_day<=?'
+            " AND detector='monitor_staleness'"
+            ' AND status_seq=(SELECT MAX(status_seq)'
+            ' FROM support_findings'
+            ' WHERE namespace=f.namespace'
+            ' AND finding_id=f.finding_id)'
+            ' ORDER BY session_day DESC LIMIT ?',
+            (namespace, day, V3_STALE_RESOLVE_LIMIT))
     except Exception as ex:  # noqa: BLE001 - resolve is best effort
         return 0, [f'stale_v3_resolve_error:{type(ex).__name__}']
+    newest_open_monitor_day = None
+    for mrow in monitor_rows:
+        try:
+            mdetails = json.loads(mrow.get('details_json') or '{}')
+        except Exception:
+            mdetails = {}
+        if mdetails.get('_chain', {}).get(
+                'status', mrow.get('status')) == 'OPEN':
+            newest_open_monitor_day = mrow.get('session_day')
+            break
     try:
         yesterday = (date.fromisoformat(str(day)[:10])
                      - timedelta(days=1)).isoformat()
@@ -2962,12 +3001,28 @@ def _resolve_stale_v3_findings(db, namespace, day, cleared, stamp):
         chain = details.get('_chain', {})
         if chain.get('status', row.get('status')) != 'OPEN':
             continue
-        if chain.get('severity', row.get('severity')) \
-                not in STALE_RESOLVE_SEVERITIES:
+        # lock_blocked_gap's base severity is SEV3 (escalates to
+        # SEV2); both may resolve on fresh cleared evidence.
+        allowed = STALE_RESOLVE_SEVERITIES + (
+            ('SEV3',) if row.get('detector') == 'lock_blocked_gap'
+            else ())
+        if chain.get('severity', row.get('severity')) not in allowed:
             continue
         if (yesterday is not None
                 and row.get('session_day') == yesterday
                 and not details.get('i22_notified_at')):
+            continue
+        if row.get('detector') in cleared:
+            evidence = cleared[row['detector']]
+        elif (row.get('detector') == 'monitor_staleness'
+              and newest_open_monitor_day
+              and str(row.get('session_day') or '')
+              < str(newest_open_monitor_day)):
+            evidence = {
+                'basis': 'superseded_by_newer_monitor_staleness',
+                'superseded_by_day': str(newest_open_monitor_day),
+            }
+        else:
             continue
         audit = {
             'resolved_by': 'v3_pass',
@@ -2977,7 +3032,7 @@ def _resolve_stale_v3_findings(db, namespace, day, cleared, stamp):
                 'correlation_id': row.get('correlation_id'),
                 'evidence_day': str(day),
                 'observed_at': str(stamp),
-                **cleared[row['detector']],
+                **evidence,
             },
         }
         try:
