@@ -153,20 +153,27 @@ def _trade_net_pnl(trade, cfg, rates):
 def _nifty_return(conn, start, end, inputs):
     series = inputs.get('nifty_closes')
     if series:
-        pts = sorted((parse_date(d), float(c)) for d, c in series
-                     if parse_date(d) and start <= parse_date(d) <= end)
-        if len(pts) >= 2 and pts[0][1] > 0:
-            return pts[-1][1] / pts[0][1] - 1, None
-        return None, 'nifty_series_insufficient'
+        by_date = {parse_date(d): float(c) for d, c in series
+                   if parse_date(d)}
+        if start in by_date and end in by_date \
+                and by_date[start] > 0:
+            return by_date[end] / by_date[start] - 1, None
+        return None, 'nifty_start_or_end_close_missing'
     rows, err = safe_query(
         conn, 'SELECT trade_date, close FROM index_ohlcv '
               'WHERE symbol=? AND trade_date>=? AND trade_date<=? '
               'ORDER BY trade_date',
         ('NIFTY50-INDEX', start.isoformat(), end.isoformat()))
     rows = [r for r in rows if r.get('close')]
-    if len(rows) >= 2:
-        return float(rows[-1]['close']) / float(rows[0]['close']) - 1, None
-    return None, err or 'nifty_series_missing'
+    by_date = {str(r['trade_date'])[:10]: float(r['close'])
+               for r in rows}
+    # Exact start and end closes required; any two rows inside
+    # the period do not establish the period return.
+    if start.isoformat() in by_date and end.isoformat() in by_date \
+            and by_date[start.isoformat()] > 0:
+        return (by_date[end.isoformat()]
+                / by_date[start.isoformat()] - 1, None)
+    return None, err or 'nifty_start_or_end_close_missing'
 
 
 def _db_trades(conn, cfg):
@@ -220,6 +227,9 @@ def _db_trades(conn, cfg):
         buy = buys[-1]
         if buy.get('signal_id') not in primary_ids:
             exploratory += 1
+            continue
+        if row.get('net_pnl_paise') is None:
+            unverified.append('primary_trade_net_pnl_unverified')
             continue
         entry, exit_ = float(buy['price']), float(sell['price'])
         if entry <= 0 or exit_ <= 0:
