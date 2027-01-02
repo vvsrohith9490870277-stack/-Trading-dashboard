@@ -81,11 +81,27 @@ MAX_SCAN_CATCH_UP_ATTEMPTS = 4
 # queue (sync/adaptive retries, one job at a time) silently expired
 # them for the day. Both are idempotent and bounded by the crash-loop
 # breaker (archive also by its max_retries cap in render_app); both
-# catch up only before the 19:00 db_sync. audit_export stays out
-# (P3-10). NOTE for Grok review: this reverses P3-10 for revalue.
+# catch up only before the 19:00 db_sync. NOTE for Grok review:
+# this reverses P3-10 for revalue; B08 likewise adds the evening
+# digest, audit_export and surveillance_snapshot (deadlines below).
 CATCH_UP_JOBS = frozenset({'scan', 'eod', 'sync_history',
                            'adaptive_archive', 'adaptive_eod',
-                           'revalue'})
+                           'revalue', 'surveillance_snapshot',
+                           'evening_action_digest', 'audit_export'})
+# B08: tonight's surveillance snapshot is next session's ASM/GSM
+# fallback, so a busy/down supervisor past its 30-minute window
+# still catches it up the same evening. The deadline stays before
+# midnight: after the trade date rolls over the snapshot would be
+# captured for the wrong session.
+CATCH_UP_SURVEILLANCE_SNAPSHOT_UNTIL = dtime(23, 30)
+# B08: the busy one-at-a-time evening queue starved the 18:15
+# evening_action_digest and 18:20 audit_export past their
+# 30-minute windows on 1 Jan; both stayed null in /health (no run,
+# no skip record). The digest is tonight's action sheet, so it
+# catches up until 21:00; the audit export is idempotent and
+# catches up until 23:30, before the trade date rolls over.
+CATCH_UP_EVENING_DIGEST_UNTIL = dtime(21, 0)
+CATCH_UP_AUDIT_EXPORT_UNTIL = dtime(23, 30)
 
 _JOB_RUNS_DDL = (
     'CREATE TABLE IF NOT EXISTS render_job_runs('
@@ -507,6 +523,18 @@ def catch_up_due_jobs(schedule, now, completed, config, last_attempt=None,
             if now.time() >= CATCH_UP_SYNC_HISTORY_UNTIL:
                 continue
             if 'sync_history' not in completed:
+                continue
+            due.append(job)
+        elif name == 'surveillance_snapshot':
+            if now.time() >= CATCH_UP_SURVEILLANCE_SNAPSHOT_UNTIL:
+                continue
+            due.append(job)
+        elif name == 'evening_action_digest':
+            if now.time() >= CATCH_UP_EVENING_DIGEST_UNTIL:
+                continue
+            due.append(job)
+        elif name == 'audit_export':
+            if now.time() >= CATCH_UP_AUDIT_EXPORT_UNTIL:
                 continue
             due.append(job)
         elif name in ('adaptive_archive', 'revalue'):

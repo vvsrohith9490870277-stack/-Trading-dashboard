@@ -287,13 +287,14 @@ class CatchUpTests(unittest.TestCase):
         # alongside eod. Since 2026-12-22 adaptive_archive (17:35)
         # and revalue (18:00) are evening catch-up jobs too -- the
         # busy one-at-a-time queue used to expire their 30-minute
-        # due windows silently. audit_export stays out (P3-10).
+        # due windows silently. B08 added digest/audit/surveillance.
         # adaptive_eod waits for an ok sync, so it is absent here.
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 18, 30), set(), self.cfg)
         self.assertEqual([j['name'] for j in due],
                          ['eod', 'sync_history', 'adaptive_archive',
-                          'revalue'])
+                          'revalue', 'evening_action_digest',
+                          'audit_export'])
 
     def test_evening_archive_and_revalue_catch_up_until_1900(self):
         # Missed 17:35/18:00 slots: still due at 18:59 (schedule
@@ -303,16 +304,68 @@ class CatchUpTests(unittest.TestCase):
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 18, 59), done, self.cfg)
         self.assertEqual([j['name'] for j in due],
-                         ['adaptive_archive', 'revalue'])
+                         ['adaptive_archive', 'revalue',
+                          'evening_action_digest', 'audit_export',
+                          'surveillance_snapshot'])
+        # At 19:00 archive/revalue catch-up ends; the B08
+        # surveillance snapshot catch-up runs until 23:30.
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 19, 0), done, self.cfg)
-        self.assertEqual(due, [])
+        self.assertEqual([j['name'] for j in due],
+                         ['evening_action_digest', 'audit_export',
+                          'surveillance_snapshot'])
 
     def test_evening_catch_up_skips_completed_archive_revalue(self):
         done = {'eod', 'sync_history', 'adaptive_eod',
-                'adaptive_archive', 'revalue'}
+                'adaptive_archive', 'revalue',
+                'evening_action_digest', 'audit_export'}
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 18, 30), done, self.cfg)
+        self.assertEqual(due, [])
+
+    def test_surveillance_snapshot_catch_up_same_evening(self):
+        # B08: Monday ASM/GSM fallback needs tonight's snapshot; a
+        # busy/down supervisor past the 30-minute window (19:15)
+        # must still catch the 18:45 job up the same evening, but
+        # never after the trade date rolls over.
+        done = {'eod', 'sync_history', 'adaptive_archive',
+                'adaptive_eod', 'revalue'}
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 20, 16), done, self.cfg)
+        self.assertEqual([j['name'] for j in due],
+                         ['evening_action_digest', 'audit_export',
+                          'surveillance_snapshot'])
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 23, 45), done, self.cfg)
+        self.assertEqual(due, [])
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 20, 16),
+            done | {'surveillance_snapshot', 'evening_action_digest',
+                    'audit_export'}, self.cfg)
+        self.assertEqual(due, [])
+
+    def test_evening_digest_and_audit_export_catch_up(self):
+        # B08: 1 Jan evening queue (sync/archive/adaptive/revalue,
+        # one job at a time) starved the 18:15 digest and 18:20
+        # audit_export past their 30-minute windows; both stayed
+        # null in /health. They catch up the same evening instead:
+        # digest until 21:00, audit_export until 23:30.
+        done = {'eod', 'sync_history', 'adaptive_archive',
+                'adaptive_eod', 'revalue', 'surveillance_snapshot'}
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 20, 16), done, self.cfg)
+        self.assertEqual([j['name'] for j in due],
+                         ['evening_action_digest', 'audit_export'])
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 21, 30), done, self.cfg)
+        self.assertEqual([j['name'] for j in due], ['audit_export'])
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 23, 45), done, self.cfg)
+        self.assertEqual(due, [])
+        due = rfs.catch_up_due_jobs(
+            self.sched, _at(FRI, 20, 16),
+            done | {'evening_action_digest', 'audit_export'},
+            self.cfg)
         self.assertEqual(due, [])
 
     def test_sync_history_caught_up_after_missed_1730_window(self):
@@ -325,7 +378,9 @@ class CatchUpTests(unittest.TestCase):
         due = rfs.catch_up_due_jobs(
             self.sched, _at(FRI, 19, 1), set(), self.cfg)
         self.assertNotIn('sync_history', [j['name'] for j in due])
-        self.assertEqual([j['name'] for j in due], ['eod'])
+        self.assertEqual([j['name'] for j in due],
+                         ['eod', 'evening_action_digest',
+                          'audit_export', 'surveillance_snapshot'])
 
     def test_sync_history_not_caught_up_before_1730(self):
         due = rfs.catch_up_due_jobs(
