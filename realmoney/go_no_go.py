@@ -160,13 +160,84 @@ def _nifty_return(conn, start, end, inputs):
         return None, 'nifty_series_insufficient'
     rows, err = safe_query(
         conn, 'SELECT trade_date, close FROM index_ohlcv '
-              'WHERE symbol LIKE ? AND trade_date>=? AND trade_date<=? '
+              'WHERE symbol=? AND trade_date>=? AND trade_date<=? '
               'ORDER BY trade_date',
-        ('NIFTY50%', start.isoformat(), end.isoformat()))
+        ('NIFTY50-INDEX', start.isoformat(), end.isoformat()))
     rows = [r for r in rows if r.get('close')]
     if len(rows) >= 2:
         return float(rows[-1]['close']) / float(rows[0]['close']) - 1, None
     return None, err or 'nifty_series_missing'
+
+
+def _db_trades(conn, cfg):
+    """Reconstruct capped paper_v2 closed trades (postmortem join):
+    paper_closed_trades.trade_id = SELL signal_id in paper_fills,
+    entry = latest earlier BUY fill same strategy+symbol. Primary
+    pick = BUY signal_id in paper_top_picks FINAL rank=1 (the app's
+    TOP_PICK_SIGNAL_IDS rule, server/ledger-read.mjs). Returns
+    (primary_trades, exploratory_count, unverified_reasons).
+    Each primary trade is rescaled to the Rs10-15k ticket (config
+    capital_base / mid ticket) before costs: qty scaled so buy
+    notional = ticket, preserving entry/exit prices."""
+    namespace = cfg.get('namespace') or 'paper_v2'
+    ticket = float(cfg.get('capital_base_rs') or 12500)
+    closed, err = safe_query(
+        conn, 'SELECT trade_id, strategy, net_pnl_paise, closed_at '
+              'FROM paper_closed_trades WHERE namespace=? '
+              "AND book='capped' ORDER BY closed_at", (namespace,))
+    if err:
+        return [], 0, ['closed_trades_unverified']
+    fills, ferr = safe_query(
+        conn, 'SELECT signal_id, strategy, symbol, side, qty, price, '
+              'filled_at FROM paper_fills WHERE namespace=? '
+              'ORDER BY filled_at', (namespace,))
+    picks, perr = safe_query(
+        conn, 'SELECT signal_id FROM paper_top_picks '
+              'WHERE namespace=? AND state=? AND rank=1 '
+              'AND signal_id IS NOT NULL', (namespace, 'FINAL'))
+    if ferr or perr or not picks:
+        return [], len(closed), ['primary_pick_unverified']
+    primary_ids = {r['signal_id'] for r in picks}
+    sells = {}
+    for f in fills:
+        if str(f.get('side')).upper() == 'SELL':
+            sells.setdefault(f.get('signal_id'), f)
+    primary, exploratory, unverified = [], 0, []
+    for row in closed:
+        sell = sells.get(row.get('trade_id'))
+        if sell is None:
+            unverified.append('trade_unmatched_sell_fill')
+            continue
+        buys = [f for f in fills
+                if str(f.get('side')).upper() == 'BUY'
+                and f.get('strategy') == sell.get('strategy')
+                and f.get('symbol') == sell.get('symbol')
+                and str(f.get('filled_at'))
+                <= str(sell.get('filled_at'))]
+        if not buys:
+            unverified.append('trade_unmatched_entry_fill')
+            continue
+        buy = buys[-1]
+        if buy.get('signal_id') not in primary_ids:
+            exploratory += 1
+            continue
+        entry, exit_ = float(buy['price']), float(sell['price'])
+        if entry <= 0 or exit_ <= 0:
+            unverified.append('trade_price_unverified')
+            continue
+        primary.append({
+            'trade_id': row.get('trade_id'),
+            'strategy': row.get('strategy'),
+            'symbol': sell.get('symbol'),
+            'entry_price': entry, 'exit_price': exit_,
+            'qty': ticket / entry,
+            'paper_qty': sell.get('qty'),
+            'rescaled_ticket_rs': ticket,
+            'entry_date': str(buy.get('filled_at'))[:10],
+            'exit_date': str(sell.get('filled_at'))[:10],
+        })
+    return primary, exploratory, unverified
+
 
 
 def evaluate_go_no_go(conn=None, config=None, inputs=None, rates=None):
@@ -174,20 +245,19 @@ def evaluate_go_no_go(conn=None, config=None, inputs=None, rates=None):
     inputs = inputs or {}
     rates = rates or load_charge_rates()
     trades = inputs.get('trades')
+    exploratory, db_unverified = 0, []
     if trades is None and conn is not None:
-        rows, err = safe_query(
-            conn, 'SELECT net_pnl_paise, closed_at '
-                  'FROM paper_closed_trades ORDER BY closed_at')
-        trades = [{'net_pnl_paise': r['net_pnl_paise'],
-                   'exit_date': str(r.get('closed_at') or '')[:10]}
-                  for r in rows] if not err else []
+        trades, exploratory, db_unverified = _db_trades(conn, cfg)
     trades = trades or []
-    failing, unverified = [], []
+    failing, unverified = [], list(db_unverified)
+    if db_unverified:
+        failing.append('primary_trades_unverified')
     nets, total_costs = [], 0.0
     for trade in trades:
         net, costs = _trade_net_pnl(trade, cfg, rates)
         if net is None:
             unverified.append('trade_without_pnl_fields')
+            failing.append('trade_without_pnl_fields')
             continue
         nets.append(net)
         total_costs += costs or 0.0
@@ -195,8 +265,10 @@ def evaluate_go_no_go(conn=None, config=None, inputs=None, rates=None):
     lo, hi = bootstrap_ci(nets, cfg.get('bootstrap_seed', 20270102),
                           cfg.get('bootstrap_resamples', 10000)) \
         if nets else (None, None)
-    if not nets:
-        failing.append('no_paper_trades')
+    if len(nets) < 2:
+        failing.append('insufficient_trades')
+        if not nets:
+            failing.append('no_paper_trades')
         unverified.append('expectancy_unverified')
     else:
         if expectancy <= 0:
@@ -240,7 +312,9 @@ def evaluate_go_no_go(conn=None, config=None, inputs=None, rates=None):
     range_ok = None
     if bt.get('low') is not None and bt.get('high') is not None \
             and live_metric is not None:
-        if bt.get('regime') and regime and bt['regime'] != regime:
+        if not bt.get('regime') or not regime:
+            unverified.append('backtest_range_regime_missing')
+        elif bt['regime'] != regime:
             unverified.append('backtest_range_regime_mismatch')
         else:
             range_ok = float(bt['low']) <= float(live_metric) \
@@ -255,6 +329,7 @@ def evaluate_go_no_go(conn=None, config=None, inputs=None, rates=None):
         'decision': decision, 'failing_items': failing,
         'unverified': sorted(set(unverified)),
         'trades': len(nets),
+        'exploratory_trades_excluded': exploratory,
         'expectancy_after_costs_rs': None if expectancy is None
         else round(expectancy, 2),
         'expectancy_ci95_rs': [None if lo is None else round(lo, 2),

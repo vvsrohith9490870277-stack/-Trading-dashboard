@@ -24,6 +24,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import read_budget as rb
+import read_budget_indexes as rbi
 import render_health as rh
 import render_jobs as rj
 import render_lease as rl
@@ -931,6 +932,13 @@ class Supervisor:
                     res['exit_code'] = 1
                     res['report_error'] = str(reason or 'evening_snapshot_not_written')
             return res
+        if job['name'] == rj.REALMONEY_JOB:
+            # N6-5: failure isolation in the real supervisor path:
+            # a child exception becomes a failed-job result, never
+            # propagates into the scheduler / next job.
+            def isolated(name, _runner=runner):
+                return rj.run_realmoney_job_isolated(_runner)
+            return isolated
         return runner
 
     def _run_job_sync(self, job, now=None, record_day=None):
@@ -2042,7 +2050,8 @@ class Supervisor:
                 fields.get('box_conflict_check')
                 if self.mode == 'trial' else None),
             self_keepalive=getattr(self, 'self_keepalive_state', None),
-            surveillance_test=getattr(self, 'surveillance_test_state', None))
+            surveillance_test=getattr(self, 'surveillance_test_state', None),
+            indexes=rbi.last_ensure_result())
 
     def shutdown(self):
         self.stopping = True
@@ -2081,7 +2090,16 @@ def realmoney_latest_payload():
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/realmoney/latest':
-            code, payload = realmoney_latest_payload()
+            # N6-5: report can contain real fills; require the
+            # admin trigger secret (constant-time, fail closed:
+            # 404 when unconfigured, 403 on wrong secret).
+            if not mt.secret_configured():
+                code, payload = 404, {'status': 'not_available'}
+            elif not mt.check_secret(
+                    self.headers.get(mt.SECRET_HEADER)):
+                code, payload = 403, {'status': 'forbidden'}
+            else:
+                code, payload = realmoney_latest_payload()
             body = json.dumps(payload).encode()
             self.send_response(code)
             self.send_header('Content-Type', 'application/json')

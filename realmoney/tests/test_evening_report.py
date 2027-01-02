@@ -1,5 +1,9 @@
 import json
+import os
 import sqlite3
+import threading
+import urllib.error
+import urllib.request
 import sys
 import tempfile
 import unittest
@@ -107,6 +111,80 @@ class EveningReportTests(unittest.TestCase):
                                      2027, 1, 4))
         self.assertTrue(argv[1].endswith(
             'realmoney/evening_report.py'))
+
+
+    def test_realmoney_endpoint_auth_404_403_200(self):
+        import render_app as ra
+        from http.server import ThreadingHTTPServer
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'realmoney_latest.json'
+            old_env = {k: os.environ.get(k) for k in
+                       ('REALMONEY_REPORT_PATH',
+                        'ADMIN_TRIGGER_SECRET')}
+            os.environ['REALMONEY_REPORT_PATH'] = str(path)
+            os.environ['ADMIN_TRIGGER_SECRET'] = 'test-secret'
+            server = ThreadingHTTPServer(('127.0.0.1', 0),
+                                         ra._Handler)
+            thread = threading.Thread(target=server.serve_forever,
+                                      daemon=True)
+            thread.start()
+            url = 'http://127.0.0.1:%d/realmoney/latest' % (
+                server.server_address[1],)
+            try:
+                def get(secret=None):
+                    req = urllib.request.Request(url)
+                    if secret:
+                        req.add_header('X-Admin-Trigger-Secret',
+                                       secret)
+                    try:
+                        with urllib.request.urlopen(req) as resp:
+                            return resp.status, json.loads(
+                                resp.read())
+                    except urllib.error.HTTPError as ex:
+                        return ex.code, json.loads(ex.read())
+                self.assertEqual(get()[0], 403)
+                self.assertEqual(get('wrong')[0], 403)
+                code, _ = get('test-secret')
+                self.assertEqual(code, 404)  # no report yet
+                write_report({'generated_at': '2027-01-04T19:15:00'
+                              '+05:30',
+                              'generated_at_ist':
+                              '2027-01-04 19:15:00 IST'}, path)
+                code, payload = get('test-secret')
+                self.assertEqual(code, 200)
+                self.assertEqual(payload['status'], 'ok')
+            finally:
+                server.shutdown()
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_supervisor_realmoney_isolation_and_timeout(self):
+        import render_app as ra
+        import render_jobs as rj
+        sup = object.__new__(ra.Supervisor)
+        sup._child_env = lambda: {}
+        seen = {}
+
+        def boom(cmd, env, timeout=None, rss_cap_mb=None):
+            seen['timeout'] = timeout
+            seen['cmd'] = cmd
+            raise RuntimeError('child exploded')
+
+        orig = ra.run_job_streaming
+        ra.run_job_streaming = boom
+        try:
+            runner = sup._job_runner(
+                {'name': 'realmoney_report',
+                 'command': 'realmoney-report', 'timeout_s': 300})
+            out = runner('realmoney_report')
+        finally:
+            ra.run_job_streaming = orig
+        self.assertEqual(out['exit_code'], 1)
+        self.assertIn('realmoney_report_failed', out['report_error'])
+        self.assertEqual(seen['timeout'], 300)
 
 
 if __name__ == '__main__':

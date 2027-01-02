@@ -93,6 +93,8 @@ class HealthFieldsTests(unittest.TestCase):
         'store_reads_total', 'reasons', 'peak_job_rss_mb',
         # Turso read budget: IST-day rows read (read_budget.ReadMeter).
         'store_rows_read',
+        # B27 read burn: boot index ensure result.
+        'indexes_ok', 'indexes_skipped', 'indexes_created_or_present',
         'last_job_peak_rss_mb',
         'job_rss_cap_mb',
         # Read-only support monitor (brief 23 Nov 2026).

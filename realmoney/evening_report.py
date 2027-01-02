@@ -25,7 +25,8 @@ from pathlib import Path
 try:
     from .common import (IST, assert_read_only, cli_json,
                          dashboard_summary, load_config,
-                         next_weekday, open_sqlite_readonly, parse_date,
+                         load_calendar, next_trading_session, next_weekday,
+                         open_sqlite_readonly, parse_date,
                          safe_query)
     from .exit_risk_filter import evaluate_exit_risk
     from .fill_log import DEFAULT_PATH as FILL_LOG_PATH
@@ -37,6 +38,7 @@ except ImportError:  # run as a script by the Render job child
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from realmoney.common import (IST, assert_read_only, cli_json,
                                   dashboard_summary, load_config,
+                                  load_calendar, next_trading_session,
                                   next_weekday, open_sqlite_readonly,
                                   parse_date, safe_query)
     from realmoney.exit_risk_filter import evaluate_exit_risk
@@ -83,25 +85,108 @@ def report_path(env=None):
                 or DEFAULT_REPORT_PATH)
 
 
-def latest_top_picks(conn, limit=10):
-    """Latest adaptive_top_picks symbols, else paper_top_picks."""
-    for table in ('adaptive_top_picks', 'paper_top_picks'):
-        rows, err = safe_query(
-            conn, 'SELECT symbol, bar_date, rank FROM %s '
-                  'WHERE symbol IS NOT NULL AND bar_date=('
-                  'SELECT MAX(bar_date) FROM %s) '
-                  'ORDER BY rank LIMIT ?' % (table, table), (limit,))
-        if rows:
-            seen, picks = set(), []
-            for r in rows:
-                if r['symbol'] not in seen:
-                    seen.add(r['symbol'])
-                    picks.append({'symbol': r['symbol'],
-                                  'bar_date': r['bar_date'],
-                                  'rank': r.get('rank'),
-                                  'source': table})
-            return picks
-    return []
+def latest_top_picks(conn, limit=10, session_date=None,
+                     namespace='paper_v2'):
+    """Primary ranked list: paper_top_picks, namespace paper_v2,
+    FINAL state, original order (strategy, rank as shown by the
+    app). Adaptive picks are exploratory/shadow and never mixed
+    in. Flags stale when pick date != session_date."""
+    rows, err = safe_query(
+        conn, 'SELECT symbol, bar_date, strategy, rank, label '
+              'FROM paper_top_picks WHERE namespace=? AND state=? '
+              'AND symbol IS NOT NULL AND bar_date=('
+              'SELECT MAX(bar_date) FROM paper_top_picks '
+              'WHERE namespace=? AND state=?) '
+              'ORDER BY strategy, rank LIMIT ?',
+        (namespace, 'FINAL', namespace, 'FINAL', limit))
+    picks = [{'symbol': r['symbol'], 'bar_date': r['bar_date'],
+              'strategy': r.get('strategy'), 'rank': r.get('rank'),
+              'label': r.get('label'), 'source': 'paper_top_picks'}
+             for r in rows]
+    pick_date = picks[0]['bar_date'] if picks else None
+    session = parse_date(session_date)
+    stale = bool(pick_date and session
+                 and parse_date(pick_date) != session)
+    return {'picks': picks, 'pick_date': pick_date, 'stale': stale,
+            'source': 'paper_top_picks', 'error': err}
+
+
+def build_shadow_ledger(conn, config=None):
+    """Ledger for shadow replay from paper_closed_trades
+    (paper_v2, capped) + paper_fills (postmortem join), stop from
+    paper_shadow_signals.stop_level (recorded protective stop;
+    schema.sql:47, written engine.py shadow SELL queue). Trades
+    with no recorded stop are excluded and listed UNVERIFIED;
+    never invent a stop. Charges+slippage at the rescaled ticket
+    via go_no_go.round_trip_costs."""
+    from .go_no_go import round_trip_costs
+    cfg = load_config(overrides=config)
+    namespace = cfg.get('namespace') or 'paper_v2'
+    ticket = float(cfg.get('capital_base_rs') or 12500)
+    closed, err = safe_query(
+        conn, 'SELECT trade_id, strategy, closed_at '
+              'FROM paper_closed_trades WHERE namespace=? '
+              "AND book='capped' ORDER BY closed_at", (namespace,))
+    if err:
+        return [], ['shadow_ledger_unverified']
+    fills, ferr = safe_query(
+        conn, 'SELECT signal_id, strategy, symbol, side, qty, price, '
+              'filled_at FROM paper_fills WHERE namespace=? '
+              'ORDER BY filled_at', (namespace,))
+    stops, serr = safe_query(
+        conn, 'SELECT strategy, symbol, stop_level, entry_price, '
+              'entry_at FROM paper_shadow_signals WHERE namespace=?',
+        (namespace,))
+    if ferr:
+        return [], ['shadow_ledger_unverified']
+    sells = {}
+    for f in fills:
+        if str(f.get('side')).upper() == 'SELL':
+            sells.setdefault(f.get('signal_id'), f)
+    ledger, unverified = [], []
+    for row in closed:
+        sell = sells.get(row.get('trade_id'))
+        if sell is None:
+            unverified.append('shadow_trade_unmatched:%s'
+                              % row.get('trade_id'))
+            continue
+        buys = [f for f in fills
+                if str(f.get('side')).upper() == 'BUY'
+                and f.get('strategy') == sell.get('strategy')
+                and f.get('symbol') == sell.get('symbol')
+                and str(f.get('filled_at'))
+                <= str(sell.get('filled_at'))]
+        if not buys:
+            unverified.append('shadow_trade_no_entry:%s'
+                              % row.get('trade_id'))
+            continue
+        buy = buys[-1]
+        stop_rows = [r for r in (stops or [])
+                     if r.get('strategy') == sell.get('strategy')
+                     and r.get('symbol') == sell.get('symbol')
+                     and r.get('stop_level')]
+        if serr or not stop_rows:
+            unverified.append('shadow_stop_unverified:%s:%s'
+                              % (sell.get('symbol'),
+                                 row.get('trade_id')))
+            continue
+        stop = float(stop_rows[-1]['stop_level'])
+        entry, exit_ = float(buy['price']), float(sell['price'])
+        qty = ticket / entry if entry > 0 else 0
+        charges = round_trip_costs(
+            ticket, qty * exit_,
+            slippage_bps_per_side=cfg.get(
+                'slippage_bps_per_side', 5.0))['total_rs']
+        ledger.append({
+            'symbol': sell.get('symbol'),
+            'strategy': sell.get('strategy'),
+            'entry_date': str(buy.get('filled_at'))[:10],
+            'entry_price': entry, 'stop': stop,
+            'stop_source': 'paper_shadow_signals.stop_level',
+            'exit_date': str(sell.get('filled_at'))[:10],
+            'exit_price': exit_, 'charges_rs': charges,
+        })
+    return ledger, unverified
 
 
 def _section(name, fn):
@@ -117,19 +202,25 @@ def build_report(conn=None, session_date=None, next_session=None,
     cfg = load_config(overrides=config)
     inputs = inputs or {}
     today = parse_date(session_date) or datetime.now(IST).date()
-    nxt = parse_date(next_session) or next_weekday(today)
+    nxt = parse_date(next_session) or next_trading_session(
+        today, load_calendar(cfg)) or next_weekday(today)
     guarded = ReadOnlyGuard(conn) if conn is not None else None
     generated = (now or datetime.now(IST)).astimezone(IST)
 
     def gate():
         return evaluate_no_trade_gate(
             guarded, nxt, config=cfg,
-            inputs=inputs.get('gate_inputs'))
+            inputs=inputs.get('gate_inputs'), mode='evening')
 
     def exit_risk():
         picks = inputs.get('top_picks')
+        pick_meta = {}
         if picks is None:
-            picks = latest_top_picks(guarded) if guarded else []
+            pick_meta = latest_top_picks(
+                guarded, session_date=today,
+                namespace=cfg.get('namespace') or 'paper_v2') \
+                if guarded else {'picks': [], 'stale': False}
+            picks = pick_meta['picks']
         out = []
         for pick in picks:
             symbol = pick['symbol'] if isinstance(pick, dict) \
@@ -137,7 +228,10 @@ def build_report(conn=None, session_date=None, next_session=None,
             out.append(evaluate_exit_risk(
                 guarded, symbol, today, config=cfg,
                 inputs=(inputs.get('risk_inputs') or {}).get(symbol)))
-        return {'top_picks': picks, 'verdicts': out}
+        return {'top_picks': picks, 'pick_date':
+                pick_meta.get('pick_date'),
+                'stale_picks': pick_meta.get('stale', False),
+                'verdicts': out}
 
     def go_no_go():
         return evaluate_go_no_go(guarded, config=cfg,
@@ -145,18 +239,24 @@ def build_report(conn=None, session_date=None, next_session=None,
 
     def shadow():
         ledger = inputs.get('ledger')
+        ledger_unverified = []
         if ledger is None:
-            # paper_closed_trades lacks entry/stop, so a faithful
-            # replay needs the ledger export; flag, don't invent.
-            result = replay_shadow([], config=cfg)
-            result['unverified'].append(
-                'shadow_ledger_not_supplied_entry_stop_unavailable')
-            return result
-        return replay_shadow(
-            ledger, config=cfg,
+            if guarded is None:
+                result = replay_shadow([], config=cfg)
+                result['unverified'].append(
+                    'shadow_ledger_not_supplied_entry_stop_unavailable')
+                return result
+            ledger, ledger_unverified = build_shadow_ledger(
+                guarded, config=cfg)
+        result = replay_shadow(
+            ledger, config=cfg, conn=guarded,
             gate_by_date=inputs.get('gate_by_date'),
             risk_by_symbol_date=inputs.get('risk_by_symbol_date'),
             fill_gaps_pct=inputs.get('fill_gaps_pct'))
+        result['unverified'] = sorted(set(
+            result.get('unverified') or []) | set(ledger_unverified))
+        result['ledger_trades'] = len(ledger)
+        return result
 
     def fills():
         if inputs.get('fills') is not None:

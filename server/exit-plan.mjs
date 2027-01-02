@@ -132,10 +132,12 @@ async function tryRead(select, sql, args) { try { return {ok: true, rows: await 
 // WP-52.5 (H1): latest qualifier state per held (strategy,symbol) pair is
 // one ORDER BY bar_date DESC LIMIT 1 seek per pair inside a single
 // statement, never a correlated MAX(bar_date) over every qualifier row
-// of the held symbols. With the Gate-G3 index
-// paper_qualifier_states(namespace,strategy,symbol,bar_date) (defined in
-// read_budget_indexes.py, not yet created on a real DB) each seek reads
-// one index row; statement count is independent of qualifier rows.
+// of the held symbols. With the index
+// paper_qualifier_states(namespace,strategy,symbol,bar_date) (B27:
+// ensured at boot by read_budget_indexes.py; it was Gate-G3 deferred
+// and never created, which left a ~150K-row reverse PK walk per call)
+// each seek reads one index row; statement count is independent of
+// qualifier rows.
 // Watermarks are likewise per-pair PK seeks. Semantics are unchanged:
 // the snapshot is still the latest bar_date row for that exact pair in
 // that namespace, and only held pairs are returned.
