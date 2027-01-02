@@ -1,8 +1,7 @@
 """WP-5 SM-6 quote rate-limit cooloff and SM-10 late-wake scan_missed.
 
 SM-6 (14 Dec 2026: 31 quote_batch_failed in 16 minutes): the 180 s
-rate-limit cooloff in config.json market_data.rate_limit_cooloff_seconds
-was capped to worker_backoff_max_seconds (30 s) in automation.worker, so
+rate-limit cooloff was capped to worker_backoff_max_seconds (30 s) in automation.worker, so
 the worker retried every poll through the outage. These tests pin:
 
 - a simulated rate-limit failure waits at least the full cooloff before
@@ -51,7 +50,7 @@ class WorkerRateLimitTests(unittest.TestCase):
     setUp = fixtures.PaperTests.setUp
 
     def cooloff(self):
-        return int(e.CFG['market_data']['rate_limit_cooloff_seconds'])
+        return int(e.CFG['market_data']['rate_limit_backoff_seconds'])
 
     def test_next_quote_request_at_least_cooloff_after_rate_limit(self):
         events = []
@@ -77,6 +76,49 @@ class WorkerRateLimitTests(unittest.TestCase):
             self.assertGreaterEqual(gap, self.cooloff())
         # The final poll also sleeps the full cooloff.
         self.assertGreaterEqual(slept, self.cooloff())
+
+    def _gaps(self, outcomes):
+        events = []
+        polls = len(outcomes)
+
+        def monitor(db, api):
+            events.append(('monitor', None))
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        with patch.object(e, 'monitor', side_effect=monitor), \
+                patch.object(e, 'pnl', return_value={}):
+            a.worker(e, self.db,
+                     sleep=lambda d: events.append(('sleep', d)),
+                     max_polls=polls,
+                     api_factory=lambda: object())
+        gaps, slept = [], 0
+        for kind, value in events:
+            if kind == 'sleep':
+                slept += value
+            elif slept or gaps:
+                gaps.append(slept)
+                slept = 0
+        return gaps
+
+    def test_b12_first_retry_inside_staleness_then_escalates(self):
+        # B12 (1 Jan: fails 09:32:14/09:35:17/09:38:20, completed gap
+        # 640 s): flat 180 s cooloff guarantees a >90 s staleness gap.
+        # First retry waits out the per-minute window (config
+        # rate_limit_backoff_seconds) inside worker_stale_seconds;
+        # sustained 429s escalate 120/240 so request rate still falls.
+        gaps = self._gaps([RuntimeError('market_data_rate_limit')] * 4)
+        backoff = int(e.CFG['market_data']['rate_limit_backoff_seconds'])
+        self.assertEqual(gaps, [backoff, 120, 240])
+        self.assertLess(gaps[0], e.CFG['worker_stale_seconds'])
+
+    def test_b12_burst_recovers_within_staleness(self):
+        gaps = self._gaps([RuntimeError('market_data_rate_limit'),
+                           {'status': 'ok'}])
+        self.assertEqual(len(gaps), 1)
+        self.assertLess(gaps[0], e.CFG['worker_stale_seconds'])
 
     def test_one_worker_failure_finding_per_outage(self):
         with patch.object(e, 'monitor',
