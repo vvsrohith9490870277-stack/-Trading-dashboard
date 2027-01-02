@@ -924,6 +924,20 @@ class Supervisor:
             return res
         return runner
 
+    @staticmethod
+    def _log_job(job_name, phase, status=None, duration_s=None):
+        # B25: one concise structured stdout line per scheduled
+        # job start/finish so Render logs show scheduled work,
+        # not only manual_trigger lines. No secrets, no symbols.
+        payload = {'event': 'scheduled_job', 'job': job_name,
+                   'phase': phase,
+                   'at_IST': datetime.now(IST).isoformat()}
+        if status is not None:
+            payload['status'] = status
+        if duration_s is not None:
+            payload['duration_s'] = round(duration_s, 3)
+        print(json.dumps(payload), flush=True)
+
     def _run_job_sync(self, job, now=None, record_day=None):
         now = now or datetime.now(IST)
         # record_day: the trade_date the run is recorded under. Only
@@ -945,6 +959,8 @@ class Supervisor:
         if not started:
             self._job_state_cache = None
             return
+        self._log_job(job['name'], 'start')
+        _job_t0 = time.monotonic()
         result = None
         try:
             result = rj.run_job(self.store, self.namespace, job['name'],
@@ -1013,6 +1029,8 @@ class Supervisor:
             # in-window. A job exception never kills the scheduler
             # or the worker.
             status, error = 'error', type(ex).__name__
+        self._log_job(job['name'], 'finish', status=status,
+                      duration_s=time.monotonic() - _job_t0)
         try:
             rfs.record_job_finish(
                 self.store, self.namespace, job['name'], day,
@@ -1719,7 +1737,18 @@ class Supervisor:
             # (a 02:49 token is dead from 06:30 the same date).
             if mgr.last_success_date() == rfa.fyers_token_day(now):
                 return
-            mgr.refresh(kind='scheduled')
+            self._log_job('fyers_token_refresh', 'start')
+            _t0 = time.monotonic()
+            try:
+                mgr.refresh(kind='scheduled')
+            except Exception:
+                self._log_job('fyers_token_refresh', 'finish',
+                              status='error',
+                              duration_s=time.monotonic() - _t0)
+                raise
+            self._log_job('fyers_token_refresh', 'finish',
+                          status='ok',
+                          duration_s=time.monotonic() - _t0)
         except Exception:
             pass
 
