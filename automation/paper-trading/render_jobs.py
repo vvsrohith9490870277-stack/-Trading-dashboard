@@ -29,6 +29,33 @@ def _now_iso():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')
 
 
+def mark_job_interrupted(store, namespace, job, session_day,
+                         error_code='supervisor_shutdown'):
+    """Record a still-running job as interrupted (B06).
+
+    Only a 'running' row is changed, so a job that finished cleanly
+    during the shutdown grace wait is never overwritten. The stored
+    'starts' list is preserved for the crash-loop breaker. Returns
+    True when a row was updated."""
+    row = _job_row(store, namespace, job, session_day)
+    if row is None or row.get('status') != 'running':
+        return False
+    try:
+        prior = json.loads(row.get('result_json') or '{}')
+    except Exception:
+        prior = {}
+    starts = [s for s in (prior.get('starts') or [])
+              if isinstance(s, (int, float))]
+    store.execute(
+        'UPDATE paper_job_runs SET status=?, finished_at=?, exit_code=?,'
+        ' result_json=? WHERE namespace=? AND job=? AND session_day=?'
+        " AND status='running'",
+        ('error', _now_iso(), 1,
+         json.dumps({'error': error_code, 'starts': starts}),
+         namespace, job, session_day))
+    return True
+
+
 def job_max_starts():
     try:
         return max(1, int(os.environ.get('RENDER_JOB_MAX_STARTS', '3')))

@@ -529,6 +529,7 @@ class Supervisor:
         self.store_write_blocked = None
         self._migrate_retry_at = 0.0
         self._job_thread = None
+        self._current_job = None
         # One-shot boot actions (Tasks 1-2) run once per supervisor
         # boot, on the first tick where the lease is held.
         self._boot_actions_done = False
@@ -944,6 +945,7 @@ class Supervisor:
         if not started:
             self._job_state_cache = None
             return
+        self._current_job = (job['name'], day)
         result = None
         try:
             result = rj.run_job(self.store, self.namespace, job['name'],
@@ -1027,6 +1029,8 @@ class Supervisor:
         # 60 s; force the store refresh on the next tick (<=60 s)
         # instead of waiting out the 300 s health interval.
         self._health_force_refresh = True
+        if getattr(self, '_current_job', None) == (job['name'], day):
+            self._current_job = None
 
     def _refresh_health_store(self, force=False):
         """Refresh the cached /health store fields (Task 3), at most
@@ -1630,6 +1634,7 @@ class Supervisor:
                     'job': job_name, 'day': day}
 
         def _run():
+            self._current_job = (job['name'], day)
             try:
                 try:
                     rj.run_job(self.store, self.namespace, job['name'],
@@ -1644,6 +1649,8 @@ class Supervisor:
                 except Exception:
                     pass
             finally:
+                if getattr(self, '_current_job', None) == (job['name'], day):
+                    self._current_job = None
                 try:
                     mt.JOB_LOCK.release()
                 except Exception:
@@ -2036,6 +2043,35 @@ class Supervisor:
 
     def shutdown(self):
         self.stopping = True
+        # B06: a job thread is a daemon, so process exit used to leave
+        # its rows 'running' forever (db_sync 1 Jan). Give it a short
+        # config-bounded grace to finish cleanly, then record the
+        # interruption in both job tables before releasing the lease.
+        thread = getattr(self, '_job_thread', None)
+        if thread is not None and thread.is_alive():
+            try:
+                wait_s = float((getattr(self, 'config', None) or {}).get(
+                    'job_shutdown_wait_seconds', 5))
+            except (TypeError, ValueError):
+                wait_s = 5.0
+            thread.join(timeout=max(0.0, wait_s))
+        current = getattr(self, '_current_job', None)
+        if current is not None and thread is not None and thread.is_alive():
+            job_name, day = current
+            try:
+                rfs.record_job_finish(
+                    self.store, self.namespace, job_name, day,
+                    'error', 'supervisor_shutdown')
+            except Exception:
+                pass
+            try:
+                rj.mark_job_interrupted(
+                    self.store, self.namespace, job_name, day)
+            except Exception:
+                pass
+            print('job interrupted by supervisor shutdown: %s %s'
+                  % (job_name, day), flush=True)
+            self._current_job = None
         if self.worker is not None:
             self.worker.stop()
             self.worker = None

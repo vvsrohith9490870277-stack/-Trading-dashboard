@@ -281,5 +281,7 @@
   "sessiond_audit_export_due": "20:00",
   "outage_lookback_sessions": 10,
   "outage_min_monitor_coverage": 0.8,
-  "worker_coverage_credit_seconds": 90
+  "worker_coverage_credit_seconds": 90,
+  "job_shutdown_wait_seconds": 5,
+  "job_shutdown_wait_note": "B06: on SIGTERM/SIGINT the supervisor waits this long for a running scheduled job to finish cleanly, then records it error/supervisor_shutdown in both job tables instead of leaving it running forever."
 }
