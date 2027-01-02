@@ -835,9 +835,15 @@ def consume_checkpoint(db, namespace, batch_limit=500, recorded_at=None, trading
     """Consume new paper_events and paper_decisions after the stored checkpoint (read-only on trading tables)."""
     reader = trading_db if trading_db is not None else db
     cp = get_checkpoint(db, namespace)
+    # B27 read burn: tuple comparison seeks
+    # paper_events_ns_recorded_idx (namespace,recorded_at,event_id)
+    # straight to the checkpoint. The old
+    # (recorded_at>? OR (recorded_at=? AND event_id>?)) form only
+    # seeks namespace=? and walks every event of the namespace
+    # (~400K) in index order, filtering, on every cycle.
     events = reader.query(
-        'SELECT * FROM paper_events WHERE namespace=? AND (recorded_at>? OR (recorded_at=? AND event_id>?)) ORDER BY recorded_at,event_id LIMIT ?',
-        (namespace, cp['last_recorded_at'], cp['last_recorded_at'], cp['last_event_id'], int(batch_limit)),
+        'SELECT * FROM paper_events WHERE namespace=? AND (recorded_at,event_id)>(?,?) ORDER BY recorded_at,event_id LIMIT ?',
+        (namespace, cp['last_recorded_at'], cp['last_event_id'], int(batch_limit)),
     )
     try:
         decisions = reader.query(
