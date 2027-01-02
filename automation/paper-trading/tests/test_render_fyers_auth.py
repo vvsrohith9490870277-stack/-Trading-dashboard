@@ -16,6 +16,9 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from optional_deps import requires
 
 import fyers_auth as fa
 import render_fyers_auth as rfa
@@ -228,6 +231,7 @@ class RefreshTokenGrantTests(unittest.TestCase):
 
 
 class ManagerRefreshTests(unittest.TestCase):
+    @requires('pyotp')
     def test_totp_login_success(self):
         mgr, sess, clock, sleep = make_manager()
         token = mgr.refresh()
@@ -272,6 +276,7 @@ class ManagerRefreshTests(unittest.TestCase):
         self.assertEqual(sess.calls[0]['json']['refresh_token'],
                          'RT-STORED')
 
+    @requires('pyotp')
     def test_refresh_token_failure_falls_back_to_totp(self):
         mgr, sess, clock, sleep = make_manager(
             env_extra={'FYERS_REFRESH_TOKEN': 'RT-BAD'},
@@ -323,6 +328,7 @@ class ManagerRefreshTests(unittest.TestCase):
         self.assertEqual(sess.calls, [])
         self.assertFalse(mgr.status()['valid'])
 
+    @requires('pyotp')
     def test_cached_token_valid_today_no_second_login(self):
         mgr, sess, clock, sleep = make_manager()
         self.assertEqual(mgr.refresh(), 'AT-NEW')
@@ -331,6 +337,7 @@ class ManagerRefreshTests(unittest.TestCase):
         self.assertEqual(mgr.refresh(), 'AT-NEW')
         self.assertEqual(len(sess.calls), calls_after_first)
 
+    @requires('pyotp')
     def test_token_not_valid_next_day(self):
         mgr, sess, clock, sleep = make_manager()
         self.assertEqual(mgr.refresh(), 'AT-NEW')
@@ -351,6 +358,7 @@ class V3FallbackTests(unittest.TestCase):
     issues a request_key on v2 for this client, so the login must try
     v3 before failing, exactly as the box script does."""
 
+    @requires('pyotp')
     def test_v2_no_key_falls_back_to_v3(self):
         mgr, sess, clock, sleep = make_manager(
             session=FakeFyersSession(fail_v2_otp=True))
@@ -371,6 +379,7 @@ class V3FallbackTests(unittest.TestCase):
         self.assertEqual(sess.calls[1]['json'], expect)
         self.assertIsNone(mgr.status()['last_error_detail'])
 
+    @requires('pyotp')
     def test_v2_non_json_falls_back_to_v3(self):
         mgr, sess, clock, sleep = make_manager(
             session=FakeFyersSession(fail_v2_non_json=True))
@@ -447,6 +456,7 @@ class V3FallbackTests(unittest.TestCase):
         self.assertNotIn('JBSWY3DPEHPK3PXP', detail['message'])
         self.assertIn('<redacted>', detail['message'])
 
+    @requires('pyotp')
     def test_last_error_detail_cleared_on_success(self):
         sess = FakeFyersSession(fail_both_otp=True)
         mgr, sess, clock, sleep = make_manager(session=sess)
@@ -465,6 +475,7 @@ class V3FallbackTests(unittest.TestCase):
 
 
 class CircuitAndBoundsTests(unittest.TestCase):
+    @requires('pyotp')
     def test_auth_error_opens_circuit_blocks_30min(self):
         mgr, sess, clock, sleep = make_manager(
             session=FakeFyersSession(fail_step='verify_pin_v2'))
@@ -522,6 +533,7 @@ class CircuitAndBoundsTests(unittest.TestCase):
         self.assertIsNone(mgr.refresh(kind='scheduled'))
         self.assertEqual(len(sess.calls), 4)
 
+    @requires('pyotp')
     def test_totp_window_wait(self):
         clock = FakeClock(datetime(2026, 11, 23, 8, 0, 0, tzinfo=IST))
         # Put the clock where under 5 s remain in the TOTP window.
@@ -557,6 +569,7 @@ class RedactionAndHealthTests(unittest.TestCase):
         self.assertNotIn('JBSWY3DPEHPK3PXP',
                          mgr2.status()['last_error_code'])
 
+    @requires('pyotp')
     def test_health_never_contains_token(self):
         mgr, sess, clock, sleep = make_manager(
             session=FakeFyersSession(access_token='AT-FAKE-XYZ'))
@@ -589,6 +602,7 @@ class RedactionAndHealthTests(unittest.TestCase):
             'last_error_detail': None,
             'circuit_open': None, 'attempts_today': 0})
 
+    @requires('pyotp')
     def test_next_refresh_ist(self):
         mgr, sess, clock, sleep = make_manager()
         # Before 08:30 with no success today: next is 08:30 today.
@@ -599,6 +613,7 @@ class RedactionAndHealthTests(unittest.TestCase):
         self.assertEqual(mgr.status()['next_refresh_ist'],
                          '2026-11-24T08:30:00+05:30')
 
+    @requires('pyotp')
     def test_no_order_endpoint_called(self):
         # Full TOTP login plus a refresh-token login: assert on the
         # fake's URL list that no broker endpoint was ever called.
@@ -652,6 +667,7 @@ class EngineOnDemandTests(unittest.TestCase):
             self.assertEqual(refreshed['n'], 1)
             self.assertEqual(calls['n'], 2)
 
+    @requires('cryptography')
     def test_quotes_401_tries_refresh_grant_when_otp_circuit_open(self):
         # A 401 on quotes must try the refresh-token grant even while
         # the OTP-429 cooldown is open, and must never fall through
@@ -697,6 +713,7 @@ class EngineOnDemandTests(unittest.TestCase):
             totp.assert_not_called()
             self.assertFalse(e._circuit_open())
 
+    @requires('cryptography')
     def test_quotes_401_without_refresh_token_still_raises_when_circuit_open(self):
         import engine as e
         import token_store as ts
@@ -780,6 +797,7 @@ class SupervisorWiringTests(unittest.TestCase):
         finally:
             store.close()
 
+    @requires('pyotp')
     def test_boot_refresh_calls_manager(self):
         store = make_store()
         try:
@@ -794,6 +812,7 @@ class SupervisorWiringTests(unittest.TestCase):
         finally:
             store.close()
 
+    @requires('pyotp')
     def test_0830_tick_triggers_refresh(self):
         import render_schedule as rsch
         store = make_store()
@@ -832,6 +851,7 @@ class SupervisorWiringTests(unittest.TestCase):
         finally:
             store.close()
 
+    @requires('pyotp')
     def test_tick_no_refresh_when_already_done_today(self):
         import render_schedule as rsch
         store = make_store()
@@ -904,6 +924,7 @@ class TokenPersistTests(unittest.TestCase):
     """A successful manager login must persist the token so the next
     Render process can reuse a same-day store token without TOTP."""
 
+    @requires('pyotp', 'cryptography')
     def test_successful_totp_login_writes_access_and_refresh(self):
         import token_store as ts
         store = make_store()
@@ -935,6 +956,7 @@ class TokenPersistTests(unittest.TestCase):
         # The grant does not return a new refresh token: keep the old one.
         self.assertEqual(mem.puts[0]['refresh_token'], 'RT-OLD')
 
+    @requires('pyotp', 'cryptography')
     def test_fresh_process_uses_same_day_store_token_without_totp(self):
         import token_store as ts
         store = make_store()
@@ -952,6 +974,7 @@ class TokenPersistTests(unittest.TestCase):
         self.assertTrue(mgr2.status()['valid'])
         self.assertEqual(sess2.calls, [])
 
+    @requires('pyotp')
     def test_previous_day_store_token_is_ignored(self):
         yesterday = datetime(2026, 11, 22, 8, 0, tzinfo=IST).isoformat()
         mem = MemoryTokenStore({

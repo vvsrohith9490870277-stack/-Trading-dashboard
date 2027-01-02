@@ -432,6 +432,70 @@ class HarnessAndGuardTests(unittest.TestCase):
         self.assertEqual(env, {'PATH': '/usr/bin', 'HOME': '/h', 'TZ': 'Asia/Kolkata'})
         self.assertEqual(guard.credential_like_keys(env), [])
 
+    def test_scrubbed_env_prepends_pythonpath_without_dropping_deps(self):
+        # B20: installed deps may be reachable only via the parent's
+        # PYTHONPATH (e.g. a venv site-packages entry). Prepending the
+        # code dir for a child must keep those entries -- and must
+        # still drop every credential-like key.
+        import os
+        src = {'PATH': '/usr/bin', 'HOME': '/h',
+               'PYTHONPATH': os.pathsep.join(['/deps/site-packages', '/code']),
+               'GH_TOKEN': 'x', 'TURSO_AUTH_TOKEN': 'z'}
+        env = guard.scrubbed_env(src, pythonpath_prepend=['/code', '/lib'])
+        self.assertEqual(env['PYTHONPATH'].split(os.pathsep),
+                         ['/code', '/lib', '/deps/site-packages'])
+        self.assertEqual(guard.credential_like_keys(env), [])
+        self.assertNotIn('GH_TOKEN', env)
+        self.assertNotIn('TURSO_AUTH_TOKEN', env)
+        # No parent PYTHONPATH: prepend alone still works.
+        env = guard.scrubbed_env({'PATH': '/usr/bin'},
+                                 pythonpath_prepend=['/code'])
+        self.assertEqual(env['PYTHONPATH'], '/code')
+
+    def test_adaptive_ci_child_env_keeps_deps_and_scrubs_credentials(self):
+        # B20 regression: run_local_truncation_suite used to overwrite
+        # PYTHONPATH with only the code dir, so the child could not
+        # import pandas when deps came via the parent's PYTHONPATH.
+        import os
+        captured = {}
+
+        class FakeDone:
+            returncode = 0
+            stderr = ''
+
+        def fake_run(argv, **kw):
+            captured.update(kw)
+            return FakeDone()
+
+        with tempfile.TemporaryDirectory() as deps:
+            # A stand-in installed dependency only on PYTHONPATH.
+            Path(deps, 'b20_fake_dep.py').write_text('VALUE = 42\n')
+            parent = {'PATH': os.environ.get('PATH', '/usr/bin'),
+                      'HOME': os.environ.get('HOME', '/h'),
+                      'PYTHONPATH': deps,
+                      'GH_TOKEN': 'must-not-leak',
+                      'FYERS_ACCESS_TOKEN': 'must-not-leak'}
+            with mock.patch.dict(os.environ, parent, clear=True):
+                with mock.patch.object(adaptive_ci.subprocess, 'run',
+                                       side_effect=fake_run):
+                    out = adaptive_ci.run_local_truncation_suite()
+            self.assertTrue(out['passed'])
+            env = captured['env']
+            self.assertEqual(env['PYTHONPATH'].split(os.pathsep),
+                             [str(ROOT), deps])
+            self.assertEqual(guard.credential_like_keys(env), [])
+            # The child really imports the PYTHONPATH-only dep, and
+            # really cannot see the credential.
+            child = subprocess.run(
+                [sys.executable, '-c',
+                 'import b20_fake_dep, os; '
+                 'print(b20_fake_dep.VALUE, '
+                 '"GH_TOKEN" in os.environ, '
+                 '"FYERS_ACCESS_TOKEN" in os.environ)'],
+                env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertEqual(child.stdout.strip(), '42 False False')
+
     def test_frozen_files_checked_against_freeze_lock(self):
         self.assertTrue(guard.assert_frozen_files())
         with tempfile.TemporaryDirectory() as d:

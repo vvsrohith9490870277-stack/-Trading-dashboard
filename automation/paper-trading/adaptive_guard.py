@@ -88,10 +88,26 @@ def assert_runnable(now=None, root=None, heavy=True):
     return True
 
 
-def scrubbed_env(source=None):
-    """Minimal child environment: allowlisted keys only, nothing credential-like, TZ pinned to Asia/Kolkata."""
+def scrubbed_env(source=None, pythonpath_prepend=()):
+    """Minimal child environment: allowlisted keys only, nothing credential-like, TZ pinned to Asia/Kolkata.
+
+    `pythonpath_prepend` entries go first on the child's PYTHONPATH,
+    ahead of -- never instead of -- the parent's PYTHONPATH entries:
+    installed dependencies (pandas etc.) may be reachable only via
+    the parent's PYTHONPATH (e.g. a venv site-packages entry), and
+    overwriting it with just the code dir broke child imports (B20).
+    Credential scrubbing is unchanged: PYTHONPATH is an allowlisted
+    key and every credential-like key is still dropped.
+    """
     src = os.environ if source is None else source
     env = {k: src[k] for k in ENV_ALLOWLIST if k in src and not any(m in k.upper() for m in CREDENTIAL_MARKERS)}
+    entries = []
+    for entry in list(pythonpath_prepend) + (env.get('PYTHONPATH') or '').split(os.pathsep):
+        entry = str(entry)
+        if entry and entry not in entries:
+            entries.append(entry)
+    if entries:
+        env['PYTHONPATH'] = os.pathsep.join(entries)
     env['TZ'] = 'Asia/Kolkata'
     return env
 

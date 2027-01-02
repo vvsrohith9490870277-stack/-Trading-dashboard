@@ -180,20 +180,33 @@ class _NoNetworkApi:
 def _run_bootstrap(db, namespace, bar):
     """Run the real `bootstrap` code path for `namespace` at `bar`.
 
-    Patches `engine.completed_day` (and `engine.NS`) in this process
-    only to return the bar; no engine code changes, no --sync, no
-    Fyers or network call (the api object above raises on any use).
-    The patch is restored even when bootstrap raises.
+    Patches `engine.completed_day`, `engine.now` and `engine.NS` in
+    this process only, so the bootstrap is evaluated as of the bar;
+    no engine code changes, no --sync, no Fyers or network call (the
+    api object above raises on any use). The patches are restored
+    even when bootstrap raises.
+
+    Pinning `now` (not just `completed_day`) is load-bearing (B21):
+    scan reads now() for the D12 expected-excluded check, so a
+    caller process with a leaked/frozen clock (the test suite
+    leaves engine.now at 2026-11-09) bootstrapped HINDWAREAP/
+    RAYMOND watermarks that a real-clock trial-init -- after their
+    2026-12-11 D12 effective date -- never writes, and the
+    watermark comparison failed order-dependently. As-of-bar is
+    also the honest semantics for a baseline at `bar`: both the
+    paper_v2 baseline and the trial bootstrap see the same date.
     """
     import engine as e
     target = date.fromisoformat(bar)
-    old_ns, old_completed = e.NS, e.completed_day
+    old_ns, old_completed, old_now = e.NS, e.completed_day, e.now
     try:
         e.NS = namespace
         e.completed_day = lambda t: target
+        e.now = lambda: datetime(target.year, target.month, target.day,
+                                 16, 0, tzinfo=e.IST)
         return e.scan(db, _NoNetworkApi(), do_sync=False, bootstrap=True)
     finally:
-        e.NS, e.completed_day = old_ns, old_completed
+        e.NS, e.completed_day, e.now = old_ns, old_completed, old_now
 
 
 def init_trial(store, db, namespace, bar, live_ns='paper_v2',

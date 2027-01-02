@@ -105,6 +105,10 @@ class HealthFieldsTests(unittest.TestCase):
         'schedule',
         # In-app self-keepalive (public /health pings).
         'self_keepalive',
+        # ASM/GSM surveillance shadow-test result (29 Dec 2026):
+        # render_health.build_snapshot always emits it (null until
+        # the supervisor's shadow test runs), live and trial alike.
+        'surveillance_test',
         # kept from the original snapshot:
         'status', 'active_runner', 'lease', 'jobs', 'uptime_seconds',
         'memory_mb',
