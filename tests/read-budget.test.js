@@ -8,7 +8,7 @@ import {readFileSync,mkdtempSync,rmSync} from 'node:fs';import {tmpdir} from 'no
 import {createClient} from '@libsql/client';import {afterEach,describe,it,expect} from 'vitest';
 import {readDashboard,parseOptions,ROW_COUNT_CAP} from '../server/data.mjs';
 import {createHandler,VIEW_TTL_MS,ttlForView} from '../api/dashboard.js';
-import {LEDGER_COUNT_CAP,DASHBOARD_DAILY_SUMMARY_DDL,SUMMARY_BACKED_VIEWS,readDailySummary,readSummaryOrLive} from '../server/ledger-read.mjs';
+import {LEDGER_COUNT_CAP,EVENTS_DEFAULT_WINDOW_DAYS,DASHBOARD_DAILY_SUMMARY_DDL,SUMMARY_BACKED_VIEWS,readDailySummary,readSummaryOrLive} from '../server/ledger-read.mjs';
 
 const clients=[];afterEach(()=>clients.splice(0).forEach(({db,dir})=>{db.close();rmSync(dir,{recursive:true,force:true});}));
 async function fixture(){
@@ -119,6 +119,41 @@ describe('WP-52.5 ledger capped counts',()=>{
   expect(out.total).toBe(LEDGER_COUNT_CAP);
   expect(out.totalCapped).toBe(true);
   expect(out.rows).toHaveLength(25);
+ });
+ it('B27 events default is a 7-day session_day seek; today is session_day = today; shape unchanged',async()=>{
+  expect(EVENTS_DEFAULT_WINDOW_DAYS).toBe(7);
+  const db=await seeded(); // e1 on session 2026-11-13; capture now = 2026-11-14 IST
+  const ev=(id,session,source)=>db.execute({sql:"INSERT INTO paper_events(namespace,event_id,run_id,session_day,source_at,recorded_at,event_type,severity,outcome,strategy,symbol,data_json) VALUES('paper_v2',?,'r1',?,?,?,'risk_hit','WARN','recorded',1,'ABB-EQ','{}')",args:[id,session,source,source]});
+  await ev('edge-in','2026-11-08','2026-11-08T10:00:00Z');   // today-6: inside the 7-day window
+  await ev('edge-out','2026-11-07','2026-11-07T10:00:00Z');  // today-7: outside
+  await ev('old','2026-10-01','2026-10-01T10:00:00Z');
+  await ev('future','2026-11-15','2026-11-15T10:00:00Z');
+  await ev('today','2026-11-14','2026-11-13T20:00:00Z');     // session today, source last UTC evening
+  const def=await capture(db,{view:'events'});
+  expect(def.out.total).toBe(3); // 11-08, 11-13, 11-14 only
+  expect(def.out.rows.map(r=>r.source_at)).toEqual(['2026-11-13T20:00:00Z','2026-11-13T10:00:00Z','2026-11-08T10:00:00Z']);
+  expect(Object.keys(def.out).sort()).toEqual(['available','book','isArchive','limit','market','namespace','page','readAt','rows','total','totalCapped','view']);
+  const evSql=def.seen.filter(x=>/paper_events/.test(x.sql));
+  expect(evSql).toHaveLength(2); // capped count + page, both bounded
+  for(const q of evSql){
+   expect(q.sql).toContain('session_day>=? AND session_day<=?');
+   expect(q.sql).not.toContain('date(source_at');
+   expect(q.args).toContain('2026-11-08');
+   expect(q.args).toContain('2026-11-14');
+   const lines=await plan(db,q);
+   expect(lines.some(l=>l.includes('SEARCH paper_events USING INDEX paper_events_session')),q.sql+'\n'+lines.join('\n')).toBe(true);
+   expect(lines.filter(l=>/^SCAN paper_events\b/.test(l)),lines.join('\n')).toEqual([]);
+  }
+  const today=await capture(db,{view:'events',scope:'today'});
+  expect(today.out.total).toBe(1);
+  expect(today.out.rows[0].source_at).toBe('2026-11-13T20:00:00Z');
+  for(const q of today.seen.filter(x=>/paper_events/.test(x.sql))){
+   expect(q.sql).toContain('session_day=?');
+   expect(q.sql).not.toContain('date(source_at');
+   const lines=await plan(db,q);
+   expect(lines.some(l=>l.includes('SEARCH paper_events USING INDEX paper_events_session')),lines.join('\n')).toBe(true);
+   expect(lines.filter(l=>/^SCAN paper_events\b/.test(l))).toEqual([]);
+  }
  });
 });
 

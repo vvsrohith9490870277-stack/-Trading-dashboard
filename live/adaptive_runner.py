@@ -80,18 +80,54 @@ def _has_namespace_column(sql):
     return False
 
 
+# B27 read burn: append-only audit/history/log tables are excluded
+# from protected_counts. Counting protected rows in them scans every
+# protected row (paper_events ~340K, paper_quote_audit ~255K,
+# paper_qualifier_states ~150K, plus decisions/prefilter/runs) on
+# each of the two calls per adaptive EOD -- over 1.6M rows/day for a
+# guard whose purpose is detecting the adaptive step writing the
+# protected BOOK. A namespace bug in the adaptive daily step lands
+# in the mutable book/state tables (signals, positions, fills,
+# watermarks, meta, pnl/eod, top picks, pause state, ...), which are
+# all still counted. Any namespace table not listed here -- including
+# a future table nobody has classified yet -- is counted
+# (fail-closed), so a new table joins the guard until it is
+# explicitly classified append-only.
+APPEND_ONLY_TABLES = frozenset({
+    'paper_runs', 'paper_quote_audit', 'paper_data_audit',
+    'paper_scan_batches', 'paper_qualifier_states',
+    'paper_prefilter_states', 'paper_entry_gate_proofs',
+    'paper_entry_input_proofs', 'paper_history_gap_checks',
+    'paper_events', 'paper_decisions', 'paper_sector_cap_skips',
+    'daily_prefilter_universe', 'support_findings',
+    'adaptive_daily_returns', 'adaptive_gate_evaluations',
+    'adaptive_calibration_runs', 'adaptive_decision_logs',
+    'paper_outages', 'paper_manual_trigger_audit',
+    'paper_upper_circuit_blocks', 'paper_entry_cohorts',
+    'paper_shadow_costs', 'paper_dp_debits', 'paper_fill_costs',
+    'paper_cash_credits', 'paper_equity_closes',
+    'paper_closed_trades', 'paper_pause_overrides',
+    'paper_state_scales', 'paper_manual_reviews',
+    'paper_job_runs', 'render_job_runs',
+})
+
+
 def protected_counts(ro):
-    """Protected-namespace row counts (WP-52.4 read waste): ONE
-    GROUP BY per namespace table, restricted to the protected
-    namespaces -- no whole-table totals and no counts at all for
-    tables without a namespace column. Every protected namespace is
-    present for every namespace table (0 when it has no rows), so
-    the guard still trips when a protected row appears from zero.
-    Statements: 1 discovery + 1 per namespace table."""
+    """Protected-namespace row counts (WP-52.4 read waste, B27
+    mutable-only): ONE GROUP BY per counted namespace table,
+    restricted to the protected namespaces -- no whole-table totals,
+    no counts for tables without a namespace column, and no counts
+    for the append-only audit/history tables in APPEND_ONLY_TABLES
+    (counting them scans 100K+ protected rows per call). Every
+    protected namespace is present for every counted table (0 when it
+    has no rows), so the guard still trips when a protected row
+    appears from zero in a mutable book/state table.
+    Statements: 1 discovery + 1 per counted namespace table."""
     tables = ro.query("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
     protected = list(CFG['protected_namespaces'])
     namespace_tables = [t['name'] for t in tables
-                        if _has_namespace_column(t['sql'])]
+                        if _has_namespace_column(t['sql'])
+                        and t['name'] not in APPEND_ONLY_TABLES]
     counts = {f'{name}|{ns}': 0
               for name in namespace_tables for ns in protected}
     if not namespace_tables or not protected:
