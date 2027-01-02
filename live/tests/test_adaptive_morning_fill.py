@@ -83,16 +83,34 @@ class MorningFillTests(unittest.TestCase):
         self.assertEqual(row['exit_date'], '2026-12-24')
         self.assertGreater(row['net_pnl_paise'], 0)
 
-    def test_replay_only_never_fills(self):
+    def test_201_208_fill_like_101_109(self):
+        # VVS 2027-01-01: all 17 live paper from Mon 2027-01-04,
+        # Rs15,000/sleeve, 1 slot each.
+        policy = mf.load_policy()
+        self.assertEqual(policy['eligible_strategies'],
+                         list(range(101, 110)) + list(range(201, 209)))
+        self.assertEqual(policy['replay_only_strategies'], [])
+        for sid in range(201, 209):
+            db = DB()
+            out = mf.run_morning_fill(
+                db, [{'strategy': sid, 'symbol': 'AAA-EQ',
+                      'side': 'BUY'}],
+                Q, '2026-12-23', env={'ADAPTIVE_PAPER_LIVE': '1'})
+            self.assertEqual(out['filled'], 1, sid)
+            row = db.query('SELECT qty FROM adaptive_candidate_trades')[0]
+            self.assertEqual(row['qty'], 150)  # Rs15,000 / Rs100
+
+    def test_replay_only_policy_guard_still_fails_closed(self):
         db = DB()
+        policy = mf.load_policy()
+        policy['replay_only_strategies'] = [201]
         out = mf.run_morning_fill(
             db, [{'strategy': 201, 'symbol': 'AAA-EQ', 'side': 'BUY'}],
-            Q, '2026-12-23', env={'ADAPTIVE_PAPER_LIVE': '1'})
+            Q, '2026-12-23', env={'ADAPTIVE_PAPER_LIVE': '1'},
+            policy=policy)
         self.assertEqual(out['filled'], 0)
         self.assertEqual(out['skipped'][0]['reason'],
                          'replay_only_not_promoted')
-        self.assertEqual(db.query(
-            'SELECT * FROM adaptive_candidate_trades'), [])
     def test_per_stock_cap_boundary(self):
         db = DB()
         out = mf.run_morning_fill(

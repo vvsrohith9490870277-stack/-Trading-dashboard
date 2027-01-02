@@ -13,11 +13,11 @@ if (!BOOKS.includes(ACTIVE_BOOK)) throw new Error('ACTIVE_BOOK_NOT_IN_BOOKS');
 // WP-52.7a (contract C4): the Adaptive Engine is a third, VIRTUAL book.
 // It is not a stored paper namespace and never joins BOOKS (the paper
 // books above); its rows live only under namespace 'adaptive_v1' in the
-// adaptive_candidate_* tables. Strategy IDs are the registry: C101-C109
-// live in shadow, A1-A8 (201-208) are replay_only in W52 and are never
-// started by the runner (contract C5, Gate G2/G4 decides activation).
+// adaptive_candidate_* tables. Strategy IDs are the registry: all 17
+// (C101-C109 and A1-A8 201-208) live in shadow + simulated live paper
+// from Mon 2027-01-04 (VVS 2027-01-01).
 export const ADAPTIVE_BOOK = 'adaptive';
-export const ADAPTIVE_BOOK_LABEL = 'Adaptive Engine · 17 strategies (shadow + replay)';
+export const ADAPTIVE_BOOK_LABEL = 'Adaptive Engine · 17 strategies (live paper + shadow)';
 export const ADAPTIVE_NAMESPACE = 'adaptive_v1';
 // Simulated adaptive paper book (2026-12-23): morning fills write
 // adaptive_candidate_trades under this namespace with mode 'paper'
@@ -31,7 +31,7 @@ export const ADAPTIVE_STRATEGY_IDS = Object.freeze([
   201, 202, 203, 204, 205, 206, 207, 208,
 ]);
 export const ADAPTIVE_STRATEGY_STATUS = Object.freeze(Object.fromEntries(
-  ADAPTIVE_STRATEGY_IDS.map(id => [id, id < 200 ? 'live_shadow' : 'replay_only']),
+  ADAPTIVE_STRATEGY_IDS.map(id => [id, 'live_shadow']),
 ));
 // Registry-sized read bound for adaptive summaries (WP-52.7a): the old
 // LIMIT 9 assumed only C101-C109; cap at 32 so a registry row count can

@@ -110,8 +110,8 @@ class CandidateShadowTests(unittest.TestCase):
         tests_dir = str(HERE.parent / 'automation' / 'paper-trading' / 'tests')
         self.assertNotIn(tests_dir, _SYS_PATH_AFTER_IMPORT)
 
-    def test_shadow_runs_all_nine_offline(self):
-        self.assertEqual(set(self.out), {101, 102, 103, 104, 105, 106, 107, 108, 109})
+    def test_shadow_runs_all_17_offline(self):
+        self.assertEqual(set(self.out), set(range(101, 110)) | set(range(201, 209)))
         for s, r in self.out.items():
             self.assertEqual(r['status'], 'SHADOW_SIMULATED')
             self.assertEqual(r['mode'], 'shadow')
@@ -505,7 +505,7 @@ class TursoMirrorTests(unittest.TestCase):
                 out = cs.main(['--db', str(sidecar_path), '--session', days[-1],
                                '--market-sqlite', str(market_path), '--turso'],
                               turso_writer=mirror)
-            self.assertEqual(set(out), {101, 102, 103, 104, 105, 106, 107, 108, 109})
+            self.assertEqual(set(out), set(range(101, 110)) | set(range(201, 209)))
             for s, r in out.items():
                 self.assertEqual(r['status'], 'SHADOW_SIMULATED')
             printed = json.loads(buf.getvalue())
@@ -516,7 +516,7 @@ class TursoMirrorTests(unittest.TestCase):
             mirrored_daily = [a for stmts in mirror.batches for sql, a in stmts
                               if 'adaptive_candidate_daily' in sql and sql.strip().upper().startswith('INSERT')]
             self.assertGreater(len(mirrored_daily), 0)
-            self.assertEqual({a[1] for a in mirrored_daily}, {101, 102, 103, 104, 105, 106, 107, 108, 109})
+            self.assertEqual({a[1] for a in mirrored_daily}, set(range(101, 110)) | set(range(201, 209)))
             c = sqlite3.connect(str(sidecar_path))
             n = c.execute('SELECT COUNT(*) FROM adaptive_candidate_daily').fetchone()[0]
             c.close()

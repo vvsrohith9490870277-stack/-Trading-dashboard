@@ -11,11 +11,12 @@ export const NOT_AVAILABLE = 'not available';
 export const NOT_AVAILABLE_YET = 'not available yet';
 export const PROMOTION_NOT_EVALUATED = 'not yet evaluated on live data';
 export const MAIN_IDS = strategiesFor('paper_v2');
-// Registry-driven (J6): 101-109 shadow + 201-208 replay-only = 17.
+// Registry-driven (J6): all 17 (101-109 + 201-208) live shadow + live
+// paper from Mon 2027-01-04 (VVS 2027-01-01).
 // Never a hard-coded LIMIT 9; a loaded catalogue can extend this set.
 export const CANDIDATE_IDS = strategiesFor(ADAPTIVE_BOOK);
-export const SHADOW_IDS = CANDIDATE_IDS.filter(id => id < 200);
-export const REPLAY_ONLY_IDS = CANDIDATE_IDS.filter(id => id >= 200);
+export const SHADOW_IDS = CANDIDATE_IDS;
+export const REPLAY_ONLY_IDS = [];
 // Evidence kinds are always shown one at a time and never summed:
 // live paper (simulated adaptive paper book fills, adaptive_paper_v1),
 // live-shadow (forward, observed) vs replay (historical simulation).
@@ -52,7 +53,7 @@ export function candidateRows(catalogue, shadow) {
       name: meta?.name ?? `Candidate ${id}`,
       source: meta?.source ?? null, tier: meta?.tier ?? null,
       warmStartDays: meta?.warm_start_days ?? null,
-      status: meta?.status ?? (id >= 200 ? 'replay_only' : 'shadow'),
+      status: meta?.status ?? 'shadow',
       live: row,
       tradeDate: row?.trade_date ?? null,
       equityPaise: row?.equity_paise ?? null,
@@ -62,7 +63,6 @@ export function candidateRows(catalogue, shadow) {
       meanReturn: null, avgHoldDays: null,
       sampleLabel: row ? (closed >= MIN_TRADES_FOR_SAMPLE ? 'sufficient' : 'insufficient_sample') : null,
       missingReason: row ? null
-        : id >= 200 ? 'replay-only — no live shadow row (N/A)'
         : state === 'live' ? 'no live shadow row for this candidate yet'
         : state === 'empty' ? 'live shadow tables are empty — not available yet'
         : 'live shadow read unavailable — not available yet',
@@ -98,7 +98,7 @@ export function evidenceRows(catalogue, payload, kind = 'live_shadow') {
       source: meta?.source ?? null, tier: meta?.tier ?? null,
       family: meta?.family ?? null, regimeFit: meta?.regime_fit ?? null,
       warmStartDays: meta?.warm_start_days ?? null,
-      status: meta?.status ?? (id >= 200 ? 'replay_only' : 'shadow'),
+      status: meta?.status ?? 'shadow',
       live: kind === 'live_shadow' || kind === 'live_paper' ? row : null,
       row,
       tradeDate: row ? (r.tradeDate ?? r.trade_date ?? null) : null,
@@ -110,9 +110,7 @@ export function evidenceRows(catalogue, payload, kind = 'live_shadow') {
       meanReturn: null, avgHoldDays: null,
       sampleLabel: row ? (closed >= MIN_TRADES_FOR_SAMPLE ? 'sufficient' : 'insufficient_sample') : null,
       missingReason: row ? null
-        : kind === 'live_paper' && id >= 200 ? 'replay-only — no live paper fill (promotion policy decision pending)'
         : kind === 'live_paper' ? 'no live paper fill for this strategy yet — N/A'
-        : kind === 'live_shadow' && id >= 200 ? 'replay-only — no live shadow evidence (N/A)'
         : !matches ? `${label} evidence not available — N/A`
         : `no ${label.toLowerCase()} activity for this strategy yet — N/A`,
     };
@@ -148,7 +146,7 @@ export function adaptiveHealth(shadow, catalogue) {
   const state = shadowState(shadow);
   if (state === 'unavailable') return {available: false, state, checks: [{label: 'Live shadow tables', value: NOT_AVAILABLE_YET, ok: false}]};
   const present = new Set((shadow.candidates ?? []).map(c => Number(c.strategy)));
-  const eligible = strategiesFor(ADAPTIVE_BOOK, catalogue).filter(id => id < 200);
+  const eligible = strategiesFor(ADAPTIVE_BOOK, catalogue);
   const missing = eligible.filter(id => !present.has(id));
   const insufficient = (shadow.candidates ?? [])
     .filter(c => Number(c.closed_trades ?? 0) < MIN_TRADES_FOR_SAMPLE)
@@ -163,7 +161,7 @@ export function adaptiveHealth(shadow, catalogue) {
       {label: 'Live shadow tables', value: state === 'live' ? 'rows present' : 'empty', ok: state === 'live'},
       {label: 'Latest live shadow date', value: shadow.latest_trade_date ?? NOT_AVAILABLE_YET, ok: Boolean(shadow.latest_trade_date)},
       {label: 'Forward shadow days observed', value: String(shadow.days_observed ?? 0), ok: Number(shadow.days_observed) > 0},
-      {label: 'Shadow candidates with a live shadow row', value: `${eligible.length - missing.length} of ${eligible.length} (A1-A8 are replay-only, N/A live)`, ok: missing.length === 0},
+      {label: 'Shadow candidates with a live shadow row', value: `${eligible.length - missing.length} of ${eligible.length}`, ok: missing.length === 0},
       {label: 'Shadow candidates with a sufficient sample', value: `${present.size - insufficient.length} of ${eligible.length}`, ok: present.size > 0 && insufficient.length === 0},
     ],
   };

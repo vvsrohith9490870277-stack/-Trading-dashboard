@@ -1,5 +1,7 @@
 """Candidate-strategy registry (B3 + WP-52.8): shadow challengers
-101-109 and replay-only A1-A8 (201-208, provisional until Gate G1).
+101-109 and A1-A8 (201-208). VVS approved 2027-01-01: all 17 run
+live shadow and live paper (simulated adaptive_paper_v1, Rs15,000 per
+sleeve, 1 slot each) from Mon 2027-01-04. No rule or parameter changed.
 
 Shadow / observation mode ONLY. Candidates never enter BASELINE_PARAMS,
 adaptive_policy.json tiers, strategy_rules.json, or the adaptive_daily.py
@@ -896,16 +898,16 @@ def _c109_exits(df):
 
 
 # ---------------------------------------------------------------------------
-# A1-A8 (201-208) — WP-52.8 replay-only pack, provisional until Gate G1
+# A1-A8 (201-208) — WP-52.8 pack; live from Mon 2027-01-04 (VVS 2027-01-01)
 # ---------------------------------------------------------------------------
 # Pre-registered BEFORE any replay run (2026-12-18, Junior Muse defaults;
 # SPRINT-W52-PLAN.md A-pack parameters were not available locally, Q1).
 # Eight distinct long-only daily-close swing families, chosen to differ
 # from the frozen seven and from C101-C109 and to match the J1 fitness
 # placeholders (201/204/205/206/207 bull, 202 pullback, 203 choppy,
-# 208 balanced). Status is replay_only: excluded from the live-shadow
-# default (live/candidate_shadow.default_strategies); they run only when
-# explicitly listed (--strategies 201,202) or in research replay.
+# 208 balanced). Status is shadow: included in the live-shadow
+# default (live/candidate_shadow.default_strategies) and in live
+# paper eligibility (live/adaptive_paper_policy.json).
 # Every A strategy carries a protective stop at entry close minus
 # stop_atr_mult x ATR(14) at entry, frozen for the trade, evaluated on
 # the daily close like C107. Signals use completed bars only.
@@ -1229,104 +1231,104 @@ CANDIDATE_STRATEGIES = {
         'id': 201, 'name': 'A1 Volume-confirmed 55-session breakout',
         'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
         'tier': 'trend', 'warm_start_days': 200,
-        'family': 'volume_breakout', 'status': 'replay_only',
+        'family': 'volume_breakout', 'status': 'shadow',
         'params': {'breakout_lookback': 55, 'exit_lookback': 20,
                    'sma_trend': 200, 'volume_mult': 1.5,
                    'atr_period': 14, 'stop_atr_mult': 2.0},
         'entries': _make_a_entries(201), 'exits': _make_a_entries(201),
         'initial_stop': {'type': 'protective_stop',
                          'definition': 'Exit at entry close - 2.0 x ATR(14) at entry, or below the prior 20-session low.'},
-        'notes': 'Replay-only. Close above the prior 55-session high, above SMA200, volume above 1.5x its 20-session average.',
+        'notes': 'Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). Close above the prior 55-session high, above SMA200, volume above 1.5x its 20-session average.',
     },
     202: {
         'id': 202, 'name': 'A2 Pullback cross above SMA20 in uptrend',
         'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
         'tier': 'fast_swing', 'warm_start_days': 200,
-        'family': 'pullback_reclaim', 'status': 'replay_only',
+        'family': 'pullback_reclaim', 'status': 'shadow',
         'params': {'sma_fast': 20, 'sma_mid': 50, 'sma_trend': 200,
                    'rsi_period': 14, 'rsi_entry_min': 40, 'rsi_entry_max': 65,
                    'rsi_exit': 70, 'atr_period': 14, 'stop_atr_mult': 1.5},
         'entries': _make_a_entries(202), 'exits': _make_a_entries(202),
         'initial_stop': {'type': 'protective_stop',
                          'definition': 'Exit at entry close - 1.5 x ATR(14) at entry, RSI14 above 70, or below SMA20.'},
-        'notes': 'Replay-only. Pullback reclaim: cross above SMA20 while above SMA50 above SMA200, RSI14 40-65.',
+        'notes': 'Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). Pullback reclaim: cross above SMA20 while above SMA50 above SMA200, RSI14 40-65.',
     },
     203: {
         'id': 203, 'name': 'A3 Williams %R oversold bounce in range',
         'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
         'tier': 'fast_swing', 'warm_start_days': 200,
-        'family': 'range_mean_reversion', 'status': 'replay_only',
+        'family': 'range_mean_reversion', 'status': 'shadow',
         'params': {'williams_period': 14, 'williams_entry': -80,
                    'sma200_band_pct': 0.05, 'sma_trend': 200,
                    'sma_exit': 20, 'atr_period': 14, 'stop_atr_mult': 1.5},
         'entries': _make_a_entries(203), 'exits': _make_a_entries(203),
         'initial_stop': {'type': 'protective_stop',
                          'definition': 'Exit at entry close - 1.5 x ATR(14) at entry, or at/above SMA20.'},
-        'notes': 'Replay-only. %R(14) crosses up through -80 while price is within 5% of SMA200.',
+        'notes': 'Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). %R(14) crosses up through -80 while price is within 5% of SMA200.',
     },
     204: {
         'id': 204, 'name': 'A4 63-session strength breakout',
         'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
         'tier': 'trend', 'warm_start_days': 200,
-        'family': 'strength_breakout', 'status': 'replay_only',
+        'family': 'strength_breakout', 'status': 'shadow',
         'params': {'lookback': 63, 'min_return_63': 0.15,
                    'sma_mid': 50, 'sma_trend': 200,
                    'atr_period': 14, 'stop_atr_mult': 2.5},
         'entries': _make_a_entries(204), 'exits': _make_a_entries(204),
         'initial_stop': {'type': 'protective_stop',
                          'definition': 'Exit at entry close - 2.5 x ATR(14) at entry, or below SMA50.'},
-        'notes': 'Replay-only. New 63-session high with at least +15% over 63 sessions, SMA50 above SMA200.',
+        'notes': 'Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). New 63-session high with at least +15% over 63 sessions, SMA50 above SMA200.',
     },
     205: {
         'id': 205, 'name': 'A5 NR7 contraction breakout',
         'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
         'tier': 'fast_swing', 'warm_start_days': 60,
-        'family': 'volatility_contraction_breakout', 'status': 'replay_only',
+        'family': 'volatility_contraction_breakout', 'status': 'shadow',
         'params': {'nr_lookback': 7, 'nr_recent_sessions': 3,
                    'breakout_lookback': 10, 'sma_trend': 50, 'sma_exit': 10,
                    'atr_period': 14, 'stop_atr_mult': 1.5},
         'entries': _make_a_entries(205), 'exits': _make_a_entries(205),
         'initial_stop': {'type': 'protective_stop',
                          'definition': 'Exit at entry close - 1.5 x ATR(14) at entry, or below SMA10.'},
-        'notes': 'Replay-only. Narrowest range in 7 sessions within the last 3, then close above the prior 10-session high above SMA50.',
+        'notes': 'Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). Narrowest range in 7 sessions within the last 3, then close above the prior 10-session high above SMA50.',
     },
     206: {
         'id': 206, 'name': 'A6 Defensive low-volatility trend',
         'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
         'tier': 'trend', 'warm_start_days': 200,
-        'family': 'low_volatility_trend', 'status': 'replay_only',
+        'family': 'low_volatility_trend', 'status': 'shadow',
         'params': {'sma_mid': 50, 'sma_trend': 200, 'vol_lookback': 20,
                    'vol_max_ann': 0.25, 'atr_period': 14,
                    'stop_atr_mult': 1.5},
         'entries': _make_a_entries(206), 'exits': _make_a_entries(206),
         'initial_stop': {'type': 'protective_stop',
                          'definition': 'Exit at entry close - 1.5 x ATR(14) at entry, or below SMA50.'},
-        'notes': 'Replay-only. Cross above SMA50, above SMA200, 20-session annualised volatility below 25%.',
+        'notes': 'Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). Cross above SMA50, above SMA200, 20-session annualised volatility below 25%.',
     },
     207: {
         'id': 207, 'name': 'A7 Gap-and-go momentum',
         'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
         'tier': 'fast_swing', 'warm_start_days': 60,
-        'family': 'gap_momentum', 'status': 'replay_only',
+        'family': 'gap_momentum', 'status': 'shadow',
         'params': {'gap_min': 0.02, 'volume_mult': 1.5, 'sma_trend': 50,
                    'sma_exit': 10, 'atr_period': 14, 'stop_atr_mult': 2.0},
         'entries': _make_a_entries(207), 'exits': _make_a_entries(207),
         'initial_stop': {'type': 'protective_stop',
                          'definition': 'Exit at entry close - 2.0 x ATR(14) at entry, or below SMA10.'},
-        'notes': 'Replay-only. Gap up at least 2%, close above open and SMA50, volume above 1.5x its 20-session average.',
+        'notes': 'Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). Gap up at least 2%, close above open and SMA50, volume above 1.5x its 20-session average.',
     },
     208: {
         'id': 208, 'name': 'A8 Balanced multi-factor score',
         'source': 'WP-52.8 A-pack pre-registered provisional (Gate G1)',
         'tier': 'trend', 'warm_start_days': 200,
-        'family': 'multi_factor_score', 'status': 'replay_only',
+        'family': 'multi_factor_score', 'status': 'shadow',
         'params': {'score_entry': 4, 'score_exit': 1, 'sma_fast': 20,
                    'sma_mid': 50, 'sma_trend': 200, 'rsi_period': 14,
                    'atr_period': 14, 'stop_atr_mult': 2.0},
         'entries': _make_a_entries(208), 'exits': _make_a_entries(208),
         'initial_stop': {'type': 'protective_stop',
                          'definition': 'Exit at entry close - 2.0 x ATR(14) at entry, or score at/below 1.'},
-        'notes': 'Replay-only. Score of trend, SMA alignment, RSI14 50-70, MACD histogram and volume; enter on transition to at least 4 of 5.',
+        'notes': 'Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). Score of trend, SMA alignment, RSI14 50-70, MACD histogram and volume; enter on transition to at least 4 of 5.',
     },
 }
 
@@ -1381,8 +1383,8 @@ def candidate_signals(strategy, df, universe=None, entry_dates=None, sector_map=
 
 def live_shadow_strategies():
     """Candidate ids in the live-shadow default: shadow status only.
-    Replay-only A1-A8 (201-208) are excluded; they run only when an
-    operator explicitly lists them."""
+    All 17 candidates (101-109, 201-208) are shadow status from
+    Mon 2027-01-04; a future replay_only entry would be excluded."""
     return sorted(s for s, c in CANDIDATE_STRATEGIES.items()
                   if c.get('status') != 'replay_only')
 

@@ -30,8 +30,8 @@ function SleeveBoard({live}) {
         <div className="ad-sleeve-row"><span>Equity</span><strong>{missing || equityPaise === null || equityPaise === undefined ? (adaptive ? 'N/A' : '—') : inr(paiseToInr(equityPaise), 0)}</strong></div>
         <div className="ad-sleeve-row"><span>Net P&amp;L</span><strong className={`ad-${tone(netPaise)}`}>{missing || netPaise === null || netPaise === undefined ? (adaptive ? 'N/A' : '—') : signedInr(paiseToInr(netPaise))}</strong></div>
         <div className="ad-sleeve-row"><span>Closed · win</span><strong>{missing ? 'N/A' : `${p?.closedTrades ?? 0} · ${pct(p?.winRate)}`}</strong></div>
-        {missing && <Tag tone="neutral">{id >= 200 ? 'replay only — no live paper fill' : 'No live paper fill yet'}</Tag>}
-        {adaptive && !missing && <Tag tone="neutral">{id >= 200 ? 'replay only' : 'live paper (simulated)'}</Tag>}
+        {missing && <Tag tone="neutral">No live paper fill yet</Tag>}
+        {adaptive && !missing && <Tag tone="neutral">live paper (simulated)</Tag>}
         {max > 0 && used > max && <Tag tone="bad">Over slot limit — no new buys</Tag>}
       </article>;
     })}</div>
@@ -62,7 +62,7 @@ function AdaptiveEvidence({live}) {
     {kind === 'live_paper' && (paperFills.length
       ? <ul className="ad-feed" aria-label="Adaptive paper fills">{paperFills.map((f, i) => <li key={`${f.strategy}-${f.symbol}-${i}`}>
           <Tag tone="good">PAPER BUY</Tag>
-          <div><span className="ad-sym">{ticker(f.symbol)}</span><small>{strategyCode(f.strategy)} · {strategyName(f.strategy)} · {f.qty} @ {inr(f.entry_price)} · entry {f.entry_at}</small></div>
+          <div><span className="ad-sym">{ticker(f.symbol)}</span><small>{strategyCode(f.strategy)} · {strategyName(f.strategy)} · {f.qty} @ {inr(f.entry_price)} · entry {f.entry_at}{f.mark_price !== null && f.mark_price !== undefined ? ` · daily close ${inr(f.mark_price)} on ${f.mark_date ?? '—'} (not a live price) · unrealized ${signedInr(f.unrealized_pnl)}` : ' · daily close unavailable'}</small></div>
         </li>)}</ul>
       : <p className="ad-muted" role="note">{payload?.emptyReason ?? 'No adaptive paper fills yet — the simulated paper book holds no open fills.'}</p>)}
     <SortTable caption="adaptive evidence by strategy" rows={rows} rowKey={r => r.id} pageSize={rows.length} columns={[

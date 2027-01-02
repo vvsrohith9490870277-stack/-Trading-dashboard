@@ -1,8 +1,8 @@
 // Book switch for the portal. The live book is paper_v2; top_picks is a
 // filtered view of paper_v2 (rank = 1 Top Pick trades, 1 stock per
 // strategy); paper_v1 is the read-only archive (9–18 Nov); adaptive is
-// the research book of 17 shadow/replay strategies (C101-C109 live
-// shadow + A1-A8 replay-only) — never orders, and the Paper V2 frozen
+// the adaptive book of 17 strategies (C101-C109 + A1-A8, live shadow
+// + simulated live paper from Mon 2027-01-04) — never real orders, and the Paper V2 frozen
 // strategies are not in it. The book comes only from the ?book= query
 // param; anything else (missing, unknown, demo) means the live book.
 export const ACTIVE_BOOK = 'paper_v2';
@@ -12,8 +12,8 @@ export const ADAPTIVE_BOOK = 'adaptive';
 export const BOOKS = [ACTIVE_BOOK, TOP_PICKS_BOOK, ARCHIVE_BOOK, ADAPTIVE_BOOK];
 export const ARCHIVE_LABEL = 'Archived book (paper_v1, 9–18 Nov)';
 export const TOP_PICKS_LABEL = 'Top Picks · 1/strategy (filtered paper_v2)';
-export const ADAPTIVE_LABEL = 'Adaptive Engine · 17 strategies (shadow + replay)';
-export const ADAPTIVE_BANNER = 'Research only: shadow/replay results, never orders; Paper V2 frozen strategies are not in this book.';
+export const ADAPTIVE_LABEL = 'Adaptive Engine · 17 strategies (live paper + shadow)';
+export const ADAPTIVE_BANNER = 'Simulated live paper + shadow, never real orders; Paper V2 frozen strategies are not in this book.';
 
 // Registry defaults. The adaptive set mirrors the J5 registry_summary
 // in public/data/adaptive-candidates.json; strategiesFor() below lets
@@ -40,7 +40,7 @@ function idsFromSource(source) {
 // any ids the loaded data (catalogue / overview / rows) actually
 // carries, filtered to the book's own id space. Paper books are
 // therefore always exactly the frozen seven; the adaptive book is
-// the 17 shadow+replay strategies and grows only if the registry does.
+// the 17 adaptive strategies and grows only if the registry does.
 export function strategiesFor(book, source) {
   const adaptive = book === ADAPTIVE_BOOK;
   const defaults = adaptive ? ADAPTIVE_STRATEGY_IDS : PAPER_STRATEGY_IDS;

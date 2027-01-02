@@ -34,10 +34,11 @@ import top_picks as tp  # noqa: E402
 NAMESPACE = 'adaptive_v1'
 LIMIT_INR = 15000
 TOP_N = 3
-# Contract C5 registry: 101-109 live shadow; A1-A8 (201-208) are
-# replay_only in W52 and the pack child is never started.
-REGISTRY = {**{sid: {'status': 'live_shadow'} for sid in range(101, 110)},
-            **{sid: {'status': 'replay_only'} for sid in range(201, 209)}}
+# Contract C5 registry: all 17 live shadow from Mon 2027-01-04
+# (VVS 2027-01-01): 101-109 in the main shadow child, A1-A8
+# (201-208) in the pack child (live/adaptive_runner.pack_step).
+REGISTRY = {sid: {'status': 'live_shadow'}
+            for sid in list(range(101, 110)) + list(range(201, 209))}
 DDL = ('CREATE TABLE IF NOT EXISTS adaptive_top_picks'
        '(namespace TEXT NOT NULL,bar_date TEXT NOT NULL,'
        'strategy INTEGER NOT NULL,rank INTEGER NOT NULL,symbol TEXT,'

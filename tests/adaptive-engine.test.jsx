@@ -12,6 +12,14 @@ import {
   mainHealth, mainRows, promotionLabel, recentTrend, trailing12,
 } from '../src/portal/adaptive';
 
+
+// Owner decision 1 Jan 2027: the Adaptive Engine screen opens on Live paper.
+// Tests of the live-shadow honesty rules switch to the Live shadow tab first.
+async function openLiveShadow() {
+  await screen.findByRole('tab', {name: /Live shadow/});
+  await act(async () => { fireEvent.click(screen.getByRole('tab', {name: /Live shadow/})); });
+}
+
 const emptyShadow = {available: true, latest_trade_date: null, days_observed: 0, candidates: []};
 const realCatalogue = JSON.parse(readFileSync(process.cwd() + '/public/data/adaptive-candidates.json', 'utf8'));
 
@@ -53,8 +61,10 @@ describe('adaptive logic', () => {
       expect(r.trades).toBeNull();
       expect(r.netPnlPaise).toBeNull();
       expect(r.live).toBeNull();
-      // C101-C109: not available yet; A1-A8: replay-only explicit N/A.
-      expect(r.missingReason).toMatch(r.id >= 200 ? /replay-only.*N\/A/ : /not available yet/);
+      // All 17 live from Mon 2027-01-04: empty shadow is explicit
+      // not-available-yet for every candidate, A1-A8 included.
+      expect(r.missingReason).toMatch(/not available yet/);
+      expect(r.status).toBe('shadow');
       expect(r.synthetic).toBeUndefined();
     }
     expect(rows.find(r => r.id === 107).name).toMatch(/protective stop/);
@@ -134,7 +144,7 @@ describe('adaptive logic', () => {
     const a = adaptiveHealth(emptyShadow);
     expect(a.state).toBe('empty');
     expect(a.daysObserved).toBe(0);
-    expect(a.missingCandidates).toEqual([101, 102, 103, 104, 105, 106, 107, 108, 109]);
+    expect(a.missingCandidates).toEqual([101, 102, 103, 104, 105, 106, 107, 108, 109, 201, 202, 203, 204, 205, 206, 207, 208]);
     expect(a.checks.find(c => c.label === 'Forward shadow days observed').ok).toBe(false);
     expect(adaptiveHealth(null).available).toBe(false);
     const history = JSON.parse(readFileSync(process.cwd() + '/public/data/historical.json', 'utf8'));
@@ -163,6 +173,7 @@ describe('adaptive engine screen', () => {
     window.history.replaceState(null, '', '/adaptive-engine');
     render(<Portal/>);
     await screen.findByText('Adaptive Engine', {selector: 'h1'});
+    await openLiveShadow();
     expect(screen.getByRole('link', {name: 'Adaptive Engine'})).toHaveAttribute('href', '/adaptive-engine');
     for (const name of ['Minervini Trend Template', 'Connors RSI(2)', 'Bollinger squeeze', 'Wilder ADX', '12-1 cross-sectional', 'Sector-adjusted 12-1']) {
       expect(screen.getAllByText(name, {exact: false}).length).toBeGreaterThanOrEqual(1);
@@ -209,6 +220,7 @@ describe('adaptive engine screen', () => {
   it('shows not available yet everywhere when live shadow is unavailable', async () => {
     mockNetwork({shadow: null});
     render(<AdaptiveEngine/>);
+    await openLiveShadow();
     await screen.findByText('Adaptive candidates', {selector: 'h2'});
     expect(screen.getAllByText(/not available yet/).length).toBeGreaterThan(2);
     expect(screen.getAllByText('N/A').length).toBeGreaterThan(10);
@@ -229,6 +241,7 @@ describe('live shadow honesty (JM-9/JM-30)', () => {
   it('test_adaptive_page_renders_seeded_live_rows', async () => {
     mockNetwork({shadow: seededShadow});
     render(<AdaptiveEngine/>);
+    await openLiveShadow();
     expect((await screen.findAllByText(/Live shadow rows as of 2026-12-16/)).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('₹1,234', {exact: false})).toBeInTheDocument();
     expect(screen.queryByText(/Synthetic fixture/)).toBeNull();
@@ -248,6 +261,7 @@ describe('live shadow honesty (JM-9/JM-30)', () => {
   it('test_adaptive_promotion_labelled_not_yet_evaluated_on_live_data', async () => {
     mockNetwork({shadow: {available: true, latest_trade_date: null, days_observed: 0, candidates: []}});
     render(<AdaptiveEngine/>);
+    await openLiveShadow();
     await screen.findByText('Adaptive candidates', {selector: 'h2'});
     expect(screen.getAllByText('not yet evaluated on live data').length).toBeGreaterThanOrEqual(1);
   });

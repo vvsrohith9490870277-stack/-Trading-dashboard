@@ -3,7 +3,11 @@
 Morning (09:15 IST): FINAL manual-buy picks. Evening (18:15 IST,
 evening_action_digest): tomorrow's pending picks, exits/GTT
 updates and missing manual-journal entries. Signals only: VVS
-buys/sells by hand, no orders.
+buys/sells by hand, no orders. Both digests also carry the adaptive
+paper book (all 17 sleeves, simulated, Rs15,000/1 slot each) like
+S1-S7, labelled simulated paper -- never a hand-buy instruction;
+stale adaptive picks (blocked adaptive_eod) are labelled STALE and
+not listed as fillable.
 
 Sending is OFF by default: a real send needs --send-digest or
 SIGNAL_DIGEST_SEND=1 in env (VVS flips it on Render); the schedule
@@ -36,6 +40,16 @@ NOT_FINAL_AFTER_IST = time(9, 15)
 ENV_LIMIT = 'TOP_PICK_REAL_MONEY_LIMIT_INR'
 ENV_SEND = 'SIGNAL_DIGEST_SEND'
 EXPECTED_STRATEGIES = tuple(range(1, 8))
+# Adaptive paper book (simulated adaptive_paper_v1): all 17 sleeves
+# live from Mon 2027-01-04 (VVS 2027-01-01), Rs15,000/sleeve, 1 slot
+# each. Shown in both digests like S1-S7, clearly labelled simulated
+# paper -- never a hand-buy instruction.
+ADAPTIVE_STRATEGIES = tuple(range(101, 110)) + tuple(range(201, 209))
+ADAPTIVE_NAMESPACE = 'adaptive_v1'
+ADAPTIVE_PAPER_NAMESPACE = 'adaptive_paper_v1'
+# Sentinel: adaptive section not loaded (old callers) vs loaded but
+# unavailable (None from load_adaptive_picks -> explicit line).
+_ADAPTIVE_NOT_LOADED = object()
 # Manual-execution rules: ONE shared config (manual_rules.json via
 # manual_rules.py), identical file on JM-2 for the Action Sheet.
 # Sleeve limit stays dynamic via ENV_LIMIT/top_pick_policy.json,
@@ -303,7 +317,128 @@ def _guard_problem(rows, now_ist):
     return None
 
 
-def build_digest(picks, now=None, env=None):
+
+def adaptive_label(strategy):
+    sid = int(strategy)
+    return 'C{}'.format(sid) if sid < 200 else 'A{}'.format(sid - 200)
+
+
+def load_adaptive_picks(query):
+    """Rank-1 adaptive_top_picks rows for the latest bar date, with
+    open-sleeve counts from the simulated paper book. Read-only,
+    bounded, fail-soft: None when the tables cannot be read (stale /
+    blocked adaptive_eod), [] when readable but empty."""
+    try:
+        rows = query(
+            'SELECT bar_date,strategy,symbol,ref_close,'
+            'shares_at_limit,fillable FROM adaptive_top_picks '
+            'WHERE namespace=? AND rank=1 AND bar_date=('
+            'SELECT MAX(bar_date) FROM adaptive_top_picks '
+            'WHERE namespace=? AND rank=1) ORDER BY strategy LIMIT 17',
+            (ADAPTIVE_NAMESPACE, ADAPTIVE_NAMESPACE)) or []
+    except Exception as exc:
+        print('signal_digest adaptive picks read failed: %s'
+              % type(exc).__name__, file=sys.stderr)
+        return None
+    picks = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            sid = int(row.get('strategy'))
+        except (TypeError, ValueError):
+            continue
+        if sid not in ADAPTIVE_STRATEGIES:
+            continue
+        pick = dict(row)
+        pick['strategy'] = sid
+        picks.append(pick)
+    try:
+        sleeve = {}
+        for r in query(
+                'SELECT strategy, COUNT(*) AS n FROM '
+                'adaptive_candidate_trades WHERE namespace=? '
+                "AND mode='paper' AND exit_date IS NULL "
+                'GROUP BY strategy LIMIT 17',
+                (ADAPTIVE_PAPER_NAMESPACE,)) or []:
+            if isinstance(r, dict) and 'n' in r:
+                sleeve[int(r['strategy'])] = int(r['n'])
+        for pick in picks:
+            pick['sleeve_open'] = sleeve.get(pick['strategy'], 0)
+    except Exception as exc:
+        print('signal_digest adaptive sleeve read failed: %s'
+              % type(exc).__name__, file=sys.stderr)
+    return picks
+
+
+def load_adaptive_positions(query):
+    """Open simulated adaptive paper positions (bounded, fail-soft:
+    None when unreadable)."""
+    try:
+        rows = query(
+            'SELECT strategy,symbol,qty,entry_price,entry_date FROM '
+            'adaptive_candidate_trades WHERE namespace=? '
+            "AND mode='paper' AND exit_date IS NULL "
+            'ORDER BY strategy,symbol LIMIT 20',
+            (ADAPTIVE_PAPER_NAMESPACE,)) or []
+    except Exception as exc:
+        print('signal_digest adaptive positions read failed: %s'
+              % type(exc).__name__, file=sys.stderr)
+        return None
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            sid = int(row.get('strategy'))
+        except (TypeError, ValueError):
+            continue
+        if sid in ADAPTIVE_STRATEGIES:
+            out.append(dict(row, strategy=sid))
+    return out
+
+
+def adaptive_picks_lines(adaptive_picks, expected_bar_day):
+    """All-17 adaptive section lines. Stale bar_date is labelled and
+    the picks are not listed as fillable (the 09:16 fill withholds
+    stale picks); missing strategies say no pick, never invented."""
+    head = ('Adaptive paper picks (simulated, \u20b915,000/sleeve, '
+            '1 slot each; not a hand-buy instruction)')
+    if adaptive_picks is None:
+        return [head + ': not available yet (adaptive picks '
+                'unreadable or adaptive_eod blocked).']
+    if not adaptive_picks:
+        return [head + ': none available yet.']
+    bar_day = _parse_day(adaptive_picks[0].get('bar_date'))
+    if expected_bar_day is not None and bar_day != expected_bar_day:
+        return [head + ': STALE (bar_date {}), do not fill from '
+                'these; wait for fresh adaptive picks.'.format(
+                    adaptive_picks[0].get('bar_date'))]
+    lines = [head + ' bar_date {}:'.format(
+        adaptive_picks[0].get('bar_date'))]
+    by_strategy = {p['strategy']: p for p in adaptive_picks}
+    for sid in ADAPTIVE_STRATEGIES:
+        pick = by_strategy.get(sid)
+        label = '{} ({})'.format(adaptive_label(sid), sid)
+        if not pick or not pick.get('symbol'):
+            lines.append('{}: no pick'.format(label))
+            continue
+        symbol = str(pick.get('symbol')).replace('-EQ', '')
+        shares = pick.get('shares_at_limit')
+        qty = ('{} shares within \u20b915,000'.format(shares)
+               if isinstance(shares, int) and shares >= 1
+               else 'not fillable within \u20b915,000')
+        sleeve = pick.get('sleeve_open')
+        sleeve_text = ('; sleeve open {}/1'.format(sleeve)
+                       if isinstance(sleeve, int) else '')
+        lines.append('{} {}: entry reference {}, {}{}'.format(
+            label, symbol, _money(pick.get('ref_close')), qty,
+            sleeve_text))
+    return lines
+
+
+def build_digest(picks, now=None, env=None,
+                 adaptive_picks=_ADAPTIVE_NOT_LOADED):
     """(kind, message) or (None, None) when nothing should be sent.
 
     kind 'final': complete, fresh, every strategy FINAL.
@@ -352,6 +487,9 @@ def build_digest(picks, now=None, env=None):
                 pick.get('strategy'), reason.replace('_', ' ')))
         else:
             lines.append(pick_line(pick, env=env))
+    if adaptive_picks is not _ADAPTIVE_NOT_LOADED:
+        lines.extend(adaptive_picks_lines(
+            adaptive_picks, expected_bar_date(now_ist.date())))
     return 'final', '\n'.join(lines)
 
 
@@ -392,8 +530,10 @@ class DigestSender:
         self._sender = sender
         self._sent = set()
 
-    def send(self, picks, now=None, env=None):
-        kind, message = build_digest(picks, now=now, env=env)
+    def send(self, picks, now=None, env=None,
+             adaptive_picks=_ADAPTIVE_NOT_LOADED):
+        kind, message = build_digest(
+            picks, now=now, env=env, adaptive_picks=adaptive_picks)
         if kind is None:
             return {'status': 'nothing_to_send', 'kind': None}
         day = _ist(now).date().isoformat()
@@ -497,7 +637,9 @@ def run_digest_job(query, namespace, now=None, send=None,
     (default off); explicit send=True/False overrides. A real send
     needs a sender (production: i22_sender)."""
     picks = load_picks(query, namespace)
-    kind, message = build_digest(picks, now=now, env=env)
+    kind, message = build_digest(
+        picks, now=now, env=env,
+        adaptive_picks=load_adaptive_picks(query))
     if kind is None:
         return {'status': 'nothing_to_send', 'kind': None,
                 'sent': False, 'message': None}
@@ -515,7 +657,9 @@ def run_digest_job(query, namespace, now=None, send=None,
 
 
 def build_evening_digest(picks, exits=None, journal=None, now=None,
-                         env=None):
+                         env=None,
+                         adaptive_picks=_ADAPTIVE_NOT_LOADED,
+                         adaptive_positions=_ADAPTIVE_NOT_LOADED):
     """18:15 evening action-sheet message (W53 JM-1).
 
     Tomorrow's pending picks (stale bar_date is labelled, never
@@ -566,6 +710,28 @@ def build_evening_digest(picks, exits=None, journal=None, now=None,
     else:
         lines.append('No open paper positions; check GTT stops on '
                      'manual holdings.')
+    if adaptive_picks is not _ADAPTIVE_NOT_LOADED:
+        lines.extend(adaptive_picks_lines(
+            adaptive_picks, now_ist.date()))
+    if adaptive_positions is not _ADAPTIVE_NOT_LOADED:
+        if adaptive_positions:
+            lines.append(
+                'Adaptive paper open positions (simulated, '
+                '{}/17 sleeves):'.format(len(adaptive_positions)))
+            for row in adaptive_positions:
+                lines.append(
+                    '- {} ({}) {} {} sh @ {} entry {}'.format(
+                        adaptive_label(row['strategy']),
+                        row['strategy'],
+                        str(row.get('symbol') or '').replace('-EQ', ''),
+                        row.get('qty'), _money(row.get('entry_price')),
+                        row.get('entry_date')))
+        elif adaptive_positions is None:
+            lines.append('Adaptive paper open positions '
+                         '(simulated): not available yet.')
+        else:
+            lines.append('Adaptive paper open positions '
+                         '(simulated): none.')
     journal = journal or {}
     if not journal.get('available'):
         lines.append('Manual journal: not available yet.')
@@ -621,7 +787,9 @@ def run_evening_digest_job(query, namespace, now=None, send=None,
     picks, exits, journal = load_evening_inputs(query, namespace,
                                                 now=now)
     kind, message = build_evening_digest(
-        picks, exits=exits, journal=journal, now=now, env=env)
+        picks, exits=exits, journal=journal, now=now, env=env,
+        adaptive_picks=load_adaptive_picks(query),
+        adaptive_positions=load_adaptive_positions(query))
     if send is None:
         send = digest_send_enabled(env)
     if not send:
