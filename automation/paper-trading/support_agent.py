@@ -427,42 +427,50 @@ def _finding_hashes(db, namespace, fid, seq, detector, correlation_id, first_eve
 
 def verify_findings_chain(db, namespace):
     """Verify hash-chain integrity and evidence_hash of support_findings rows."""
-    rows = db.query('SELECT * FROM support_findings WHERE namespace=? ORDER BY rowid', (namespace,))
     prev = GENESIS
     failures = []
-    for r in rows:
-        raw_det = json.loads(r.get('details_json') or '{}')
-        chain = raw_det.get('_chain', {})
-        user_det = {k: v for k, v in raw_det.items() if k != '_chain'}
-        clean_payload = json.dumps(user_det, sort_keys=True, separators=(',', ':'), default=str)
-        ev_hash = hashlib.sha256(clean_payload.encode('utf8')).hexdigest()
-        sev = str(chain.get('severity') or r['severity'])
-        st = str(chain.get('status') or r['status'])
-        actor = str(chain.get('actor') or 'support_agent')
-        body = {
-            'namespace': str(r['namespace']),
-            'finding_id': str(r['finding_id']),
-            'status_seq': int(r['status_seq']),
-            'detector': str(r['detector']),
-            'correlation_id': str(r['correlation_id']),
-            'first_event_at': str(r['first_event_at']),
-            'session_day': str(r['session_day']),
-            'severity': sev,
-            'status': st,
-            'observation_only': int(r['observation_only']),
-            'notified': int(r['notified']),
-            'evidence_hash': ev_hash,
-            'recorded_at': str(r['recorded_at']),
-            'actor': actor,
-        }
-        expected = hashlib.sha256((prev + '\n' + _stable_json(body)).encode('utf8')).hexdigest()
-        if chain.get('evidence_hash') != ev_hash or chain.get('prev_hash') != prev or chain.get('entry_hash') != expected:
-            failures.append({
-                'finding_id': r['finding_id'],
+    last_rowid = 0
+    while True:
+        rows = db.query(
+            'SELECT rowid AS _rb_rowid, * FROM support_findings '
+            'WHERE namespace=? AND rowid>? ORDER BY rowid LIMIT ?',
+            (namespace, last_rowid, SUPPORT_CHAIN_PAGE_ROWS))
+        if not rows:
+            break
+        last_rowid = max(int(r['_rb_rowid']) for r in rows)
+        for r in rows:
+            raw_det = json.loads(r.get('details_json') or '{}')
+            chain = raw_det.get('_chain', {})
+            user_det = {k: v for k, v in raw_det.items() if k != '_chain'}
+            clean_payload = json.dumps(user_det, sort_keys=True, separators=(',', ':'), default=str)
+            ev_hash = hashlib.sha256(clean_payload.encode('utf8')).hexdigest()
+            sev = str(chain.get('severity') or r['severity'])
+            st = str(chain.get('status') or r['status'])
+            actor = str(chain.get('actor') or 'support_agent')
+            body = {
+                'namespace': str(r['namespace']),
+                'finding_id': str(r['finding_id']),
                 'status_seq': int(r['status_seq']),
-                'reason': 'support_finding_hash_chain_mismatch',
-            })
-        prev = str(chain.get('entry_hash') or '')
+                'detector': str(r['detector']),
+                'correlation_id': str(r['correlation_id']),
+                'first_event_at': str(r['first_event_at']),
+                'session_day': str(r['session_day']),
+                'severity': sev,
+                'status': st,
+                'observation_only': int(r['observation_only']),
+                'notified': int(r['notified']),
+                'evidence_hash': ev_hash,
+                'recorded_at': str(r['recorded_at']),
+                'actor': actor,
+            }
+            expected = hashlib.sha256((prev + '\n' + _stable_json(body)).encode('utf8')).hexdigest()
+            if chain.get('evidence_hash') != ev_hash or chain.get('prev_hash') != prev or chain.get('entry_hash') != expected:
+                failures.append({
+                    'finding_id': r['finding_id'],
+                    'status_seq': int(r['status_seq']),
+                    'reason': 'support_finding_hash_chain_mismatch',
+                })
+            prev = str(chain.get('entry_hash') or '')
     return failures
 
 
@@ -922,6 +930,38 @@ def verify_decision_chain(decisions, prev):
     return failures, prev
 
 
+# Rows per page when verifying a whole hash chain. The support child
+# runs under a per-job RSS cap (render_app.job_rss_cap_mb, default
+# 350 MB); loading every paper_decisions/support_findings row of the
+# namespace in one query grows without bound as the book ages and
+# memory-capped the 16:45 support job (child_exit_-9, 2027-01-01).
+# Chain verification only needs the previous entry hash, so it pages
+# by seq/rowid cursor and holds one page at a time.
+SUPPORT_CHAIN_PAGE_ROWS = 500
+
+
+def paged_decision_chain_failures(reader, namespace, after_seq=0,
+                                  prev=GENESIS,
+                                  page_rows=SUPPORT_CHAIN_PAGE_ROWS):
+    """verify_decision_chain over all rows after after_seq, paged.
+
+    Returns (failures, last_seq, prev): same failures as verifying
+    every row in one list, peak rows held = page_rows."""
+    if page_rows is None or int(page_rows) <= 0:
+        raise ValueError('support_chain_page_rows_invalid')
+    failures, seq = [], int(after_seq)
+    while True:
+        rows = reader.query(
+            'SELECT * FROM paper_decisions WHERE namespace=? AND seq>? '
+            'ORDER BY seq LIMIT ?', (namespace, seq, int(page_rows)))
+        if not rows:
+            return failures, seq, prev
+        fails, prev = verify_decision_chain(rows, prev)
+        failures.extend(fails)
+        seq = max(int(r['seq']) for r in rows)
+        if len(rows) < int(page_rows):
+            return failures, seq, prev
+
 class DetectorReadCache:
     """Incremental trading-table reads for run_v3_production_detectors
     (Turso read budget, 30 Nov 2026).
@@ -984,12 +1024,11 @@ class DetectorReadCache:
         if state is None or state['day'] != session_day:
             state = {'day': session_day, 'seq': 0, 'prev': GENESIS, 'failures': []}
             self._chains[namespace] = state
-        rows = reader.query('SELECT * FROM paper_decisions WHERE namespace=? AND seq>? ORDER BY seq', (namespace, state['seq']))
-        if rows:
-            fails, prev = verify_decision_chain(rows, state['prev'])
-            state['failures'].extend(fails)
-            state['prev'] = prev
-            state['seq'] = max(int(r['seq']) for r in rows)
+        fails, seq, prev = paged_decision_chain_failures(
+            reader, namespace, after_seq=state['seq'], prev=state['prev'])
+        state['failures'].extend(fails)
+        state['prev'] = prev
+        state['seq'] = seq
         return list(state['failures'])
 
     @staticmethod
@@ -1033,10 +1072,12 @@ def run_detectors(db, namespace, session_day, observation_only=True, stale_thres
     expected_cells = counts['expected_strategy_cells']
 
     events = reader.query('SELECT * FROM paper_events WHERE namespace=? AND session_day=? ORDER BY recorded_at,event_id', (namespace, session_day))
-    all_decisions = reader.query('SELECT * FROM paper_decisions WHERE namespace=? ORDER BY seq', (namespace,))
+    # Day decisions by recorded_at range (superset, filtered below);
+    # the whole-history chain check pages instead of loading all rows.
+    decision_rows = DetectorReadCache.day_decisions(reader, namespace, session_day)
     # IST session_day matching without all-days fallback
     day_decisions = [
-        d for d in all_decisions
+        d for d in decision_rows
         if (d.get('source_at') and ist_session_day(d['source_at']) == session_day)
         or (d.get('recorded_at') and ist_session_day(d['recorded_at']) == session_day)
     ]
@@ -1148,7 +1189,7 @@ def run_detectors(db, namespace, session_day, observation_only=True, stale_thres
             })
 
     # 5. reconstruction_failure
-    for fail in verify_decision_reconstruction(all_decisions):
+    for fail in paged_decision_chain_failures(reader, namespace)[0]:
         cid = str(fail.get('correlation_id') or f"seq:{fail['seq']}")
         first_at = str(fail.get('source_at') or f'{session_day}T00:00:00+05:30')
         record('reconstruction_failure', cid, first_at, 'CRITICAL', fail)
@@ -1349,9 +1390,9 @@ def run_v3_production_detectors(db, namespace, session_day, now_at=None, trading
         chain_failures = read_cache.chain_failures(reader, namespace, session_day)
         decision_rows = read_cache.day_decisions(reader, namespace, session_day)
     else:
-        all_decisions = reader.query('SELECT * FROM paper_decisions WHERE namespace=? ORDER BY seq', (namespace,))
-        chain_failures = None
-        decision_rows = all_decisions
+        all_decisions = None
+        chain_failures = paged_decision_chain_failures(reader, namespace)[0]
+        decision_rows = DetectorReadCache.day_decisions(reader, namespace, session_day)
     day_decisions = [
         d for d in decision_rows
         if ((d.get('source_at') and ist_session_day(d['source_at']) == session_day)
