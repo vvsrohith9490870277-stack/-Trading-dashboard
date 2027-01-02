@@ -155,7 +155,8 @@ def replay_shadow(ledger, config=None, conn=None, gate_by_date=None,
                 skip('total_open_risk_cap_300')
                 continue
             open_risk = qty * (float(entry) - float(stop))
-        pnl = round(qty * (float(exit_price) - float(entry)), 2)
+        pnl = round(qty * (float(exit_price) - float(entry))
+                    - float(row.get('charges_rs') or 0), 2)
         planned_loss = round(open_risk, 2)
         gap_loss = pnl < -planned_loss
         cumulative = round(cumulative + pnl, 2)

@@ -82,7 +82,9 @@ class SqliteStore:
         # Same rule as TursoHttpStore; no limits are enforced.
         self.reads = 0
 
-    def execute(self, sql, args=()):
+    def execute(self, sql, args=(), timeout=None):
+        # timeout accepted for contract parity with TursoHttpStore
+        # (B27 DDL ceiling); local SQLite has no HTTP deadline.
         with self._lock:
             if sql.strip().upper().startswith(('SELECT', 'WITH')):
                 self.reads += 1
@@ -209,7 +211,7 @@ class TursoHttpStore:
                 continue
             self.rows_read = (self.rows_read or 0) + max(0, n)
 
-    def _pipeline(self, reqs, read_only=False):
+    def _pipeline(self, reqs, read_only=False, timeout=None):
         body = {'requests': reqs}
         headers = {'Authorization': 'Bearer ' + self.token,
                    'Content-Type': 'application/json'}
@@ -224,8 +226,10 @@ class TursoHttpStore:
                 # (SELECT/WITH), the same test its retry policy uses.
                 if read_only:
                     self.reads += 1
-                r = self.session.post(self.base + '/v2/pipeline', headers=headers,
-                                      json=body, timeout=self.timeout)
+                r = self.session.post(
+                    self.base + '/v2/pipeline', headers=headers,
+                    json=body,
+                    timeout=self.timeout if timeout is None else timeout)
             except Exception:
                 # Retries only for idempotent reads; a write is never re-sent.
                 if read_only and attempts < 2:
@@ -259,12 +263,15 @@ class TursoHttpStore:
         return [dict(zip(cols, [_hrana_val(c) for c in row]))
                 for row in res.get('rows') or []]
 
-    def execute(self, sql, args=()):
+    def execute(self, sql, args=(), timeout=None):
+        # Per-call timeout override (B27): CREATE INDEX on a big table
+        # needs a longer ceiling than the 10 s default, or it can
+        # never finish building and every hot read keeps scanning.
         read_only = sql.strip().upper().startswith(('SELECT', 'WITH'))
         results = self._pipeline([
             {'type': 'execute', 'stmt': {'sql': sql, 'args': [_hrana_arg(a) for a in args]}},
             {'type': 'close'},
-        ], read_only=read_only)
+        ], read_only=read_only, timeout=timeout)
         return self._rows(results[0]) if results else []
 
     def execute_many(self, statements):

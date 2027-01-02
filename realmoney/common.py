@@ -12,7 +12,7 @@ DB1 or any other database.
 import json
 import re
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -73,6 +73,85 @@ def parse_dt_ist(value):
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=IST)
     return dt.astimezone(IST)
+
+
+def parse_dt_utc_naive(value):
+    """Aware IST datetime where naive values are UTC.
+
+    Job-run tables (paper_job_runs / render_job_runs) store naive
+    UTC timestamps (render_jobs.py, render_full_schedule._parse_ts);
+    offset-aware values convert normally. Use ONLY for those tables.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value.strip().replace(
+                'Z', '+00:00'))
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(IST)
+
+
+APP_CONFIG_PATH = (REPO / 'automation' / 'paper-trading'
+                   / 'config.json')
+
+
+def load_calendar(config=None):
+    """Trading calendar dict: injected config['calendar'] for
+    fixtures, else the app's config.json (read-only)."""
+    if config and isinstance(config.get('calendar'), dict):
+        return config['calendar']
+    try:
+        return json.loads(APP_CONFIG_PATH.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+
+
+def is_trading_day(day, calendar):
+    """Mirror render_full_schedule.is_trading_day_config."""
+    if calendar is None or day is None:
+        return None
+    key = day.isoformat()
+    if not (calendar.get('calendar_valid_from', '') <= key
+            <= calendar.get('calendar_valid_through', '')):
+        return None
+    if key in (calendar.get('special_sessions') or {}):
+        return True
+    if day.weekday() >= 5 or key in (calendar.get('holidays') or []):
+        return False
+    return True
+
+
+def prev_trading_session(day, calendar):
+    """Previous trading session, or None if calendar cannot say."""
+    d = day
+    for _ in range(30):
+        d -= timedelta(days=1)
+        verdict = is_trading_day(d, calendar)
+        if verdict is None:
+            return None
+        if verdict:
+            return d
+    return None
+
+
+def next_trading_session(day, calendar):
+    d = day
+    for _ in range(30):
+        d += timedelta(days=1)
+        verdict = is_trading_day(d, calendar)
+        if verdict is None:
+            return None
+        if verdict:
+            return d
+    return None
 
 
 def base_symbol(symbol):
