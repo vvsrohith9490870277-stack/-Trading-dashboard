@@ -249,12 +249,14 @@ def _surveillance_check(conn, session, cutoff, inputs, prior=None,
                 sources = payload.get('sources') or {}
                 required = ('asm', 'gsm', 'series')
                 recorded = parse_dt_ist(payload.get('recorded_at'))
-                live_ok = (
-                    not payload.get('dry_run')
-                    and recorded is not None and recorded <= cutoff
-                    and all(str(sources.get(k, '')).lower() == 'ok'
-                            for k in required)) if sources else bool(
-                    payload.get('ready') or payload.get('live_ok'))
+                base_ok = (not payload.get('dry_run')
+                           and recorded is not None
+                           and recorded <= cutoff)
+                live_ok = base_ok and (
+                    all(str(sources.get(k, '')).lower() == 'ok'
+                        for k in required) if sources else bool(
+                        payload.get('ready')
+                        or payload.get('live_ok')))
             else:
                 captured = parse_dt_ist(payload.get('captured_at'))
                 snapshot = bool(

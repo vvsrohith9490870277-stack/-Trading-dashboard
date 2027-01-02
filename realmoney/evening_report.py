@@ -119,7 +119,10 @@ def build_shadow_ledger(conn, config=None):
     with no recorded stop are excluded and listed UNVERIFIED;
     never invent a stop. Charges+slippage at the rescaled ticket
     via go_no_go.round_trip_costs."""
-    from .go_no_go import round_trip_costs
+    try:
+        from .go_no_go import round_trip_costs
+    except ImportError:  # script mode (Render launcher)
+        from realmoney.go_no_go import round_trip_costs
     cfg = load_config(overrides=config)
     namespace = cfg.get('namespace') or 'paper_v2'
     ticket = float(cfg.get('capital_base_rs') or 12500)
@@ -161,16 +164,26 @@ def build_shadow_ledger(conn, config=None):
                               % row.get('trade_id'))
             continue
         buy = buys[-1]
+        # Match the recorded stop to THIS entry: strategy, symbol
+        # and entry_at as datetimes. Another position's stop, or
+        # an ambiguous match, is UNVERIFIED, never guessed.
+        try:
+            from .common import parse_dt_ist as _pdt
+        except ImportError:
+            from realmoney.common import parse_dt_ist as _pdt
+        entry_dt = _pdt(buy.get('filled_at'))
         stop_rows = [r for r in (stops or [])
                      if r.get('strategy') == sell.get('strategy')
                      and r.get('symbol') == sell.get('symbol')
-                     and r.get('stop_level')]
-        if serr or not stop_rows:
+                     and r.get('stop_level')
+                     and entry_dt is not None
+                     and _pdt(r.get('entry_at')) == entry_dt]
+        if serr or len(stop_rows) != 1:
             unverified.append('shadow_stop_unverified:%s:%s'
                               % (sell.get('symbol'),
                                  row.get('trade_id')))
             continue
-        stop = float(stop_rows[-1]['stop_level'])
+        stop = float(stop_rows[0]['stop_level'])
         entry, exit_ = float(buy['price']), float(sell['price'])
         qty = ticket / entry if entry > 0 else 0
         charges = round_trip_costs(

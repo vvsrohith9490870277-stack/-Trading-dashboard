@@ -99,7 +99,11 @@ def replay_shadow(ledger, config=None, conn=None, gate_by_date=None,
         # N1 gate for the entry session.
         gate = gate_by_date.get(entry_day.isoformat())
         if gate is None and conn is not None:
-            from .no_trade_gate import evaluate_no_trade_gate
+            try:
+                from .no_trade_gate import evaluate_no_trade_gate
+            except ImportError:
+                from realmoney.no_trade_gate import \
+                    evaluate_no_trade_gate
             gate = evaluate_no_trade_gate(conn, entry_day)
         if gate and gate.get('decision') == 'NO_TRADE':
             skip('no_trade_day:' + ','.join(gate.get('reasons') or []))
@@ -109,7 +113,11 @@ def replay_shadow(ledger, config=None, conn=None, gate_by_date=None,
             '%s|%s' % (symbol, entry_day.isoformat())) or \
             risk_by_symbol_date.get(symbol)
         if risk is None and conn is not None:
-            from .exit_risk_filter import evaluate_exit_risk
+            try:
+                from .exit_risk_filter import evaluate_exit_risk
+            except ImportError:
+                from realmoney.exit_risk_filter import \
+                    evaluate_exit_risk
             risk = evaluate_exit_risk(conn, symbol, entry_day)
         if risk and risk.get('decision') == 'REJECT':
             skip('exit_risk_reject:' + ','.join(
