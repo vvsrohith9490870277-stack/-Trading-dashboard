@@ -150,6 +150,80 @@ class EnsureIndexesTests(unittest.TestCase):
         self.assertTrue(all(v == 'missing_table'
                             for v in out['skipped'].values()))
 
+    def test_total_budget_caps_boot_stall_and_skips_rest(self):
+        # B27 rework (blocking): ensure runs in migrate() before the
+        # HTTP server binds; 15 indexes x 2 x 60 s = 1800 s worst
+        # case. A store that always times out (fake clock advanced by
+        # each statement timeout, i.e. fake sleep) must return within
+        # ENSURE_TOTAL_BUDGET_SECONDS with the rest skipped
+        # budget_exhausted, and migrate/boot continues (no raise).
+        self.assertEqual(rbi.ENSURE_TOTAL_BUDGET_SECONDS, 120)
+        now = [0.0]
+        calls = []
+
+        class Slow:
+            def execute(self, sql, args=(), timeout=None):
+                calls.append(timeout)
+                now[0] += timeout  # statement burns its whole ceiling
+                raise TimeoutError('ddl timed out')
+
+        with redirect_stderr(io.StringIO()):
+            out = rbi.ensure_read_indexes(Slow(), clock=lambda: now[0])
+        self.assertLessEqual(now[0], rbi.ENSURE_TOTAL_BUDGET_SECONDS)
+        self.assertEqual(calls, [60, 60])  # one index, one retry, done
+        self.assertEqual(out['created_or_present'], [])
+        names = [n for n, _ in rbi.READ_BUDGET_INDEXES]
+        self.assertEqual(out['skipped'][names[0]], 'TimeoutError')
+        for name in names[1:]:
+            self.assertEqual(out['skipped'][name], 'budget_exhausted')
+        self.assertEqual(rbi.last_ensure_result()['skipped'],
+                         out['skipped'])
+
+    def test_statement_timeout_clamped_to_budget_remaining(self):
+        now = [0.0]
+        calls = []
+
+        class Slow:
+            def execute(self, sql, args=(), timeout=None):
+                calls.append(timeout)
+                now[0] += timeout
+                raise TimeoutError('ddl timed out')
+
+        with redirect_stderr(io.StringIO()):
+            rbi.ensure_read_indexes(Slow(), budget=90,
+                                    clock=lambda: now[0])
+        # min(60, remaining): 60 then only 30 left for the retry.
+        self.assertEqual(calls, [60, 30])
+        self.assertEqual(now[0], 90)
+
+    def test_fast_sql_error_is_never_retried(self):
+        calls = []
+
+        class Fast:
+            def execute(self, sql, args=(), timeout=None):
+                calls.append(sql)
+                raise RuntimeError('turso_error:syntax error')
+
+        with redirect_stderr(io.StringIO()):
+            out = rbi.ensure_read_indexes(Fast())
+        self.assertEqual(len(calls), len(rbi.READ_BUDGET_INDEXES))
+        self.assertTrue(all(v == 'RuntimeError'
+                            for v in out['skipped'].values()))
+
+    def test_connection_error_is_retried_once(self):
+        calls = []
+
+        class FlakyConn:
+            def execute(self, sql, args=(), timeout=None):
+                calls.append(sql)
+                if len(calls) == 1:
+                    raise ConnectionError('reset')
+                return []
+
+        out = rbi.ensure_read_indexes(FlakyConn())
+        self.assertEqual(out['skipped'], {})
+        self.assertEqual(len(calls), len(rbi.READ_BUDGET_INDEXES) + 1)
+
     def test_ensure_is_idempotent_on_real_sqlite(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:

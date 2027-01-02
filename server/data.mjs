@@ -40,7 +40,10 @@ export function parseOptions(query={}){
  const strategy=query.strategy===undefined||query.strategy===''?null:rawBookEarly===ADAPTIVE_BOOK
   ?(ADAPTIVE_STRATEGY_IDS.includes(Number(query.strategy))&&Number.isInteger(Number(query.strategy))?Number(query.strategy):(()=>{throw new Error('BAD_REQUEST');})())
   :integer(query.strategy,1,7);
- const scope=query.scope??'all';if(!['all','today'].includes(scope))throw new Error('BAD_REQUEST');
+ // B27 rework: alerts (events) default to the last 30 calendar days
+ // ('recent'); scope=all stays unbounded on explicit demand, and
+ // 'recent' is valid for the events view only.
+ const scope=query.scope??(view==='events'?'recent':'all');if(!['all','today','recent'].includes(scope)||scope==='recent'&&view!=='events')throw new Error('BAD_REQUEST');
  const symbol=query.symbol;if(view==='history'||view==='qualifiers'&&symbol!==undefined){if(typeof symbol!=='string'||!/^\b[A-Z0-9&_.-]{1,80}$/.test(symbol)||view==='history'&&strategy!==null)throw new Error('BAD_REQUEST');}else if(symbol!==undefined)throw new Error('BAD_REQUEST');
  // History batch only (fix/dashboard-read-burn): one request carries every
  // open position's sparkline history instead of one request per card. The

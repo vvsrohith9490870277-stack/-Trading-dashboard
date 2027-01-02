@@ -93,6 +93,13 @@ def _has_namespace_column(sql):
 # a future table nobody has classified yet -- is counted
 # (fail-closed), so a new table joins the guard until it is
 # explicitly classified append-only.
+# B27 rework: the money-ledger tables (paper_closed_trades,
+# paper_fill_costs, paper_cash_credits, paper_equity_closes,
+# paper_dp_debits) are NOT excluded -- a stray adaptive write there
+# moves real paper money and the guard must trip. Counting them is
+# cheap: every one's PRIMARY KEY starts with namespace, so
+# COUNT(*) WHERE namespace IN (...) GROUP BY namespace is a PK-prefix
+# seek over fill-scale rows, not a table scan (pinned by EQP test).
 APPEND_ONLY_TABLES = frozenset({
     'paper_runs', 'paper_quote_audit', 'paper_data_audit',
     'paper_scan_batches', 'paper_qualifier_states',
@@ -104,9 +111,7 @@ APPEND_ONLY_TABLES = frozenset({
     'adaptive_calibration_runs', 'adaptive_decision_logs',
     'paper_outages', 'paper_manual_trigger_audit',
     'paper_upper_circuit_blocks', 'paper_entry_cohorts',
-    'paper_shadow_costs', 'paper_dp_debits', 'paper_fill_costs',
-    'paper_cash_credits', 'paper_equity_closes',
-    'paper_closed_trades', 'paper_pause_overrides',
+    'paper_shadow_costs', 'paper_pause_overrides',
     'paper_state_scales', 'paper_manual_reviews',
     'paper_job_runs', 'render_job_runs',
 })

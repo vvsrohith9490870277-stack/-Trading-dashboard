@@ -23,7 +23,14 @@ created, so exit-plan walked ~150K qualifier rows in reverse per
 dashboard call. Fixes here:
 
 - DDL runs with a 60 s timeout (DDL_TIMEOUT_SECONDS) and one bounded
-  retry, instead of the store's 10 s default.
+  retry, instead of the store's 10 s default. ensure runs inside
+  render_app.main() migrate(), before the HTTP server starts, so the
+  whole ensure is capped by ENSURE_TOTAL_BUDGET_SECONDS (120 s,
+  monotonic): 15 indexes x 2 attempts x 60 s could otherwise stall
+  boot (and /health) for up to 1800 s. When the budget is spent the
+  remaining indexes are skipped with reason 'budget_exhausted' and
+  boot continues degraded; they are retried on the next boot. Only
+  timeout/connection failures are retried, never a fast SQL error.
 - A skipped index is logged by name + error class only (never the
   error message, which could echo a connection string) and kept in
   last_ensure_result() for /health (indexes_ok / indexes_skipped),
@@ -41,6 +48,7 @@ ensure on every boot is idempotent and cheap once built.
 """
 import inspect
 import sys
+import time
 
 # Ceiling for one CREATE INDEX statement. Building the daily_ohlcv
 # index scans ~430K rows on Turso; the store's 10 s default timeout
@@ -50,6 +58,12 @@ DDL_TIMEOUT_SECONDS = 60
 # timeout/transport failure. A missing table is deterministic and is
 # never retried.
 DDL_ATTEMPTS = 2
+# Total wall-clock budget for one ensure_read_indexes() call. migrate()
+# runs before the HTTP server binds (render_app.main), so without a
+# total cap a slow store stalls boot for len(indexes) x attempts x
+# per-statement timeout. Each statement's timeout is also clamped to
+# the budget remaining, so the last statement cannot overrun it.
+ENSURE_TOTAL_BUDGET_SECONDS = 120
 
 READ_BUDGET_INDEXES = (
     # dashboard (server/data.mjs, server/ledger-read.mjs)
@@ -159,30 +173,59 @@ def _execute_ddl(store, sql, timeout):
     return execute(sql)
 
 
-def ensure_read_indexes(store, timeout=DDL_TIMEOUT_SECONDS):
-    """Create every read-budget index; never raises.
+def _is_retryable(ex):
+    """True only for timeout/connection failures. A fast SQL error
+    (missing table, syntax, constraint, Turso 'turso_error:...') is
+    deterministic: retrying it only burns boot budget."""
+    if isinstance(ex, (TimeoutError, ConnectionError)):
+        return True
+    name = type(ex).__name__.lower()
+    if 'timeout' in name or 'connection' in name:
+        return True
+    msg = str(ex)
+    # TursoHttpStore wraps transport failures; 502/503/504 are
+    # gateway/connection-class, other statuses and turso_error are not.
+    return (msg.startswith('turso_http_transport_failed')
+            or msg in ('turso_http_status_502', 'turso_http_status_503',
+                       'turso_http_status_504'))
 
-    Each index gets up to DDL_ATTEMPTS attempts with a `timeout`
-    second ceiling per attempt (a missing table is not retried).
-    Returns {'created_or_present': [...], 'skipped': {name: reason}}.
-    A reason is an error class name or 'missing_table' only, never an
-    error message (which could echo a connection string). Every
-    skipped index is logged by name + reason, and the result is kept
-    for /health via last_ensure_result()."""
+
+def ensure_read_indexes(store, timeout=DDL_TIMEOUT_SECONDS,
+                        budget=ENSURE_TOTAL_BUDGET_SECONDS,
+                        clock=time.monotonic):
+    """Create every read-budget index; never raises, never stalls boot.
+
+    Total time is capped at `budget` seconds on a monotonic clock:
+    each statement gets min(timeout, budget remaining), a retry is
+    only attempted for a timeout/connection failure while budget
+    remains, and once the budget is spent every remaining index is
+    skipped with reason 'budget_exhausted' so migrate()/boot
+    continues. Returns {'created_or_present': [...],
+    'skipped': {name: reason}}; a reason is an error class name,
+    'missing_table' or 'budget_exhausted' only, never an error
+    message (which could echo a connection string). Every skipped
+    index is logged by name + reason, and the result is kept for
+    /health via last_ensure_result()."""
     global _LAST_RESULT
     done, skipped = [], {}
+    deadline = clock() + budget
     for name, sql in READ_BUDGET_INDEXES:
         reason = None
-        for _attempt in range(DDL_ATTEMPTS):
+        for attempt in range(DDL_ATTEMPTS):
+            remaining = deadline - clock()
+            if remaining <= 0:
+                reason = 'budget_exhausted'
+                break
             try:
-                _execute_ddl(store, sql, timeout)
+                _execute_ddl(store, sql, min(timeout, remaining))
                 reason = None
                 break
             except Exception as ex:  # noqa: BLE001 - boot must not fail
                 reason = ('missing_table'
                           if 'no such table' in str(ex).lower()
                           else type(ex).__name__)
-                if reason == 'missing_table':
+                if (reason == 'missing_table' or not _is_retryable(ex)
+                        or attempt + 1 >= DDL_ATTEMPTS):
                     break
         if reason is None:
             done.append(name)
