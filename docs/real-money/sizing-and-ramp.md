@@ -88,3 +88,7 @@ For the last case, only Rs100 of planned risk remains under a Rs300 cap. At Rs25
 ## If rules are broken
 
 If a stop is missed or a rule is overridden, take no new entries until VVS has reviewed what happened. Record the incident. Do not advance to stage 2 on a record containing that error. If already in stage 2, add no new position until the review is complete.
+
+## VVS decisions (2 Jan 2027, 17:30 IST)
+- Total open risk cap when holding 2 stocks: **Rs300** (the low end of the Rs300-400 range).
+- Acceptable average paper-vs-real fill gap before adding stock 2: **up to 0.5% per trade** (measured in the rule 11 fill log).
