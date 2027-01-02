@@ -99,20 +99,69 @@ def watched_symbols(e, db):
     return out
 
 
+def _day_bounds(session_day):
+    """IST day bounds in the stored observed_at format.
+
+    The engine writes observed_at as an IST-aware isoformat
+    ('2026-11-11T10:00:00+05:30', engine.py quote audit insert), so
+    the session day is the half-open range
+    [dayT00:00:00+05:30, next-dayT00:00:00+05:30). A range seek on
+    paper_quote_audit_ns_observed_idx replaces the old
+    substr(observed_at,1,10)=? predicate, which defeated every index
+    and scanned the whole quote-audit table per query (B27 cause 3:
+    1.2-1.5M rows/day across the per-symbol/per-session queries)."""
+    d = _parse_day(session_day)
+    if d is None:
+        return (str(session_day), str(session_day))
+    return ('%sT00:00:00+05:30' % d.isoformat(),
+            '%sT00:00:00+05:30' % (d + timedelta(days=1)).isoformat())
+
+
 def _accepted_quote_on(db, ns, symbol, session_day):
-    rows = db.query('SELECT 1 FROM paper_quote_audit WHERE namespace=? AND symbol=? AND accepted=1 AND substr(observed_at,1,10)=? LIMIT 1', (ns, symbol, str(session_day)))
+    lo, hi = _day_bounds(session_day)
+    rows = db.query('SELECT 1 FROM paper_quote_audit WHERE namespace=? AND symbol=? AND accepted=1 AND observed_at>=? AND observed_at<? LIMIT 1', (ns, symbol, lo, hi))
     return bool(rows)
 
 
 def _monitor_ran(db, ns, session_day):
-    rows = db.query('SELECT 1 FROM paper_quote_audit WHERE namespace=? AND substr(observed_at,1,10)=? LIMIT 1', (ns, str(session_day)))
+    lo, hi = _day_bounds(session_day)
+    rows = db.query('SELECT 1 FROM paper_quote_audit WHERE namespace=? AND observed_at>=? AND observed_at<? LIMIT 1', (ns, lo, hi))
     return bool(rows)
 
 
 def _accepted_quote_count(db, ns, session_day):
     """Distinct symbols with an accepted quote on a session day."""
-    rows = db.query('SELECT COUNT(DISTINCT symbol) AS n FROM paper_quote_audit WHERE namespace=? AND substr(observed_at,1,10)=? AND accepted=1', (ns, str(session_day)))
+    lo, hi = _day_bounds(session_day)
+    rows = db.query('SELECT COUNT(DISTINCT symbol) AS n FROM paper_quote_audit WHERE namespace=? AND observed_at>=? AND observed_at<? AND accepted=1', (ns, lo, hi))
     return int(rows[0]['n']) if rows else 0
+
+
+def _quote_sessions(db, ns, start_day, end_day):
+    """One batch query for a whole evaluation window (B27).
+
+    Returns {session_day: {'monitor_ran': bool,
+    'accepted_symbols': set}} for every day in [start_day, end_day]
+    that has quote-audit rows. The observed_at range seek bounds the
+    scan to the window's rows (one session normally); grouping by
+    the IST day prefix then collapses them to at most one row per
+    (day, symbol, accepted). This replaces one full-table scan for
+    monitor-ran, one for the accepted count and one per watched
+    symbol, per session."""
+    lo = _day_bounds(start_day)[0]
+    hi = _day_bounds(end_day)[1]
+    rows = db.query(
+        'SELECT substr(observed_at,1,10) AS session_day, symbol, accepted'
+        ' FROM paper_quote_audit'
+        ' WHERE namespace=? AND observed_at>=? AND observed_at<?'
+        ' GROUP BY session_day, symbol, accepted', (ns, lo, hi))
+    out = {}
+    for r in rows:
+        slot = out.setdefault(str(r['session_day']),
+                              {'monitor_ran': True,
+                               'accepted_symbols': set()})
+        if int(r['accepted'] or 0) == 1:
+            slot['accepted_symbols'].add(r['symbol'])
+    return out
 
 
 def _session_usable(db, ns, session_day):
@@ -230,6 +279,9 @@ def evaluate_session(e, db, session_day, t=None):
     sessions = []
     outages = []
     watched = watched_symbols(e, db)
+    # B27: one range-bounded batch query for the whole window instead
+    # of per-session/per-symbol substr scans of paper_quote_audit.
+    quote_sessions = _quote_sessions(db, e.NS, d, end)
     warnings, flagged, cleared = [], [], []
     while d <= end:
         s = e.session(d)
@@ -237,8 +289,9 @@ def evaluate_session(e, db, session_day, t=None):
             break
         if s:
             sessions.append(str(d))
-            if _monitor_ran(db, e.NS, str(d)):
-                if not _session_usable(db, e.NS, str(d)):
+            quote_day = quote_sessions.get(str(d))
+            if quote_day is not None:
+                if len(quote_day['accepted_symbols']) < MIN_ACCEPTED_QUOTES:
                     # Feed outage (e.g. the Fyers token missing all day):
                     # almost nothing quoted, so this session proves
                     # nothing about any stock. Skip it entirely — it
@@ -249,7 +302,7 @@ def evaluate_session(e, db, session_day, t=None):
                     for symbol, entry_day in sorted(watched.items()):
                         if entry_day > str(d):
                             continue
-                        if _accepted_quote_on(db, e.NS, symbol, str(d)):
+                        if symbol in quote_day['accepted_symbols']:
                             if _clear(e, db, symbol, t):
                                 cleared.append(symbol)
                             continue

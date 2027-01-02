@@ -22,6 +22,14 @@ const word=(v,re=/^[A-Za-z0-9_:.-]{1,80}$/)=>typeof v==='string'&&re.test(v)?v:n
 const iso=v=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2}T[0-9:.]{8,15}(Z|[+-]\d{2}:\d{2})?$/.test(v)?v:null;
 const missingTable=e=>/no such (table|column)/i.test(String(e?.message??''));
 const todayClause=col=>` AND date(${col},'+5 hours','+30 minutes')=?`;
+// B27 rework: alerts (events view) default window is the last 30
+// calendar days including today (calendar days, not session days:
+// session_day is a date, so the bound is day-29..day). scope=all is
+// unbounded, on explicit demand only; scope=today keeps the pre-B27
+// IST-date(source_at) semantics (see the events view below).
+export const ALERTS_DEFAULT_WINDOW_DAYS=30;
+export const EVENTS_DEFAULT_WINDOW_DAYS=ALERTS_DEFAULT_WINDOW_DAYS;
+const shiftDay=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
 export const industryOf=symbol=>instruments[symbol]?.industry??null;
 
 // Top Picks filtered book (book=top_picks): the same paper_v2 rows, kept
@@ -209,9 +217,25 @@ export async function readLedgerView(options,select,day,publicRows){
  }
  if(options.view==='events'){
   // Engine alerts: risk hits, blocked paper orders and WARN/ERROR/CRITICAL audit events.
-  const args=[ns];const where="namespace=? AND (event_type IN ('risk_hit','paper_order_blocked') OR (event_type='paper_order_result' AND outcome='blocked') OR severity IN ('WARN','ERROR','CRITICAL'))"+strat('strategy',args)+today('source_at',args);
+  // B27 read burn, reworked: bound by session_day so both statements
+  // seek paper_events_session (namespace,session_day,recorded_at,
+  // event_id) instead of scanning the whole ~400K-row paper_events
+  // table twice per call. Default scope ('recent', also when scope
+  // is absent) is the last ALERTS_DEFAULT_WINDOW_DAYS=30 calendar
+  // days including today (calendar days: session_day in
+  // day-29..day). scope=all is unbounded, on explicit demand only.
+  // scope=today restores the pre-B27 semantics, IST date of
+  // source_at = today; source_at has no index, so session_day=?
+  // (the index seek) plus the date(source_at,'+5:30')=? filter on
+  // that one session day's rows. Return shape is unchanged.
+  const args=[ns];let bound='';
+  if(options.scope==='today'){bound=" AND session_day=? AND date(source_at,'+5 hours','+30 minutes')=?";args.push(day,day);}
+  else if(options.scope==='all'){bound='';}
+  else if(/^\d{4}-\d{2}-\d{2}$/.test(day)){bound=' AND session_day>=? AND session_day<=?';args.push(shiftDay(day,-(ALERTS_DEFAULT_WINDOW_DAYS-1)),day);}
+  else{bound=' AND session_day=?';args.push(day);}
+  const where="namespace=? AND (event_type IN ('risk_hit','paper_order_blocked') OR (event_type='paper_order_result' AND outcome='blocked') OR severity IN ('WARN','ERROR','CRITICAL'))"+bound+strat('strategy',args);
   try{
-   const [count,raw]=await Promise.all([select(cappedCountSql(`paper_events WHERE ${where}`),args),select(`SELECT event_type,severity,outcome,strategy,symbol,bar_date,source_at,data_json FROM paper_events WHERE ${where} ORDER BY source_at DESC LIMIT ? OFFSET ?`,[...args,...lim])]);
+   const [count,raw]=await Promise.all([select(cappedCountSql(`paper_events WHERE ${where}`),args),select(`SELECT event_type,severity,outcome,strategy,symbol,bar_date,source_at,data_json FROM paper_events WHERE ${where} ORDER BY session_day DESC,recorded_at DESC,event_id DESC LIMIT ? OFFSET ?`,[...args,...lim])]);
    return page(options,count,raw.map(r=>({event_type:word(r.event_type,/^[a-z_]{1,48}$/)??'event',severity:['INFO','WARN','ERROR','CRITICAL'].includes(r.severity)?r.severity:'INFO',outcome:word(r.outcome,/^[A-Za-z0-9_:]{1,80}$/)??'unclassified',strategy:int(r.strategy),symbol:r.symbol??null,bar_date:r.bar_date??null,source_at:r.source_at,...eventSummary(r.data_json)})),cappedExtra(count,{available:true}));
   }catch(e){if(missingTable(e))return page(options,[{total:0}],[],{available:false,totalCapped:false,reason:'audit_events_unavailable'});throw e;}
  }

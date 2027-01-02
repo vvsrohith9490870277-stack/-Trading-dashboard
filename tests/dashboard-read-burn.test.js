@@ -165,22 +165,26 @@ describe('WP-52.5 H1 exit-plan qualifier latest-per-pair seeks',()=>{
   }
   expect(counts[1]).toBe(counts[0]);
  });
- it('EXPLAIN uses the Gate-G3 qualifier index on a 79k-row fixture; index is defined only, never ensured',async()=>{
+ it('EXPLAIN uses the qualifier index on a 79k-row fixture; B27: index is boot-ensured, not Gate-G3 deferred',async()=>{
   const py=readFileSync(process.cwd()+'/automation/paper-trading/read_budget_indexes.py','utf8');
   const m=py.match(/CREATE INDEX IF NOT EXISTS (paper_qualifier_states\w+) ON paper_qualifier_states\(namespace,strategy,symbol,bar_date\)/);
   expect(m,'qualifier index DDL defined in read_budget_indexes.py').toBeTruthy();
   const indexName=m[1];
-  const gateAt=py.indexOf('GATE_G3');
-  expect(gateAt).toBeGreaterThan(0);
-  // Defined only: the name must not appear in the boot-time ensured list
-  // (everything before the deferred Gate-G3 section) nor in ensure itself.
-  expect(py.slice(0,gateAt)).not.toContain(indexName);
-  expect(py.slice(py.indexOf('def ensure_read_indexes'))).not.toContain(indexName);
+  // B27 read burn: Gate G3 opened. The index must be in the ensured
+  // READ_BUDGET_INDEXES list (before the empty deferred tuple), DDL
+  // must run with the 60s ceiling, and a skipped index must be logged.
+  const ensuredAt=py.indexOf('READ_BUDGET_INDEXES = (');
+  const deferredAt=py.indexOf('GATE_G3_DEFERRED_INDEXES = ()');
+  expect(ensuredAt).toBeGreaterThan(0);
+  expect(deferredAt).toBeGreaterThan(ensuredAt);
+  expect(py.slice(ensuredAt,deferredAt)).toContain(indexName);
+  expect(py).toContain('DDL_TIMEOUT_SECONDS = 60');
+  expect(py).toContain('read_index_skipped name=');
   const db=await fixture();
   await db.execute({sql:`WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i+1<79000) INSERT INTO paper_qualifier_states(namespace,bar_date,strategy,symbol,qualified,checklist_json,plan_json,scanned_at) SELECT 'paper_v2',date('2020-01-01','+'||(i/3500)||' days'),1+((i/500)%7),'S'||(i%500)||'-EQ',1,'{}','{}','2026-11-13T16:00:00+05:30' FROM seq`,args:[]});
   const n=(await db.execute({sql:'SELECT COUNT(*) AS n FROM paper_qualifier_states',args:[]})).rows[0].n;
   expect(Number(n)).toBe(79000);
-  await db.execute({sql:m[0],args:[]}); // fixture only; never applied to a real DB in WP-52.5
+  await db.execute({sql:m[0],args:[]}); // B27: schema.sql already created it; IF NOT EXISTS is a no-op
   await db.execute({sql:"INSERT INTO paper_watermarks(namespace,strategy,symbol,bar_date) VALUES('paper_v2',2,'S0-EQ','2026-11-13'),('paper_v2',3,'S1-EQ','2026-11-13')",args:[]});
   const seen=[];const select=async(sql,args)=>{seen.push({sql,args});return (await db.execute({sql,args})).rows;};
   const inputs=await loadExitInputs(select,'paper_v2',[{strategy:2,symbol:'S0-EQ'},{strategy:3,symbol:'S1-EQ'}]);

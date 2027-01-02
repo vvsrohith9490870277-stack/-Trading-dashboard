@@ -725,6 +725,9 @@ function TopPicksTab({refreshKey}) {
 
 export default function LedgerBrowser({overview, refreshKey, view, onView}) {
   const [scope, setScope] = useState('all');
+  // B27 rework: alerts default to the last 30 calendar days; All
+  // dates (unbounded) and Today (IST) stay explicit choices.
+  const [alertsScope, setAlertsScope] = useState('recent');
   const [strategy, setStrategy] = useState(0);
   const [signalStatus, setSignalStatus] = useState('');
   const [runKind, setRunKind] = useState('');
@@ -736,7 +739,9 @@ export default function LedgerBrowser({overview, refreshKey, view, onView}) {
   const empty = what => ({title: `No ${what} recorded`, text: scope === 'today' ? 'Nothing for today yet (IST). Switch to “All dates” for the full history.' : 'The engine has not recorded any matching rows.'});
   const counts = {positions: t.openPositions, orders: t.pendingSignals, fills: t.filledOrders, history: t.closedTrades};
   return <Section eyebrow="Ledger" title="Browse the paper ledger" id="ad-ledger" className="ad-ledger-palette" actions={<div className="ad-ledger-filters">
-    {scopeTabs.includes(view) && <select className="ad-input" aria-label="Date scope" value={scope} onChange={e => setScope(e.target.value)}><option value="all">All dates</option><option value="today">Today (IST)</option></select>}
+    {scopeTabs.includes(view) && (view === 'alerts'
+      ? <select className="ad-input" aria-label="Date scope" value={alertsScope} onChange={e => setAlertsScope(e.target.value)}><option value="recent">Last 30 days</option><option value="all">All dates</option><option value="today">Today (IST)</option></select>
+      : <select className="ad-input" aria-label="Date scope" value={scope} onChange={e => setScope(e.target.value)}><option value="all">All dates</option><option value="today">Today (IST)</option></select>)}
     {strategyTabs.includes(view) && <select className="ad-input" aria-label="Strategy filter" value={strategy} onChange={e => setStrategy(Number(e.target.value))}>
       <option value={0}>All strategies</option>{strategiesFor(bookFromSearch(window.location.search), overview).map(i => <option key={i} value={i}>{strategyName(i)}</option>)}</select>}
     {view === 'signals' && <select className="ad-input" aria-label="Signal status" value={signalStatus} onChange={e => setSignalStatus(e.target.value)}>
@@ -759,7 +764,7 @@ export default function LedgerBrowser({overview, refreshKey, view, onView}) {
     {view === 'analytics' && <AnalyticsTab overview={overview} strategy={strategy} refreshKey={refreshKey}/>}
     {view === 'daily' && <DailyTab overview={overview} strategy={strategy} refreshKey={refreshKey}/>}
     {view === 'alerts' && <>
-      <PagedTab view="alerts" apiView="events" columns={ALERT_COLUMNS} {...common} empty={{title: 'No engine alerts recorded', text: 'No stop hits, blocked orders or warnings match these filters.'}}
+      <PagedTab view="alerts" apiView="events" columns={ALERT_COLUMNS} {...common} scope={alertsScope} empty={{title: 'No engine alerts recorded', text: 'No stop hits, blocked orders or warnings match these filters.'}}
         notes={() => <p className="ad-ledger-note">Engine alerts from the audit log: stop/risk hits, blocked paper orders and WARN/ERROR/CRITICAL events.</p>}/>
       <Callout tone="info" title="Price alerts you set yourself are unavailable.">Atlas Desk is read-only and the paper engine has no user alert store, so there is no create/delete alert form.</Callout>
     </>}
