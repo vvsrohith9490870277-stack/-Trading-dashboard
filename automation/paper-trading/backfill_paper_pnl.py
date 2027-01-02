@@ -95,7 +95,7 @@ def main(argv=None):
     import engine
     db = engine.DB()
     out = backfill(db, args.namespace, args.day, apply=args.apply,
-                   now=engine.now())
+                   now=None)  # stored paper_eod as_of
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0 if out['status'] in (
         'dry_run', 'written', 'already_present') else 1

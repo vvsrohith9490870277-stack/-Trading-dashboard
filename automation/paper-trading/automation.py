@@ -265,18 +265,26 @@ def pnl_snapshot_report(r, day, source):
     }
 
 def realized_on_day(db, namespace, day):
-    """Net realized P&L (INR) from trades closed on session_day:
-    SUM(paper_closed_trades.net_pnl_paise)/100 for that day.
-    None only when the table cannot be read."""
+    """Gross realized P&L (INR) identical to engine.pnl():
+    sum of paper_fills.realized_pnl for the namespace over fills
+    whose filled_at falls on `day` in IST. Not paper_closed_trades
+    (net, capped+shadow books would double count). 0 when no
+    fills that day; None only when the read fails."""
+    from zoneinfo import ZoneInfo
+    ist = ZoneInfo('Asia/Kolkata')
     try:
         rows = db.query(
-            'SELECT COALESCE(SUM(net_pnl_paise),0) AS total'
-            ' FROM paper_closed_trades WHERE namespace=?'
-            ' AND substr(closed_at,1,10)=?',
-            (namespace, str(day)))
+            'SELECT filled_at,realized_pnl FROM paper_fills'
+            ' WHERE namespace=?', (namespace,))
+        target = date.fromisoformat(str(day))
+        total = sum(
+            float(r['realized_pnl'] or 0) for r in rows
+            if datetime.fromisoformat(
+                str(r['filled_at'])).astimezone(ist).date()
+            == target)
     except Exception:
         return None
-    return round(rows[0]['total'] / 100, 2) if rows else 0.0
+    return round(total, 2)
 
 
 def write_pnl_snapshot(e, db, day, t, r, source, insert_only=True):
@@ -843,10 +851,15 @@ def worker(e,db,sleep=time.sleep,max_polls=None,api_factory=None):
       if 'auth' in reason.lower() or 'token_refresh' in reason.lower():paused=True;heartbeat(e,db,'paused_auth',error=reason);return {'status':'paused_auth','polls':polls}
       backoff_max=int(e.CFG.get('worker_backoff_max_seconds',30))
       if 'rate_limit' in reason:
-       # SM-6: the rate-limit cooloff must win over worker_backoff_max_seconds.
-       # Capping it at 30 s retried every poll through a 16-minute outage and
-       # risks a full-day Fyers block for repeated per-minute violations.
-       delay=max(int(e.CFG['market_data'].get('rate_limit_cooloff_seconds',180)),min(300,30*2**min(failures,4)));full_cooloff=True
+       # SM-6/B12: rate-limit backoff must win over
+       # worker_backoff_max_seconds (30 s retries risk a full-day
+       # Fyers block), but a flat 180 s cooloff guarantees a
+       # >worker_stale_seconds monitor gap (1 Jan: 640 s). First
+       # retry waits out the per-minute window
+       # (rate_limit_backoff_seconds, inside the staleness budget);
+       # sustained 429s escalate 120/240/300 so request rate still
+       # falls. Budget caps/limits unchanged.
+       delay=max(int(e.CFG['market_data'].get('rate_limit_backoff_seconds',65)),min(300,30*2**min(failures,4)));full_cooloff=True
       else:
        delay=min(backoff_max,min(300,30*2**min(failures,4)))
       if watch is not None and watch.wakes!=gen and 'rate_limit' not in reason:

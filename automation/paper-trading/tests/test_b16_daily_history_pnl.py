@@ -144,30 +144,56 @@ class B16ReworkTests(unittest.TestCase):
         self.assertEqual(rows[0]['as_of'],
                          T.replace(hour=15, minute=35).isoformat())
 
-    def test_realized_computed_from_closed_trades_that_day(self):
-        day = str(T.date())
-        self.db.batch([
-            ('INSERT INTO paper_closed_trades(namespace,book,'
-             'strategy,trade_id,net_pnl_paise,closed_at)'
-             ' VALUES(?,?,?,?,?,?)',
-             (e.NS, 'capped', 1, 't1', 15000,
-              day + 'T10:00:00+05:30')),
-            ('INSERT INTO paper_closed_trades(namespace,book,'
-             'strategy,trade_id,net_pnl_paise,closed_at)'
-             ' VALUES(?,?,?,?,?,?)',
-             (e.NS, 'capped', 1, 't2', -5000,
-              day + 'T14:00:00+05:30')),
-            ('INSERT INTO paper_closed_trades(namespace,book,'
-             'strategy,trade_id,net_pnl_paise,closed_at)'
-             ' VALUES(?,?,?,?,?,?)',
-             (e.NS, 'capped', 1, 't0', 99900,
-              '2026-01-01T10:00:00+05:30')),
-        ])
+    def test_realized_matches_worker_from_fills_ist_day(self):
+        # Gross full-book realized from paper_fills on the IST
+        # day, exactly engine.pnl(); capped+shadow closed-trade
+        # net rows must not double count. Other namespace/day
+        # excluded; UTC-evening fill counts on its IST day.
+        day = str(T.date())  # 2026-11-09 IST
+        def fill(ns, sid, side, realized, filled_at):
+            self.db.batch([(
+                'INSERT INTO paper_fills(namespace,signal_id,'
+                'strategy,symbol,side,qty,price,quote_at,filled_at,'
+                'reason,realized_pnl,cashflow)'
+                ' VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                (ns, sid, 1, 'ABC-EQ', side, 10, 100,
+                 filled_at, filled_at, 'fixture', realized, 0))])
+        fill(e.NS, 'b1', 'BUY', 0, day + 'T10:00:00+05:30')
+        fill(e.NS, 's1', 'SELL', 250.5, day + 'T14:00:00+05:30')
+        # 2026-11-08T19:00Z = 2026-11-09 00:30 IST
+        fill(e.NS, 's2', 'SELL', 49.5, '2026-11-08T19:00:00+00:00')
+        fill(e.NS, 's0', 'SELL', 999, '2026-11-07T10:00:00+05:30')
+        fill('other_ns', 'sx', 'SELL', 777,
+             day + 'T10:00:00+05:30')
+        for book, net in (('capped', 20000), ('shadow', 18000)):
+            self.db.batch([(
+                'INSERT INTO paper_closed_trades(namespace,book,'
+                'strategy,trade_id,net_pnl_paise,closed_at)'
+                ' VALUES(?,?,?,?,?,?)',
+                (e.NS, book, 1, 's1', net,
+                 day + 'T14:00:00+05:30'))])
         e.now = lambda: T.replace(hour=16, minute=10)
+        worker = e.pnl(self.db)['realized_on_closures_today_INR']
+        self.assertEqual(worker, 300.0)
         a.eod(e, self.db)
         report = json.loads(self.pnl_rows()[0]['report_json'])
         self.assertEqual(
-            report['realized_on_closures_today_INR'], 100.0)
+            report['realized_on_closures_today_INR'], worker)
+        # Backfill dry-run and apply give the same value.
+        self.db.batch([(
+            'DELETE FROM paper_pnl WHERE namespace=? AND day=?',
+            (e.NS, day))])
+        dry = bf.backfill(self.db, e.NS, day, apply=False)
+        self.assertEqual(
+            dry['report']['realized_on_closures_today_INR'],
+            worker)
+        done = bf.backfill(self.db, e.NS, day, apply=True)
+        self.assertEqual(
+            done['report']['realized_on_closures_today_INR'],
+            worker)
+        report = json.loads(self.pnl_rows()[0]['report_json'])
+        self.assertEqual(
+            report['realized_on_closures_today_INR'], worker)
 
     def test_backfill_refuses_paper_v1_and_defaults_paper_v2(self):
         with self.assertRaises(ValueError):
