@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo
 IST = ZoneInfo('Asia/Kolkata')
 MEMORY_LIMIT_MB = 450
 # /health payload version; bump when the /health shape changes.
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 
 
 def memory_rss_mb():
@@ -633,7 +633,7 @@ def build_snapshot(mode, namespace, active_runner, lease_held, lease, worker,
                    quote_probe=None, store_reads_total=None,
                    store_rows_read=None, support_monitor=None, support_agent=None,
                    fyers_auth=None, schedule=None, self_keepalive=None,
-                   surveillance_test=None):
+                   surveillance_test=None, indexes=None):
     """Build the /health payload (brief 01 Task 6.3).
 
     The first nine arguments are the original snapshot inputs and keep
@@ -653,6 +653,13 @@ def build_snapshot(mode, namespace, active_runner, lease_held, lease, worker,
     values), `peak_job_rss_mb` / `last_job_peak_rss_mb` (largest
     job-tree peak today / the last job's peak, from the guard's sampled
     RSS in the job rows), `job_rss_cap_mb` (the cap in force).
+    `indexes` (B27 read burn): the boot ensure_read_indexes() result
+    {'created_or_present': [...], 'skipped': {name: error-class}} from
+    memory (read_budget_indexes.last_ensure_result()); /health shows
+    indexes_ok (true only when ensure ran and skipped nothing, null
+    when it never ran in this process), indexes_skipped and
+    indexes_created_or_present, so a silently missing index — the
+    B27 root cause — is visible instead of swallowed.
     `store_reads_total` (Turso reads dispatched by the supervisor
     process since it started, from the store object's counter —
     sampled by the refresher, never a store read, at most every
@@ -740,6 +747,13 @@ def build_snapshot(mode, namespace, active_runner, lease_held, lease, worker,
         'last_job': last_job,
         'breakers': breakers if breakers is not None else {},
         'store_ok': store_ok,
+        'indexes_ok': (None if indexes is None
+                       else not (indexes.get('skipped') or {})),
+        'indexes_skipped': (dict(indexes.get('skipped') or {})
+                            if indexes is not None else {}),
+        'indexes_created_or_present': (
+            list(indexes.get('created_or_present') or [])
+            if indexes is not None else []),
         'store_age_s': store_age_s,
         'store_reads_total': store_reads_total,
         # Turso read budget: the supervisor's IST-day rows read

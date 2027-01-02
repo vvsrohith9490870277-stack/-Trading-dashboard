@@ -98,10 +98,10 @@ class NoTradeGateTests(unittest.TestCase):
         conn = sqlite3.connect(':memory:')
         conn.executescript(
             'CREATE TABLE daily_ohlcv(trade_date TEXT, symbol TEXT);'
-            'CREATE TABLE support_findings(finding_id TEXT,'
+            'CREATE TABLE support_findings(namespace TEXT, finding_id TEXT,'
             ' status_seq INT, severity TEXT, status TEXT,'
             ' recorded_at TEXT, session_day TEXT, detector TEXT);'
-            'CREATE TABLE paper_job_runs(job TEXT, session_day TEXT,'
+            'CREATE TABLE paper_job_runs(namespace TEXT, job TEXT, session_day TEXT,'
             ' status TEXT, started_at TEXT, finished_at TEXT);'
             'CREATE TABLE market_regime_daily(trade_date TEXT,'
             ' regime TEXT, computed_at TEXT);'
@@ -111,7 +111,7 @@ class NoTradeGateTests(unittest.TestCase):
             conn.executemany(
                 'INSERT INTO daily_ohlcv VALUES(?,?)',
                 [(day, 'S%d-EQ' % i) for i in range(150)])
-        conn.execute("INSERT INTO paper_job_runs VALUES('scan',"
+        conn.execute("INSERT INTO paper_job_runs VALUES('paper_v2','scan',"
                      "'2027-01-04','ok','2027-01-04T08:45:00+05:30',"
                      "'2027-01-04T08:50:00+05:30')")
         conn.execute("INSERT INTO market_regime_daily VALUES"
@@ -120,7 +120,9 @@ class NoTradeGateTests(unittest.TestCase):
         conn.execute(
             'INSERT INTO paper_meta VALUES(?,?,?)',
             ('paper_v2', 'reference_feeds_status:2027-01-04',
-             '{"sources":{"asm":"ok","gsm":"ok","series":"ok"}}'))
+             '{"sources":{"asm":"ok","gsm":"ok","series":"ok"},'
+             '"dry_run":false,'
+             '"recorded_at":"2027-01-04T08:50:00+05:30"}'))
         out = evaluate_no_trade_gate(conn, '2027-01-04')
         self.assertEqual(out['decision'], 'GO', out['reasons'])
 

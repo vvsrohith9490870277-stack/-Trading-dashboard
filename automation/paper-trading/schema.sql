@@ -98,6 +98,9 @@ CREATE INDEX IF NOT EXISTS paper_quote_audit_ns_accepted_idx ON paper_quote_audi
 CREATE INDEX IF NOT EXISTS paper_quote_audit_ns_symbol_idx ON paper_quote_audit(namespace,symbol,accepted,id);
 -- Turso read budget: supervisor /health, support agent and support monitor day reads.
 CREATE INDEX IF NOT EXISTS paper_events_type_idx ON paper_events(namespace,event_type,recorded_at);
+-- B27 read burn: support consume_checkpoint seek + exit-plan qualifier seek (ensured at boot by read_budget_indexes).
+CREATE INDEX IF NOT EXISTS paper_events_ns_recorded_idx ON paper_events(namespace,recorded_at,event_id);
+CREATE INDEX IF NOT EXISTS paper_qualifier_states_ns_strategy_symbol_bar_idx ON paper_qualifier_states(namespace,strategy,symbol,bar_date);
 CREATE INDEX IF NOT EXISTS paper_price_bands_date_idx ON paper_price_bands(trade_date);
 CREATE INDEX IF NOT EXISTS paper_decisions_recorded_idx ON paper_decisions(namespace,recorded_at);
 CREATE INDEX IF NOT EXISTS paper_decisions_signal_idx ON paper_decisions(namespace,signal_id,decision_type);
