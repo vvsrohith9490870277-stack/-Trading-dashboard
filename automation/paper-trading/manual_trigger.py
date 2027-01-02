@@ -119,7 +119,19 @@ JOB_LOCK = threading.Lock()
 # is not a scheduled job at all — none of them is in this set.
 ALLOWED_ROUTINES = frozenset({
     'preflight', 'scan', 'scan_finalise', 'eod', 'support',
-    'sync_history', 'adaptive_eod', 'revalue', 'audit_export',
+    'sync_history', 'adaptive_archive', 'adaptive_eod', 'revalue',
+    'audit_export',
+})
+
+# Weekend catch-up (2 Jan 2027): under the same env-guarded one-day
+# override, ONLY these data-completion routines may run on a
+# non-trading day, in this order. They load/publish completed-session
+# data (sync_history targets the last completed bar, archive_topup
+# fills missing archive dates, adaptive_eod dispatches catch-up
+# through the last trading day); none of them can fill a trade.
+# Scan/eod/preflight etc. stay refused on non-trading days.
+WEEKEND_CATCHUP_ROUTINES = frozenset({
+    'sync_history', 'adaptive_archive', 'adaptive_eod',
 })
 
 # Hard windows from Grok's spec (IST). Scan and preflight share the
@@ -341,8 +353,24 @@ def _turso_blocked(store):
     return False
 
 
+def _sync_settled_today(store, namespace, day, now):
+    """True when today's sync_history finished ok or partial and is
+    not still running (weekend catch-up sequence gate). A partial
+    sync still loaded most bars; the adaptive freshness gate, not
+    this check, decides whether the data is complete enough."""
+    try:
+        r_row, p_row = _job_row(store, namespace, 'sync_history',
+                                day.isoformat())
+    except Exception:
+        return False
+    if _running_is_live(r_row, now) or _running_is_live(p_row, now):
+        return False
+    return any(row and row.get('status') in ('ok', 'partial')
+               for row in (r_row, p_row))
+
+
 def _missing_dependency(store, namespace, routine, day, config, now,
-                        override_active=False):
+                        override_active=False, weekend_catchup=False):
     """The missing dependency's name, or None when all are met.
 
     Scan needs sync_history ok for the previous trading day;
@@ -374,6 +402,13 @@ def _missing_dependency(store, namespace, routine, day, config, now,
                         (p_row and p_row.get('status') == 'partial'):
                     return None
         return 'sync_history_not_ok_for_%s' % prev.isoformat()
+    if weekend_catchup and routine in ('adaptive_archive',
+                                        'adaptive_eod'):
+        # No EOD runs on a non-trading day; the sequence gate is
+        # today's catch-up sync_history instead (W1 before W2/W3).
+        if not _sync_settled_today(store, namespace, day, now):
+            return 'sync_history_not_settled_today'
+        return None
     if routine in ('adaptive_eod', 'revalue'):
         if not rfs.job_completed_today(
                 store, namespace, 'eod', day.isoformat()):
@@ -524,7 +559,18 @@ def decide(sup, routine, now=None, lock_held=False,
     # so slot/window travel as ISO strings, never datetimes.
     window_iso = ([window[0].isoformat(), window[1].isoformat()]
                   if window else None)
-    if not rfs.is_trading_day_config(day, config):
+    trading_day = rfs.is_trading_day_config(day, config)
+    weekend_catchup = bool(override_active and not trading_day
+                           and routine in WEEKEND_CATCHUP_ROUTINES)
+    if weekend_catchup:
+        detail['weekend_catchup'] = True
+        prev = previous_trading_day(day, config)
+        detail['catchup_through'] = prev.isoformat() if prev else None
+        if prev is None:
+            return {'ok': False, 'reason': 'no_previous_trading_day',
+                    'detail': detail, 'job': job,
+                    'slot': detail['slot'], 'window': window_iso}
+    if not trading_day and not weekend_catchup:
         return {'ok': False, 'reason': 'non_trading_day',
                 'detail': detail, 'job': job, 'slot': detail['slot'],
                 'window': window_iso}
@@ -622,7 +668,8 @@ def decide(sup, routine, now=None, lock_held=False,
                 'window': window_iso}
     missing = _missing_dependency(store, namespace, routine, day,
                                   config, now,
-                                  override_active=override_active)
+                                  override_active=override_active,
+                                  weekend_catchup=weekend_catchup)
     if missing is not None:
         detail['missing_dependency'] = missing
         return {'ok': False, 'reason': 'missing_dependency',

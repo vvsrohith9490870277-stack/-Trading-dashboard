@@ -770,9 +770,14 @@ class Supervisor:
                 runner_py = (_Path(__file__).resolve().parents[2]
                              / 'live' / 'adaptive_runner.py')
                 if runner_py.is_file():
-                    day_ist = datetime.now(IST).date().isoformat()
-                    cmd = [sys.executable, str(runner_py), 'eod',
-                           '--session', day_ist]
+                    # Weekend catch-up: on a non-trading day this
+                    # becomes eod --catch-up through the last
+                    # completed session (render_jobs.adaptive_eod_argv);
+                    # a trading day keeps the single-session shape.
+                    cmd = rj.adaptive_eod_argv(
+                        sys.executable, runner_py,
+                        datetime.now(IST).date(),
+                        getattr(self, 'config', None) or {})
                 else:
                     cmd = [sys.executable, 'engine.py', job['command']]
             else:

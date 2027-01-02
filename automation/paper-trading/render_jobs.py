@@ -404,6 +404,46 @@ def archive_topup_stub_result():
             'report': report, 'stdout_tail': json.dumps(report)}
 
 
+# Weekend adaptive catch-up (2 Jan 2027): on a non-trading day the
+# adaptive_eod dispatch must not ask the runner for "today" (no
+# session, no paper_eod row, regime/picks never publish). It runs
+# the runner's own --catch-up over the last few completed sessions
+# instead, in order, so each day's regime row and top picks publish
+# for that day. Bounded to the last 4 sessions; already-marked
+# SIMULATED days are skipped by the runner.
+ADAPTIVE_CATCHUP_SESSIONS = 4
+
+
+def adaptive_eod_argv(python, runner_path, today, config):
+    """Argv for the adaptive_eod child.
+
+    Trading day: single-session eod for today (unchanged).
+    Non-trading day: eod --catch-up --from <first of the last
+    ADAPTIVE_CATCHUP_SESSIONS completed sessions> --session <last
+    completed session>. Calendar from config.json only
+    (render_full_schedule.is_trading_day_config), bounded walk."""
+    import render_full_schedule as rfs
+    if rfs.is_trading_day_config(today, config or {}):
+        return [python, str(runner_path), 'eod',
+                '--session', today.isoformat()]
+    sessions = []
+    day = today - timedelta(days=1)
+    for _ in range(31):
+        if len(sessions) >= ADAPTIVE_CATCHUP_SESSIONS:
+            break
+        if rfs.is_trading_day_config(day, config or {}):
+            sessions.append(day)
+        day -= timedelta(days=1)
+    if not sessions:
+        # No completed session in the calendar window: fail closed
+        # to the old single-session shape; the runner reports it.
+        return [python, str(runner_path), 'eod',
+                '--session', today.isoformat()]
+    return [python, str(runner_path), 'eod', '--catch-up',
+            '--from', sessions[-1].isoformat(),
+            '--session', sessions[0].isoformat()]
+
+
 def archive_retry_allowed(job, attempts_done):
     """At most max_retries retries after the first attempt (schedule
     max_retries, default 2): attempts_done is how many attempts have
