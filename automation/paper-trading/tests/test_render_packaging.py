@@ -6,11 +6,15 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from optional_deps import requires
 ROOT = HERE.parents[2]
 DEPLOY = ROOT / 'deploy' / 'render'
 
 
 class PackagingTests(unittest.TestCase):
+    @requires('yaml')
     def test_yaml_parses_and_has_required_keys(self):
         import yaml
         data = yaml.safe_load((ROOT / 'render.yaml').read_text())

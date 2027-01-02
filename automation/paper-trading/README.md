@@ -100,6 +100,16 @@ PAPER_PYTHON=/workspace/sahil-fyers-turso/.venv/bin/python
 "$PAPER_PYTHON" -m unittest discover -s tests -v
 ```
 
+On a fresh checkout, install the test/runtime dependencies first
+(from `automation/paper-trading/`): `python -m pip install -r
+requirements.txt` and `npm ci` (Node `@libsql/client` for the local
+SQLite test databases). Tests that need a `requirements.txt`
+dependency (pyotp, PyYAML, cryptography, ...) report as SKIPPED --
+with that install step in the skip reason -- when it is missing from
+the test interpreter, instead of failing; a green run with such
+skips has not verified those tests, so install and re-run for a
+full baseline.
+
 All execution examples in tests use local libSQL, fixtures and test namespaces, NOT production fills. Includes frozen indicator identity, fresh/session boundaries, bootstrap/no backlog/replay/oversell guards, atomic rollback/concurrency, independent Decimal fee arithmetic, DP cap, integer cashflows, immutable cohorts/policies, supervisor singleton/inherited lease/auth pause/backoff, completed-only sync, per-fill time revalidation, missing marks/baselines, EOD idempotence and weekly change arithmetic. Saturday verification cannot prove future in-session market availability or stop execution; report that limitation instead of claiming uninterrupted tick monitoring.
 
 ## Two-layer pre-entry gate — `beta_momentum_v1`

@@ -68,7 +68,7 @@ def run_local_truncation_suite(root=None):
     try:
         out = subprocess.run(
             [sys.executable, '-m', 'unittest', LOCAL_TRUNCATION_TEST_MODULE],
-            cwd=base / 'tests', env={**guard.scrubbed_env(), 'PYTHONPATH': str(base)},
+            cwd=base / 'tests', env=guard.scrubbed_env(pythonpath_prepend=[str(base)]),
             capture_output=True, text=True, timeout=AP['ci_local_truncation_timeout_seconds'],
         )
     except Exception as exc:

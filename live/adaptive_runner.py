@@ -209,8 +209,7 @@ def shadow_child_env():
     keys) plus the PAPER_ENV_FILE path, so node db.mjs reads the same .env
     file the Track A engine already uses. Only a file PATH crosses the
     boundary — no credential value does."""
-    env = ag.scrubbed_env()
-    env['PYTHONPATH'] = str(LIB)
+    env = ag.scrubbed_env(pythonpath_prepend=[str(LIB)])
     if 'PAPER_ENV_FILE' in os.environ:
         env['PAPER_ENV_FILE'] = os.environ['PAPER_ENV_FILE']
     return env
@@ -273,8 +272,7 @@ def regime_step(day, publisher_fn=None):
     def limits():
         mb = int(AP['runner_memory_max_mb']) * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (mb, mb)); os.nice(10); apply_ionice_idle()
-    env = ag.scrubbed_env()
-    env['PYTHONPATH'] = os.pathsep.join([str(LIB), str(HERE)])
+    env = ag.scrubbed_env(pythonpath_prepend=[str(LIB), str(HERE)])
     try:
         p = subprocess.run([PY, str(REGIME_DAILY_PATH),
                             '--market-sqlite', str(STATE / 'market.sqlite'),
@@ -560,8 +558,7 @@ def eod(day, no_wait=False, ro=None):
     def limits():
         mb = int(AP['runner_memory_max_mb']) * 1024 * 1024   # address-space cap from policy (C-06)
         resource.setrlimit(resource.RLIMIT_AS, (mb, mb)); os.nice(10); apply_ionice_idle()
-    env = ag.scrubbed_env()
-    env['PYTHONPATH'] = str(LIB)
+    env = ag.scrubbed_env(pythonpath_prepend=[str(LIB)])
     with _timed(timings, 'daily'):
         # R6: pass --report-dir explicitly — the scrubbed child env drops
         # ADAPTIVE_REPORT_DIR, so without this the daily step would write to
@@ -740,7 +737,7 @@ _BACKFILL_RC_STATUS = {2: 'INCOMPLETE', 3: 'ABORTED', 4: 'STOPPED'}
 
 def backfill(frm, to, retry_missing=False):
     """P1 minimal (UDiFF era). Guards live in bhavcopy_backfill.py; runs in a scrubbed env (no credentials needed)."""
-    env = ag.scrubbed_env(); env['PYTHONPATH'] = str(LIB)
+    env = ag.scrubbed_env(pythonpath_prepend=[str(LIB)])
     args = [PY, str(HERE / 'bhavcopy_backfill.py'), '--from', frm, '--to', to]
     if retry_missing:
         args.append('--retry-missing')

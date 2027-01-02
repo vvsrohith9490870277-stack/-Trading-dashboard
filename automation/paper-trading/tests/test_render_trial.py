@@ -671,5 +671,54 @@ class TrialInitRealPathTests(unittest.TestCase):
             ctl.close_baselined_db(store, path)
 
 
+class BootstrapClockIsolationTests(unittest.TestCase):
+    """B21: _run_bootstrap must be deterministic as of the bar.
+
+    The full suite leaves engine.now frozen at 2026-11-09
+    (test_engine.py setUpClass assigns e.now=lambda:T and never
+    restores it; several other modules leak a November clock too).
+    build_baselined_db bootstraps paper_v2 in-process under that
+    leaked clock -- before the 2026-12-11 D12 effective date, so
+    HINDWAREAP/RAYMOND get watermarks -- while the trial-init CLI
+    subprocess runs under the real clock, where those symbols are
+    expected-excluded and get none: watermarks_match_paper_v2=false.
+    Pinning engine.now to the bar inside _run_bootstrap makes both
+    sides evaluate D12 (and every other clock read in scan) as of
+    the same date, whatever clock the caller leaked.
+    """
+
+    def test_run_bootstrap_pins_now_to_bar_and_restores(self):
+        import engine as e
+        from datetime import datetime
+        leaked = lambda: datetime(2026, 11, 9, 10, tzinfo=e.IST)
+        seen = {}
+        orig_now, orig_scan, orig_ns = e.now, e.scan, e.NS
+        e.now = leaked
+
+        def fake_scan(db, api, do_sync=False, bootstrap=False):
+            seen['now'] = e.now()
+            seen['completed'] = e.completed_day(e.now())
+            seen['ns'] = e.NS
+            seen['bootstrap'] = bootstrap
+            return {'status': 'ok'}
+
+        e.scan = fake_scan
+        try:
+            out = t._run_bootstrap(object(), TRIAL_NS, BAR)
+        finally:
+            e.scan = orig_scan
+            restored_now, restored_ns = e.now, e.NS
+            e.now, e.NS = orig_now, orig_ns
+        self.assertEqual(out, {'status': 'ok'})
+        self.assertEqual(seen['now'].date().isoformat(), BAR)
+        self.assertEqual(seen['completed'].isoformat(), BAR)
+        self.assertEqual(seen['ns'], TRIAL_NS)
+        self.assertTrue(seen['bootstrap'])
+        # The caller's (leaked) clock/namespace are restored, not
+        # silently replaced: isolation, not a new leak.
+        self.assertIs(restored_now, leaked)
+        self.assertEqual(restored_ns, orig_ns)
+
+
 if __name__ == '__main__':
     unittest.main()

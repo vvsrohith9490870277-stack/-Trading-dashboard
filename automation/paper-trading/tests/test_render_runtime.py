@@ -15,6 +15,10 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from optional_deps import requires
+
 import runtime_mode as rm
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -116,6 +120,7 @@ class EnvCredsTests(unittest.TestCase):
 
 
 class NoWorkspacePathsTests(unittest.TestCase):
+    @requires('cryptography')  # imports every module, incl. token_store
     def test_no_workspace_paths_in_render_mode(self):
         """Patch Path.exists for /workspace to False and import every module.
 
@@ -201,6 +206,7 @@ class PreflightTests(unittest.TestCase):
         for suffix in ('-wal', '-shm', '-journal'):
             Path(str(p) + suffix).unlink(missing_ok=True)
 
+    @requires('numpy', 'pandas', 'requests', 'pyotp')
     def test_preflight_does_not_start_sessiond_in_render(self):
         import automation as au
         env = {'PAPER_RUNTIME': 'render', 'PAPER_SESSIOND_DISABLE': '1'}

@@ -13,10 +13,21 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from optional_deps import requires
+
 import fyers_auth as fa
 import render_state as rs
-import token_store as ts
-from token_store import TokenStore
+try:
+    import token_store as ts
+    from token_store import TokenStore
+except ModuleNotFoundError:
+    # cryptography (requirements.txt) missing: the @requires guards
+    # below skip every test in this module with the install step
+    # instead of the whole module erroring at import/collection.
+    ts = None
+    TokenStore = None
 
 CREDS = {
     'FYERS_CLIENT_ID': 'CLIENT1',
@@ -75,6 +86,7 @@ def fixed_time(monkey_time=1000000.0):
     return mock.patch.object(fa.time, 'time', return_value=monkey_time)
 
 
+@requires('pyotp')
 class RefreshFlowTests(unittest.TestCase):
     def test_refresh_flow_matches_legacy_requests(self):
         sess = FakeFyersSession()
@@ -114,6 +126,7 @@ class RefreshFlowTests(unittest.TestCase):
         self.assertNotIn('1234', str(cm.exception))
 
 
+@requires('cryptography')
 class TokenStoreTests(unittest.TestCase):
     def test_token_roundtrip_encrypted(self):
         store = make_store()
@@ -147,6 +160,7 @@ class TokenStoreTests(unittest.TestCase):
             TokenStore(store, enc_key=None, env={}).put_token({'access_token': 'AT1'})
 
 
+@requires('cryptography')
 class EngineIntegrationTests(unittest.TestCase):
     def _engine_with_store(self, token=None, enc_key=None, env_extra=None):
         import engine as e
@@ -307,6 +321,7 @@ class EngineIntegrationTests(unittest.TestCase):
             self.assertFalse(TokenStore(store, enc_key=key).get_circuit()['open'])
 
 
+@requires('cryptography')
 class BudgetStoreTests(unittest.TestCase):
     def _budget(self, trial=False, clock=None, store=None):
         import engine as e
