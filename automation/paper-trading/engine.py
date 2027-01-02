@@ -88,7 +88,10 @@ class DB:
  def _call_per_process(self,a):
   if self.test_database:a={**a,'test_database':self.test_database}
   try:r=subprocess.run(['node',str(ROOT/'db.mjs')],input=js(a),text=True,capture_output=True,timeout=self._call_timeout())
-  except subprocess.TimeoutExpired as ex:raise RuntimeError('HELPER_TIMEOUT') from ex
+  except subprocess.TimeoutExpired as ex:
+   try:log('db_helper_per_call_timeout',action=a.get('action'),timeout_seconds=self._call_timeout())
+   except Exception:pass
+   raise RuntimeError('HELPER_TIMEOUT') from ex
   if r.returncode:
    try:code=json.loads(r.stderr).get('code','Turso_operation_failed')
    except (ValueError,AttributeError):code='Turso_operation_failed'

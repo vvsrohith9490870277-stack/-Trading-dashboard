@@ -37,7 +37,7 @@ class Helper:
  def __init__(self,root,test_database,cfg,per_call,log=None,popen=subprocess.Popen,sleep=time.sleep,clock=time.monotonic):
   self.root,self.test_database,self.cfg,self.per_call=root,test_database,cfg,per_call
   self.log_fn,self.popen,self.sleep,self.clock=log,popen,sleep,clock
-  self.proc=None;self.lock=threading.RLock();self.pending={};self.ids=itertools.count(1);self.restarts=collections.deque();self.disabled_until=0.0;self.closed=False;self._planned_restart_pending=False
+  self.proc=None;self.lock=threading.RLock();self.write_lock=threading.Lock();self.pending={};self.ids=itertools.count(1);self.restarts=collections.deque();self.disabled_until=0.0;self.closed=False;self._planned_restart_pending=False
   self.stats={'helper_requests':0,'helper_ok':0,'fallbacks':0,'starts':0,'restarts':0,'planned_restarts':0,'resets':0,'retries':0,'timeouts':0,'errors':0,'write_unconfirmed':0}
   atexit.register(self.close)
  def log(self,event,**data):
@@ -112,9 +112,22 @@ class Helper:
   if proc is None or proc.poll() is not None:raise HelperUnavailable('not_running')
   rid=next(self.ids);slot={'event':threading.Event(),'result':None,'error':None};self.pending[rid]=slot
   try:
-   try:
-    with self.lock:proc.stdin.write(json.dumps({**req,'id':rid},default=str)+'\n');proc.stdin.flush()
-   except (OSError,ValueError):raise HelperUnavailable('pipe_refused')
+   # B14: bounded stdin write. A hung helper that stops reading
+   # stdin would otherwise block write/flush forever (pipe full),
+   # holding the lock and stalling the job before the response
+   # timeout even starts. On write timeout kill the helper and
+   # raise unknown-outcome (never retry a write blindly).
+   payload=json.dumps({**req,'id':rid},default=str)+'\n'
+   write_error=[]
+   def _write():
+    try:
+     with self.write_lock:proc.stdin.write(payload);proc.stdin.flush()
+    except Exception as ex:write_error.append(ex)
+   writer=threading.Thread(target=_write,name='db-helper-writer',daemon=True);writer.start();writer.join(timeout)
+   if writer.is_alive():
+    self.stats['timeouts']+=1;self.log('db_helper_write_timeout',action=req.get('action'),timeout_seconds=timeout);self._kill('write_timeout')
+    raise HelperError('HELPER_TIMEOUT',True,'unknown','helper')
+   if write_error:raise HelperUnavailable('pipe_refused')
    if not slot['event'].wait(timeout):
     self.stats['timeouts']+=1;self.log('db_helper_timeout',action=req.get('action'),timeout_seconds=timeout);self._kill('timeout')
     raise HelperError('HELPER_TIMEOUT',True,'unknown','helper')

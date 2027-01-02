@@ -678,10 +678,14 @@ def _run_node(root, payload, env, timeout_s):
     the request JSON on stdin, the response JSON on stdout. Raises
     TursoError with the sanitised code from db.mjs, never raw output
     (which could carry connection detail)."""
-    proc = subprocess.run(
-        ['node', 'db.mjs'], input=json.dumps(payload), text=True,
-        capture_output=True, cwd=str(root), env=env,
-        timeout=timeout_s)
+    try:
+        proc = subprocess.run(
+            ['node', 'db.mjs'], input=json.dumps(payload),
+            text=True, capture_output=True, cwd=str(root),
+            env=env, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        # Bounded, no retry: a timed-out write outcome is unknown.
+        raise TursoError('HELPER_TIMEOUT') from None
     if proc.returncode != 0:
         code = 'turso_operation_failed'
         try:
