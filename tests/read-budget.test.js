@@ -8,7 +8,7 @@ import {readFileSync,mkdtempSync,rmSync} from 'node:fs';import {tmpdir} from 'no
 import {createClient} from '@libsql/client';import {afterEach,describe,it,expect} from 'vitest';
 import {readDashboard,parseOptions,ROW_COUNT_CAP} from '../server/data.mjs';
 import {createHandler,VIEW_TTL_MS,ttlForView} from '../api/dashboard.js';
-import {LEDGER_COUNT_CAP,DASHBOARD_DAILY_SUMMARY_DDL,SUMMARY_BACKED_VIEWS,readDailySummary,readSummaryOrLive} from '../server/ledger-read.mjs';
+import {LEDGER_COUNT_CAP,ALERTS_DEFAULT_WINDOW_DAYS,EVENTS_DEFAULT_WINDOW_DAYS,DASHBOARD_DAILY_SUMMARY_DDL,SUMMARY_BACKED_VIEWS,readDailySummary,readSummaryOrLive} from '../server/ledger-read.mjs';
 
 const clients=[];afterEach(()=>clients.splice(0).forEach(({db,dir})=>{db.close();rmSync(dir,{recursive:true,force:true});}));
 async function fixture(){
@@ -119,6 +119,53 @@ describe('WP-52.5 ledger capped counts',()=>{
   expect(out.total).toBe(LEDGER_COUNT_CAP);
   expect(out.totalCapped).toBe(true);
   expect(out.rows).toHaveLength(25);
+ });
+ it('B27 rework alerts default 30 calendar days; scope=all unbounded; today is IST date(source_at); shape unchanged',async()=>{
+  expect(ALERTS_DEFAULT_WINDOW_DAYS).toBe(30);
+  expect(EVENTS_DEFAULT_WINDOW_DAYS).toBe(30);
+  expect(parseOptions({view:'events'}).scope).toBe('recent');
+  expect(parseOptions({view:'events',scope:'all'}).scope).toBe('all');
+  expect(parseOptions({view:'fills'}).scope).toBe('all');
+  expect(()=>parseOptions({view:'fills',scope:'recent'})).toThrow('BAD_REQUEST');
+  const db=await seeded(); // e1 on session 2026-11-13; capture now = 2026-11-14 IST
+  const ev=(id,session,source)=>db.execute({sql:"INSERT INTO paper_events(namespace,event_id,run_id,session_day,source_at,recorded_at,event_type,severity,outcome,strategy,symbol,data_json) VALUES('paper_v2',?,'r1',?,?,?,'risk_hit','WARN','recorded',1,'ABB-EQ','{}')",args:[id,session,source,source]});
+  await ev('edge-in','2026-10-16','2026-10-16T10:00:00Z');   // today-29 calendar days: inside 30
+  await ev('edge-out','2026-10-15','2026-10-15T10:00:00Z');  // today-30: outside
+  await ev('old','2026-10-01','2026-10-01T10:00:00Z');
+  await ev('future','2026-11-15','2026-11-15T10:00:00Z');
+  await ev('today-ist','2026-11-14','2026-11-13T20:00:00Z'); // 2026-11-14 01:30 IST
+  await ev('session-today-source-yesterday','2026-11-14','2026-11-13T10:00:00Z'); // IST 2026-11-13
+  const def=await capture(db,{view:'events'});
+  expect(def.out.total).toBe(4); // edge-in, e1, both session-today rows
+  expect(def.out.rows.map(r=>r.source_at)).toEqual(['2026-11-13T20:00:00Z','2026-11-13T10:00:00Z','2026-11-13T10:00:00Z','2026-10-16T10:00:00Z']);
+  expect(Object.keys(def.out).sort()).toEqual(['available','book','isArchive','limit','market','namespace','page','readAt','rows','total','totalCapped','view']);
+  const evSql=def.seen.filter(x=>/paper_events/.test(x.sql));
+  expect(evSql).toHaveLength(2); // capped count + page, both bounded
+  for(const q of evSql){
+   expect(q.sql).toContain('session_day>=? AND session_day<=?');
+   expect(q.args).toContain('2026-10-16');
+   expect(q.args).toContain('2026-11-14');
+   const lines=await plan(db,q);
+   expect(lines.some(l=>l.includes('SEARCH paper_events USING INDEX paper_events_session')),q.sql+'\n'+lines.join('\n')).toBe(true);
+   expect(lines.filter(l=>/^SCAN paper_events\b/.test(l)),lines.join('\n')).toEqual([]);
+  }
+  const all=await capture(db,{view:'events',scope:'all'});
+  expect(all.out.total).toBe(7); // unbounded on explicit demand, incl. old + future
+  for(const q of all.seen.filter(x=>/paper_events/.test(x.sql))){
+   expect(q.sql).not.toContain('session_day>=');
+   expect(q.sql).not.toContain('session_day=?');
+   expect(q.args).not.toContain('2026-10-16');
+  }
+  const today=await capture(db,{view:'events',scope:'today'});
+  expect(today.out.total).toBe(1); // IST date(source_at)=today only
+  expect(today.out.rows[0].source_at).toBe('2026-11-13T20:00:00Z');
+  for(const q of today.seen.filter(x=>/paper_events/.test(x.sql))){
+   expect(q.sql).toContain('session_day=?');
+   expect(q.sql).toContain("date(source_at,'+5 hours','+30 minutes')=?");
+   const lines=await plan(db,q);
+   expect(lines.some(l=>l.includes('SEARCH paper_events USING INDEX paper_events_session')),lines.join('\n')).toBe(true);
+   expect(lines.filter(l=>/^SCAN paper_events\b/.test(l))).toEqual([]);
+  }
  });
 });
 

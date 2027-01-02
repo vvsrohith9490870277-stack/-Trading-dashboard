@@ -108,6 +108,118 @@ class ProtectedCountsW52(unittest.TestCase):
         self.assertEqual(changed['paper_positions|paper_demo_v1'], (0, 1))
         self.assertEqual(changed['paper_fills|paper_v2'], (2, 3))
 
+    def test_b27_append_only_tables_not_counted_mutable_still_guarded(self):
+        # B27 read burn: counting protected rows in append-only
+        # audit/history tables scans 100K+ rows per call. They are
+        # excluded; mutable book/state tables and unclassified new
+        # tables are still counted (fail-closed).
+        self.conn.executescript(
+            """
+            CREATE TABLE paper_events(namespace TEXT, event_id TEXT);
+            CREATE TABLE paper_quote_audit(namespace TEXT, id INTEGER);
+            CREATE TABLE paper_qualifier_states(namespace TEXT,
+                                                bar_date TEXT);
+            CREATE TABLE brand_new_table(namespace TEXT, id INTEGER);
+            INSERT INTO paper_events VALUES ('paper_v2', 'e1');
+            INSERT INTO paper_quote_audit VALUES ('paper_v2', 1);
+            INSERT INTO paper_qualifier_states
+                VALUES ('paper_v2', '2026-12-16');
+            INSERT INTO brand_new_table VALUES ('paper_v2', 1);
+            """)
+        self.conn.commit()
+        counts = ar.protected_counts(self.ro)
+        for table in ('paper_events', 'paper_quote_audit',
+                      'paper_qualifier_states'):
+            self.assertFalse(
+                any(k.startswith(table + '|') for k in counts), table)
+            self.assertTrue(
+                all(table not in sql for sql in self.ro.statements
+                    if 'sqlite_master' not in sql), table)
+        self.assertEqual(counts['brand_new_table|paper_v2'], 1)
+        self.assertEqual(counts['paper_fills|paper_v2'], 2)
+        self.assertEqual(counts['paper_positions|paper_v1'], 1)
+        # A protected append-only insert does not trip the guard; a
+        # protected mutable-book insert still does.
+        self.conn.execute(
+            "INSERT INTO paper_events VALUES ('paper_v2', 'e2')")
+        self.conn.commit()
+        self.assertEqual(
+            ar.protected_changed(counts, ar.protected_counts(self.ro)),
+            {})
+        self.conn.execute(
+            "INSERT INTO paper_positions VALUES ('paper_v2', 'INFY')")
+        self.conn.commit()
+        changed = ar.protected_changed(
+            counts, ar.protected_counts(self.ro))
+        self.assertEqual(changed['paper_positions|paper_v2'], (0, 1))
+
+    def test_b27_money_ledger_tables_restored_and_cheap(self):
+        # B27 rework: closed trades / fill costs / cash credits /
+        # equity closes / DP debits move paper money, so they stay
+        # in protected_counts. Cheap because each PRIMARY KEY starts
+        # with namespace: the count is a PK-prefix seek, no SCAN.
+        money = {
+            'paper_closed_trades':
+                'CREATE TABLE paper_closed_trades(namespace TEXT NOT NULL,'
+                ' book TEXT NOT NULL, strategy INTEGER NOT NULL,'
+                ' trade_id TEXT NOT NULL, net_pnl_paise INTEGER NOT NULL,'
+                ' closed_at TEXT NOT NULL,'
+                ' PRIMARY KEY(namespace,book,trade_id))',
+            'paper_fill_costs':
+                'CREATE TABLE paper_fill_costs(namespace TEXT NOT NULL,'
+                ' fill_id INTEGER NOT NULL, day TEXT NOT NULL,'
+                ' PRIMARY KEY(namespace,fill_id))',
+            'paper_cash_credits':
+                'CREATE TABLE paper_cash_credits(namespace TEXT NOT NULL,'
+                ' strategy INTEGER NOT NULL, symbol TEXT NOT NULL,'
+                ' ex_date TEXT NOT NULL, kind TEXT NOT NULL,'
+                ' PRIMARY KEY(namespace,strategy,symbol,ex_date,kind))',
+            'paper_equity_closes':
+                'CREATE TABLE paper_equity_closes(namespace TEXT NOT NULL,'
+                ' book TEXT NOT NULL, strategy INTEGER NOT NULL,'
+                ' day TEXT NOT NULL,'
+                ' PRIMARY KEY(namespace,book,strategy,day))',
+            'paper_dp_debits':
+                'CREATE TABLE paper_dp_debits(namespace TEXT NOT NULL,'
+                ' day TEXT NOT NULL, isin TEXT NOT NULL,'
+                ' PRIMARY KEY(namespace,day,isin))',
+        }
+        for ddl in money.values():
+            self.conn.execute(ddl)
+        self.conn.execute(
+            "INSERT INTO paper_fill_costs VALUES ('paper_v2', 1,"
+            " '2027-01-02')")
+        self.conn.commit()
+        for table in money:
+            self.assertNotIn(table, ar.APPEND_ONLY_TABLES)
+        counts = ar.protected_counts(self.ro)
+        for table in money:
+            for ns in self.protected:
+                self.assertIn('%s|%s' % (table, ns), counts)
+        self.assertEqual(counts['paper_fill_costs|paper_v2'], 1)
+        # EQP: each money count seeks the namespace PK prefix.
+        placeholders = ','.join('?' * len(self.protected))
+        for table in money:
+            sql = ('SELECT namespace, COUNT(*) AS n FROM "%s" '
+                   'WHERE namespace IN (%s) GROUP BY namespace'
+                   % (table, placeholders))
+            lines = [r[3] for r in self.conn.execute(
+                'EXPLAIN QUERY PLAN ' + sql, tuple(self.protected))]
+            self.assertTrue(
+                any(l.startswith('SEARCH %s' % table) for l in lines),
+                (table, lines))
+            self.assertFalse(
+                any(l.startswith('SCAN %s' % table) for l in lines),
+                (table, lines))
+        # A protected money-ledger insert trips the guard.
+        self.conn.execute(
+            "INSERT INTO paper_cash_credits VALUES ('paper_v2', 1,"
+            " 'ABB-EQ', '2027-01-02', 'dividend')")
+        self.conn.commit()
+        changed = ar.protected_changed(
+            counts, ar.protected_counts(self.ro))
+        self.assertEqual(changed['paper_cash_credits|paper_v2'], (0, 1))
+
     def test_guard_quiet_on_adaptive_and_unprotected_changes(self):
         before = ar.protected_counts(self.ro)
         self.conn.execute(

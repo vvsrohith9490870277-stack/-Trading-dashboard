@@ -24,6 +24,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import read_budget as rb
+import read_budget_indexes as rbi
 import render_health as rh
 import render_jobs as rj
 import render_lease as rl
@@ -2032,7 +2033,8 @@ class Supervisor:
                 fields.get('box_conflict_check')
                 if self.mode == 'trial' else None),
             self_keepalive=getattr(self, 'self_keepalive_state', None),
-            surveillance_test=getattr(self, 'surveillance_test_state', None))
+            surveillance_test=getattr(self, 'surveillance_test_state', None),
+            indexes=rbi.last_ensure_result())
 
     def shutdown(self):
         self.stopping = True
