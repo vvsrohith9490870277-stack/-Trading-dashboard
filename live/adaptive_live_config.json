@@ -36,7 +36,11 @@
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "referer": "https://www.nseindia.com/",
     "fetch_retries": 3,
-    "fetch_via": "curl_http2"
+    "fetch_via": "curl_http2",
+    "vercel_bhavcopy_url": "https://tradingdashboard-rust.vercel.app/api/nse-bhavcopy",
+    "vercel_bhavcopy_secret_env": "NSE_BHAVCOPY_SECRET",
+    "vercel_bhavcopy_timeout_seconds": 30,
+    "vercel_bhavcopy_max_bytes": 5000000
   },
   "circuit_bands": {
     "status": "official_nse_sec_list_when_downloadable; fyers_live_quotes_not_used_in_adaptive",

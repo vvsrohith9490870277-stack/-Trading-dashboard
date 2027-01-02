@@ -217,3 +217,49 @@ class ArchiveVisibleToSimulationTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ProxyFallbackTests(unittest.TestCase):
+    def test_proxy_fetch_parses_valid_zip_and_sends_secret_header(self):
+        seen = {}
+        class Resp:
+            headers = {'x-bhavcopy-form': 'udiff'}
+            def read(self, n=-1):
+                return udiff_zip('2026-12-16')
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        def opener(request, timeout=None):
+            seen['url'] = request.full_url
+            seen['secret'] = request.get_header('X-nse-bhavcopy-secret')
+            seen['timeout'] = timeout
+            return Resp()
+        with tempfile.TemporaryDirectory() as t:
+            got = topup.fetch_via_proxy(
+                '2026-12-16', t, proxy_url='https://example.vercel.app/api/nse-bhavcopy',
+                secret='sekret', opener=opener, timeout=9, max_bytes=100000)
+        self.assertEqual(got['status'], 'ok')
+        self.assertEqual(got['rows'][0]['symbol'], 'AAA-EQ')
+        self.assertTrue(got['via_proxy'])
+        self.assertIn('date=2026-12-16', seen['url'])
+        self.assertEqual(seen['secret'], 'sekret')
+        self.assertEqual(seen['timeout'], 9)
+
+    def test_403_direct_fetch_falls_back_to_proxy_only(self):
+        calls = []
+        def direct(day):
+            calls.append(('direct', day))
+            return {'status': 'fetch_failed', 'error': 'udiff:HTTPError:403',
+                    'attempts': [{'form': 'udiff', 'http_status': 403, 'outcome': 'http_403'}]}
+        def proxy(day):
+            calls.append(('proxy', day))
+            return {'status': 'ok', 'source': 'NSE_BHAVCOPY_UDIFF', 'via_proxy': True,
+                    'rows': [{'symbol': 'AAA', 'series': 'EQ', 'close': 1}]}
+        fetch = topup.with_proxy_fallback(direct, proxy)
+        self.assertEqual(fetch('2026-12-16')['status'], 'ok')
+        self.assertEqual(calls, [('direct', '2026-12-16'), ('proxy', '2026-12-16')])
+        # 404/no_session must not hit the proxy (not yet published stays honest).
+        calls.clear()
+        fetch2 = topup.with_proxy_fallback(
+            lambda d: {'status': 'no_session', 'attempts': []}, proxy)
+        self.assertEqual(fetch2('2026-12-16')['status'], 'no_session')
+        self.assertEqual(calls, [])

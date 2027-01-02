@@ -37,7 +37,7 @@ Usage:
   archive_topup.py --estimate --from 2024-07-08 --to 2026-12-18 \
       --filled-dates 79                  # full-fill budget, no DB, no fetch
 """
-import argparse, json, sys, time
+import argparse, json, os, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -137,6 +137,90 @@ def estimate_budget(missing_dates, rows_per_date_low=ROWS_PER_DATE_LOW,
     }
 
 
+PROXY_SECRET_HEADER = 'x-nse-bhavcopy-secret'
+
+
+def fetch_via_proxy(day, raw_dir, proxy_url=None, secret=None, opener=None,
+                    timeout=None, max_bytes=None):
+    """Fetch one session file through the Vercel egress proxy (B10).
+
+    Direct NSE archive fetches from Render get HTTP 403 (Akamai); the
+    proxy only serves allowlisted official forms for ?date=YYYY-MM-DD.
+    Fail closed: no proxy URL or no secret -> fetch_failed, never an
+    unauthenticated or unbounded request. The downloaded file still
+    goes through parse_official_file, so its TradDt must match `day`.
+    """
+    cfg = bb.BF
+    proxy_url = proxy_url or os.environ.get('NSE_BHAVCOPY_PROXY_URL') or cfg.get('vercel_bhavcopy_url')
+    if not proxy_url:
+        return {'status': 'fetch_failed', 'error': 'bhavcopy_proxy_not_configured',
+                'attempts': [{'form': 'proxy', 'http_status': None, 'outcome': 'not_configured'}]}
+    if secret is None:
+        env_name = cfg.get('vercel_bhavcopy_secret_env') or 'NSE_BHAVCOPY_SECRET'
+        secret = os.environ.get(env_name) or os.environ.get('NSE_SURVEILLANCE_SECRET') or ''
+    if not secret:
+        return {'status': 'fetch_failed', 'error': 'bhavcopy_proxy_secret_unset',
+                'attempts': [{'form': 'proxy', 'http_status': None, 'outcome': 'secret_unset'}]}
+    timeout = int(timeout or cfg.get('vercel_bhavcopy_timeout_seconds') or 30)
+    max_bytes = int(max_bytes or cfg.get('vercel_bhavcopy_max_bytes') or 5_000_000)
+    url = proxy_url + ('&' if '?' in proxy_url else '?') + urllib.parse.urlencode({'date': day})
+    req = urllib.request.Request(url, headers={PROXY_SECRET_HEADER: secret,
+                                                'accept': 'application/zip,text/csv'})
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes + 1)
+            form = (resp.headers.get('x-bhavcopy-form') or 'udiff').strip()
+    except urllib.error.HTTPError as e:
+        status = 'no_session' if e.code == 404 else 'fetch_failed'
+        return {'status': status, 'error': f'bhavcopy_proxy_http_{e.code}',
+                'attempts': [{'form': 'proxy', 'http_status': e.code,
+                              'outcome': f'http_{e.code}'}]}
+    except Exception as e:
+        return {'status': 'fetch_failed',
+                'error': f'bhavcopy_proxy_{type(e).__name__}'[:160],
+                'attempts': [{'form': 'proxy', 'http_status': None, 'outcome': 'error'}]}
+    if not raw or len(raw) > max_bytes:
+        return {'status': 'fetch_failed', 'error': 'bhavcopy_proxy_bad_size',
+                'attempts': [{'form': 'proxy', 'http_status': 200, 'outcome': 'bad_size'}]}
+    names = {f: n for f, _u, n in bb.official_archive_candidates(day)}
+    name = names.get(form) or names['udiff']
+    raw_dir = Path(raw_dir); raw_dir.mkdir(parents=True, exist_ok=True)
+    dest = raw_dir / name
+    dest.write_bytes(raw)
+    try:
+        rows, raw_n, form2, source = bb.parse_official_file(dest, day)
+    except ValueError as e:
+        if 'mismatch' not in str(e) and dest.exists():
+            dest.unlink()
+        status = 'no_session' if 'mismatch' in str(e) else 'fetch_failed'
+        return {'status': status, 'error': str(e)[:160],
+                'attempts': [{'form': 'proxy', 'http_status': 200,
+                              'outcome': 'parse_error', 'error': str(e)[:160]}]}
+    return {'status': 'ok', 'form': form2, 'source': source, 'path': str(dest),
+            'rows': rows, 'rows_kept': len(rows), 'raw_rows': raw_n,
+            'from_cache': False, 'via_proxy': True,
+            'attempts': [{'form': 'proxy', 'http_status': 200, 'outcome': 'success'}]}
+
+
+def with_proxy_fallback(direct_fetch, proxy_fetch):
+    """Direct NSE first; proxy only when direct was refused (403/429).
+
+    404/no_session (not yet published) and successes never hit the
+    proxy, so publication honesty and request counts stay unchanged.
+    """
+    def fetch(day):
+        got = direct_fetch(day)
+        refused = got.get('status') == 'fetch_failed' and any(
+            a.get('http_status') in (403, 429) for a in got.get('attempts') or [])
+        if not refused:
+            return got
+        proxied = proxy_fetch(day)
+        proxied['attempts'] = list(got.get('attempts') or []) + list(proxied.get('attempts') or [])
+        return proxied
+    return fetch
+
+
 def run_topup(db, days, live=False, fetch=None, ingest=None, now_ist=None,
               max_dates=5, max_rows_per_date=6000, min_rows_per_date=100,
               max_total_rows=20000, raw_dir=None, gap=3.0, sleep=time.sleep):
@@ -175,9 +259,10 @@ def run_topup(db, days, live=False, fetch=None, ingest=None, now_ist=None,
         session = bb.NseBrowserSession(timeout=bb.BF['request_timeout_seconds'])
         session.warmup()
         raw = Path(raw_dir) if raw_dir else HERE.parent / bb.BF['raw_dir']
-        fetch = lambda d: bb.obtain_session_file(  # noqa: E731
+        direct = lambda d: bb.obtain_session_file(  # noqa: E731
             d, raw, session=session, timeout=bb.BF['request_timeout_seconds'],
             retries=int(bb.BF.get('fetch_retries') or 3), gap=gap)
+        fetch = with_proxy_fallback(direct, lambda d: fetch_via_proxy(d, raw))
     if ingest is None:
         ingest = lambda db_, rows, d, source: pit.ingest_bhavcopy_series(  # noqa: E731
             db_, rows, trade_date=d, source=source)
