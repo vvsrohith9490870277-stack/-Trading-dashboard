@@ -976,7 +976,7 @@ class ShadowRunnerTests(unittest.TestCase):
             blob = json.dumps(args, default=str)
             for ns in ('paper_v1', 'paper_v2', 'paper_demo_v1'):
                 self.assertNotIn(ns, blob)
-        self.assertEqual(set(self.out), {101, 102, 103, 104, 105, 106, 107, 108, 109})
+        self.assertEqual(set(self.out), {101, 102, 103, 104, 105, 106, 107, 108, 109, 201, 202, 203, 204, 205, 206, 207, 208})
         for s, r in self.out.items():
             self.assertEqual(r['status'], 'SHADOW_SIMULATED')
             self.assertEqual(r['mode'], 'shadow')
@@ -1004,7 +1004,7 @@ class ShadowRunnerTests(unittest.TestCase):
         daily = self.db.query('SELECT * FROM adaptive_candidate_daily')
         self.assertGreater(len(daily), 0)
         self.assertTrue(all(r['mode'] == 'shadow' and r['simulated'] == 1 for r in daily))
-        self.assertEqual({r['strategy'] for r in daily}, {101, 102, 103, 104, 105, 106, 107, 108, 109})
+        self.assertEqual({r['strategy'] for r in daily}, {101, 102, 103, 104, 105, 106, 107, 108, 109, 201, 202, 203, 204, 205, 206, 207, 208})
         trades = self.db.query('SELECT * FROM adaptive_candidate_trades')
         self.assertTrue(all(r['mode'] == 'shadow' and r['simulated'] == 1 for r in trades))
 

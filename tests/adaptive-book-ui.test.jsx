@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// J6 WP-52.7b adaptive book UI: 4th book (17 shadow+replay strategies),
+// J6 WP-52.7b adaptive book UI: 4th book (17 live paper+shadow strategies),
 // evidence toggle never summed, explicit N/A, Paper V2 exactly 7,
 // Top Picks unchanged. Fixtures mirror the paper_v2 overview shape + evidence.
 import {readFileSync} from 'node:fs';
@@ -45,7 +45,7 @@ describe('adaptive book registry (book.js / catalogue)', () => {
   it('is the 4th book with the exact label and banner book parsing', () => {
     expect(BOOKS).toEqual(['paper_v2', 'top_picks', 'paper_v1', 'adaptive']);
     expect(ADAPTIVE_BOOK).toBe('adaptive');
-    expect(ADAPTIVE_LABEL).toBe('Adaptive Engine · 17 strategies (shadow + replay)');
+    expect(ADAPTIVE_LABEL).toBe('Adaptive Engine · 17 strategies (live paper + shadow)');
     expect(bookFromSearch('?book=adaptive')).toBe('adaptive');
     expect(bookFromSearch('?book=ADAPTIVE')).toBe('paper_v2');
     expect(bookFromSearch('?book=adaptive_v1')).toBe('paper_v2');
@@ -71,7 +71,7 @@ describe('adaptive book registry (book.js / catalogue)', () => {
       expect(c.name).toBeTruthy();
       expect(c.family).toBeTruthy();
       expect(c.regime_fit).toMatchObject({bull: expect.any(String), bear: expect.any(String)});
-      expect(c.status).toBe(c.id >= 201 ? 'replay_only' : 'shadow');
+      expect(c.status).toBe('shadow'); // all 17 live from Mon 2027-01-04
       expect(strategyName(c.id)).not.toMatch(/^Strategy \d+$/);
       expect(FITNESS_MATRIX[c.id].name).not.toMatch(/definition pending/);
     }
@@ -92,7 +92,7 @@ describe('adaptive book registry (book.js / catalogue)', () => {
     }
   });
 
-  it('evidenceRows keeps replay and live-shadow separate, A-pack live-shadow is explicit N/A', () => {
+  it('evidenceRows keeps replay and live-shadow separate, missing A-pack rows are explicit N/A', () => {
     // Real Senior shape: evidence string + performance[]/strategies[].
     const live = evidenceRows(catalogue, fixture('overview-adaptive.json'), 'live_shadow');
     const replay = evidenceRows(catalogue, fixture('analytics-adaptive-replay.json'), 'replay');
@@ -106,7 +106,8 @@ describe('adaptive book registry (book.js / catalogue)', () => {
     expect(live.find(r => r.id === 102).netPnlPaise).not.toBe(1102 + 9102);
     for (const r of live.filter(r => r.id >= 201)) {
       expect(r.trades).toBeNull();
-      expect(r.missingReason).toMatch(/replay-only.*N\/A|N\/A.*replay-only/i);
+      expect(r.missingReason).toMatch(/N\/A|not available|no live shadow/i);
+      expect(r.status).toBe('shadow');
     }
     expect(replay.find(r => r.id === 208).trades).toBe(10);
     const none = evidenceRows(catalogue, null, 'replay');
@@ -117,16 +118,16 @@ describe('adaptive book registry (book.js / catalogue)', () => {
   it('candidateRows is registry-driven (17), not LIMIT 9', () => {
     const rows = candidateRows(catalogue, fixture('analytics-adaptive.json').adaptive.shadow_candidates);
     expect(rows.map(r => r.id)).toEqual(ADAPTIVE_IDS);
-    expect(rows.find(r => r.id === 201).missingReason).toMatch(/replay-only/);
+    expect(rows.find(r => r.id === 201).status).toBe('shadow');
   });
 });
 
 describe('adaptive book screens', () => {
-  it('portal switch + banner: exact research-only wording, API reads carry book=adaptive', async () => {
+  it('portal switch + banner: exact simulated-paper wording, API reads carry book=adaptive', async () => {
     const calls = mockNetwork({overviewByBook: {adaptive: fixture('overview-adaptive.json')}});
     window.history.replaceState(null, '', '/paper?book=adaptive');
     render(<Portal/>);
-    await screen.findByText('Research only: shadow/replay results, never orders; Paper V2 frozen strategies are not in this book.');
+    await screen.findByText('Simulated live paper + shadow, never real orders; Paper V2 frozen strategies are not in this book.');
     expect(screen.getAllByText(ADAPTIVE_LABEL).length).toBeGreaterThanOrEqual(2);
     const link = screen.getByRole('link', {name: /Adaptive Engine · 17 strategies/});
     expect(link.getAttribute('aria-current')).toBe('page');
@@ -252,7 +253,7 @@ describe('adaptive book screens', () => {
     const {container} = render(<Portal/>);
     await screen.findByText('Top Picks · 1/strategy (filtered paper_v2)');
     expect(container.querySelectorAll('.ad-sleeve')).toHaveLength(7);
-    expect(screen.queryByText(/Research only: shadow\/replay/)).toBeNull();
+    expect(screen.queryByText(/Simulated live paper \+ shadow/)).toBeNull();
   });
 
   const sleeveRow = (sleeve, label) => [...sleeve.querySelectorAll('.ad-sleeve-row')]
@@ -349,7 +350,9 @@ describe('AdaptiveEngine analytics pin + evidence toggle', () => {
     const analyticsCalls = calls.filter(u => u.includes('view=analytics'));
     expect(analyticsCalls.length).toBeGreaterThan(0);
     expect(analyticsCalls.some(u => !new URLSearchParams(u.split('?')[1]).has('book'))).toBe(true);
-    expect(analyticsCalls.some(u => { const q = new URLSearchParams(u.split('?')[1]); return q.get('book') === 'adaptive' && q.get('evidence') === 'live_shadow'; })).toBe(true);
+    expect(analyticsCalls.some(u => { const q = new URLSearchParams(u.split('?')[1]); return q.get('book') === 'adaptive' && q.get('evidence') === 'live_paper'; })).toBe(true);
+    // Default is Live paper (owner decision 1 Jan 2027); shadow stays one tap away.
+    expect(analyticsCalls.some(u => { const q = new URLSearchParams(u.split('?')[1]); return q.get('book') === 'adaptive' && q.get('evidence') === 'live_shadow'; })).toBe(false);
   });
 
   it('shows 17 candidates, toggle switches live-shadow to replay, never summed', async () => {
@@ -359,7 +362,8 @@ describe('AdaptiveEngine analytics pin + evidence toggle', () => {
     await screen.findByText('Adaptive candidates', {selector: 'h2'});
     expect(screen.getAllByText(/A1 Volume-confirmed/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/A8 Balanced/).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText(/replay only/i).length).toBeGreaterThanOrEqual(8);
+    expect(screen.queryByText(/replay only/i)).toBeNull();
+    expect(screen.getAllByText(/live paper \(simulated\)/i).length).toBeGreaterThanOrEqual(8);
     await act(async () => { fireEvent.click(screen.getByRole('tab', {name: /Replay/})); });
     expect(screen.getAllByText(/Replay evidence/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/never summed/).length).toBeGreaterThanOrEqual(1);

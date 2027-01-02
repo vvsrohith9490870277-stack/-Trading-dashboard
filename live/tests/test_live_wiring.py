@@ -555,7 +555,7 @@ class ShadowStepInEod(unittest.TestCase):
                                    shadow={'stdout': json.dumps(shadow_summary) + '\n'})
         self.assertEqual(out['status'], 'OK')
         calls = _non_regime_calls(calls)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)  # daily + shadow 101-109 + pack 201-208
         shadow_argv = calls[1]
         self.assertIn('candidate_shadow.py', shadow_argv[1])
         self.assertIn('--turso', shadow_argv)
@@ -583,7 +583,7 @@ class ShadowStepInEod(unittest.TestCase):
         out, calls = self._run_eod({'session_day': '2026-11-11', 'simulation_status': 'SIMULATED'},
                                    shadow={'returncode': 1, 'stdout': '', 'stderr': 'boom\nline2\n'})
         self.assertEqual(out['status'], 'FAILED')
-        self.assertEqual(len(_non_regime_calls(calls)), 2)
+        self.assertEqual(len(_non_regime_calls(calls)), 3)
         self.assertEqual(out['shadow']['status'], 'FAILED')
         self.assertEqual(out['shadow']['exit_code'], 1)
         self.assertIn('boom', ' '.join(out['shadow']['stderr_tail']))

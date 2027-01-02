@@ -50,7 +50,7 @@ export function strategyName(id) {
   const n = Number(id);
   return STRATEGY_NAMES[n - 1] ?? ADAPTIVE_STRATEGY_NAMES[n] ?? `Strategy ${id}`;
 }
-// Short code: S1-S7 frozen, C101-C109 shadow, A1-A8 replay-only.
+// Short code: S1-S7 frozen, C101-C109 + A1-A8 adaptive live.
 export function strategyCode(id) {
   const n = Number(id);
   if (n >= 1 && n <= 7) return `S${n}`;

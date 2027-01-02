@@ -5,7 +5,7 @@
 - eod (post-close, heavy): wait for Track A paper_eod(<day>) with ledger_reconciled (deadline from adaptive_policy),
   refresh the local market snapshot (read-only Turso), take protected-namespace row counts, run adaptive_daily.py in a
   scrubbed env with a memory cap, re-count, and fail loudly if any protected count changed. Then, only when the daily
-  step actually simulated, run candidate_shadow.py (registry candidates 101-109) with the Turso mirror, so the daily
+  step actually simulated, run candidate_shadow.py (101-109 main child, 201-208 pack child) with the Turso mirror, so the daily
   shadow check can read the results.
 - backfill (P1, minimal UDiFF era): guarded NSE Bhavcopy fetch into the LOCAL archive; refuses before the 11 Nov EOD.
 """
@@ -216,8 +216,9 @@ def shadow_child_env():
 
 
 def shadow_step(day, daily_report=None):
-    """Run the registry-candidate shadow evaluation (101-109) for one session
-    day and mirror the results to Turso.
+    """Run the main shadow evaluation (101-109) for one session day
+    and mirror the results to Turso. A1-A8 (201-208) run in the pack
+    child (pack_step) so no strategy is evaluated twice.
 
     Runs only when the daily step actually simulated (simulation_status ==
     'SIMULATED'): on a BLOCKED day the market snapshot is stale, so the
@@ -240,6 +241,8 @@ def shadow_step(day, daily_report=None):
                         '--db', str(HERE.parent / CFG['adaptive_db']),
                         '--session', day,
                         '--market-sqlite', str(STATE / 'market.sqlite'),
+                        '--strategies',
+                        ','.join(str(i) for i in range(101, 110)),
                         '--turso'],
                        env=shadow_child_env(), capture_output=True, text=True, preexec_fn=limits)
     if p.returncode:
@@ -304,8 +307,8 @@ def regime_step(day, publisher_fn=None):
 
 
 # WP-52.9a evening steps (contracts C5/C6): after the C101-C109 shadow
-# child, the A-pack child (only if a 201-208 entry is live_shadow --
-# never in W52), then the Adaptive Top Picks publisher and the
+# child, the A-pack child (201-208 live_shadow from Mon 2027-01-04,
+# VVS 2027-01-01), then the Adaptive Top Picks publisher and the
 # dashboard_daily_summary writer. Each step is fail-soft and reported
 # in the flat final JSON; none can fail adaptive_eod, and
 # simulation_status stays the last key (JM-8). Publisher/summary
@@ -321,13 +324,21 @@ def fail_soft_step(name, fn, day):
                 'error_code': type(e).__name__}
 
 
-def pack_step(day, registry=None, runner_fn=None):
-    """A-pack child (C5): started ONLY if a 201-208 registry entry is
-    live_shadow. All are replay_only in W52, so it never starts."""
+def pack_step(day, registry=None, runner_fn=None, daily_report=None):
+    """A-pack child (C5): 201-208 live_shadow entries, started only
+    when the daily step actually simulated -- on a BLOCKED_STALE_INPUT
+    day the snapshot is stale, so no A-pack shadow rows are written
+    from it (same rule as shadow_step)."""
     import adaptive_top_picks as atp
     ids = atp.live_shadow_pack_ids(registry)
     if not ids:
-        return {'status': 'SKIPPED', 'reason': 'a_pack_replay_only_w52',
+        return {'status': 'SKIPPED', 'reason': 'a_pack_none_live_shadow',
+                'started': []}
+    if daily_report is not None and \
+            daily_report.get('simulation_status') != 'SIMULATED':
+        return {'status': 'SKIPPED', 'reason': 'daily_not_simulated',
+                'simulation_status': daily_report.get(
+                    'simulation_status'),
                 'started': []}
     if runner_fn is not None:
         runner_fn(ids)
@@ -461,6 +472,14 @@ def _top_pick_inputs(day):
         conn.close()
     frames, signals = {}, {}
     universe = bars
+    # C106 sector-adjusted rank needs the symbol->sector map; without
+    # it candidate_signals(106) can never enter. Fail-soft: no map
+    # means 106 simply produces no pick that evening.
+    try:
+        import candidate_shadow as _cs
+        sector_map = _cs.load_universe_sector_map()
+    except Exception:  # noqa: BLE001
+        sector_map = None
     for symbol, frame in bars.groupby('symbol'):
         frame = frame.reset_index(drop=True)
         if str(frame['trade_date'].iloc[-1]) != str(day):
@@ -472,7 +491,8 @@ def _top_pick_inputs(day):
         picked = []
         for symbol, frame in frames.items():
             try:
-                out = ac.candidate_signals(sid, frame, universe=universe)
+                out = ac.candidate_signals(sid, frame, universe=universe,
+                                           sector_map=sector_map)
             except Exception:  # noqa: BLE001 - one symbol never sinks it
                 continue
             entry = out.get('entry_condition') if isinstance(out, dict) \
@@ -573,10 +593,12 @@ def eod(day, no_wait=False, ro=None):
         out['daily'] = json.loads(p.stdout.strip().splitlines()[-1])
     with _timed(timings, 'shadow'):
         out['shadow'] = shadow_step(day, out.get('daily'))
-    # WP-52.9a: A-pack (never in W52), picks publisher, summary --
+    # WP-52.9a: A-pack (201-208), picks publisher, summary --
     # each fail-soft and reported flat; simulation_status stays last.
     with _timed(timings, 'a_pack'):
-        out['a_pack'] = fail_soft_step('a_pack', pack_step, day)
+        out['a_pack'] = fail_soft_step(
+            'a_pack',
+            lambda d: pack_step(d, daily_report=out.get('daily')), day)
     with _timed(timings, 'adaptive_top_picks'):
         out['adaptive_top_picks'] = top_picks_step(day)
     with _timed(timings, 'adaptive_summary'):

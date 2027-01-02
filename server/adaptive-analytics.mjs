@@ -9,9 +9,10 @@
 // fill job). Paper fills are simulated only, never broker/paper_v2.
 // Views that need orders,
 // fills, quotes or engine runs are explicit N/A — the shadow book has
-// no orders, so nothing is invented for them. A1-A8 (201-208) are
-// replay_only in W52 and never started; their live_shadow rows simply
-// do not exist yet and read as empty, not zero-filled performance.
+// no orders, so nothing is invented for them. All 17 strategies
+// (101-109, 201-208) are live shadow + live paper from Mon
+// 2027-01-04 (VVS 2027-01-01); a strategy with no rows yet reads as
+// empty, not zero-filled performance.
 // Every query is a namespace/PK seek with an explicit LIMIT; each view
 // runs at most 2 statements here (+1 summary probe in server/data.mjs).
 // Overview reads trades aggregates + latest daily equity in one UNION
@@ -52,6 +53,9 @@ export const ADAPTIVE_SQL = Object.freeze({
   analyticsDaily: DAILY,
   positionsCount: `SELECT COUNT(*) AS total FROM (SELECT 1 FROM adaptive_candidate_trades WHERE ${OPEN_WHERE} LIMIT ${COUNT_CAP})`,
   positionsRows: `SELECT strategy,symbol,qty,entry_price,entry_date FROM adaptive_candidate_trades WHERE ${OPEN_WHERE} ORDER BY strategy,symbol,entry_date LIMIT ? OFFSET ?`,
+  // Same page of open rows, each LEFT JOINed to its latest stored daily close
+  // (one statement, so the marks add no extra read; owner decision 1 Jan 2027).
+  positionsRowsMarked: `SELECT p.strategy,p.symbol,p.qty,p.entry_price,p.entry_date,d.close AS mark_close,d.trade_date AS mark_date FROM (SELECT strategy,symbol,qty,entry_price,entry_date FROM adaptive_candidate_trades WHERE ${OPEN_WHERE} ORDER BY strategy,symbol,entry_date LIMIT ? OFFSET ?) p LEFT JOIN daily_ohlcv d ON d.rowid=(SELECT x.rowid FROM daily_ohlcv x WHERE x.symbol=p.symbol ORDER BY x.trade_date DESC LIMIT 1) LIMIT ?`,
   tradesCount: `SELECT COUNT(*) AS total FROM (SELECT 1 FROM adaptive_candidate_trades WHERE ${CLOSED_WHERE} LIMIT ${COUNT_CAP})`,
   tradesRows: `SELECT strategy,symbol,qty,entry_price,exit_price,entry_date,exit_date,net_pnl_paise FROM adaptive_candidate_trades WHERE ${CLOSED_WHERE} ORDER BY exit_date DESC,strategy,symbol LIMIT ? OFFSET ?`,
 });
@@ -134,16 +138,51 @@ async function readAggregates(select, ns, mode) {
   ]);
   return {...aggregates(tradeRows), daily: dailyPoints(dailyRows)};
 }
-const positionRow = r => ({
-  strategy: int(r.strategy), symbol: r.symbol, qty: int(r.qty),
-  entry_price: num(r.entry_price), entry_at: r.entry_date,
-  high_water: null, mark_price: null, mark_at: null, updated_at: null,
-  mark_age_seconds: null, mark_stale: true, mark_state: 'missing',
-  unrealized_pnl: null, unrealized_pct: null,
+// Marks (owner decision 1 Jan 2027): the latest stored daily_ohlcv close
+// per open symbol, labelled as a daily close, never a live price. One
+// batched statement for all open symbols; each symbol is a
+// (symbol, trade_date) index seek for its newest bar.
+export const MARK_BASIS = 'daily_close';
+export const MARK_BASIS_LABEL = 'Latest stored daily close (not a live price)';
+// Marks joined in the positions statement. If daily_ohlcv is not readable,
+// fall back to the plain positions read: marks stay missing, never invented.
+async function selectMarked(select, args, plain) {
+  try { return await select(ADAPTIVE_SQL.positionsRowsMarked, args); }
+  catch (e) {
+    if (missingTable(e) || /daily_ohlcv/i.test(String(e?.message ?? ''))) {
+      try { return await plain(); } catch (e2) { if (missingTable(e2)) return []; throw e2; }
+    }
+    throw e;
+  }
+}
+function marksFromJoined(rows) {
+  const marks = new Map();
+  for (const m of rows) {
+    const close = num(m.mark_close);
+    if (typeof m.symbol === 'string' && close !== null && close > 0) marks.set(m.symbol, {close, trade_date: typeof m.mark_date === 'string' ? m.mark_date.slice(0, 10) : null});
+  }
+  return marks;
+}
+const round2 = v => Math.round(v * 100) / 100;
+const positionRow = (r, marks = new Map()) => {
+  const qty = int(r.qty), entry = num(r.entry_price);
+  const mark = marks.get(r.symbol) ?? null;
+  const unreal = mark && qty !== null && entry !== null ? round2((mark.close - entry) * qty) : null;
+  return {
+  strategy: int(r.strategy), symbol: r.symbol, qty,
+  entry_price: entry, entry_at: r.entry_date,
+  high_water: null, mark_price: mark ? mark.close : null,
+  mark_at: mark ? mark.trade_date : null, mark_date: mark ? mark.trade_date : null,
+  mark_basis: mark ? MARK_BASIS : null, mark_basis_label: mark ? MARK_BASIS_LABEL : null,
+  updated_at: null,
+  mark_age_seconds: null, mark_stale: !mark, mark_state: mark ? 'daily_close' : 'missing',
+  unrealized_pnl: unreal,
+  unrealized_pct: unreal !== null && entry > 0 ? round2((mark.close - entry) / entry * 100) : null,
   cost_basis: num(r.entry_price) !== null && int(r.qty) !== null ? num(r.entry_price) * int(r.qty) : null,
-  market_value: null, industry: instruments[r.symbol]?.industry ?? null,
+  market_value: mark && qty !== null ? round2(mark.close * qty) : null, industry: instruments[r.symbol]?.industry ?? null,
   pending_exit: null, pending_exit_since: null, exit_plan: null, entry_pause: null, entry_signal: null,
-});
+  };
+};
 
 export async function readAdaptiveView(options, select, now, market, day) {
   const evidence = options.evidence ?? 'live_shadow';
@@ -156,11 +195,20 @@ export async function readAdaptiveView(options, select, now, market, day) {
   if (options.view === 'overview') {
     const [aggDailyRows, openRows] = await Promise.all([
       safeSelect(select, OVERVIEW_AGG_DAILY, [ns, mode, ns, mode]),
-      safeSelect(select, ADAPTIVE_SQL.overviewPositions, [ns, mode, null, null, null, null, 20, 0]),
+      selectMarked(select, [ns, mode, null, null, null, null, 20, 0, 20], () => select(ADAPTIVE_SQL.overviewPositions, [ns, mode, null, null, null, null, 20, 0])),
     ]);
+    const overviewMarks = marksFromJoined(openRows);
+    const marked = openRows.map(r => positionRow(r, overviewMarks));
+    const missingMarks = marked.filter(p => p.mark_price === null).length;
     const tradeRows = aggDailyRows.filter(r => r.kind === 'trade');
     const dailyRows = aggDailyRows.filter(r => r.kind === 'daily');
     const {per, totals, averageHoldDays} = aggregates(tradeRows);
+    // Unrealized total only when every open position is in the marked
+    // page (17 sleeves, page 20) and every mark is present; a partial
+    // page or a missing mark stays null, never a partial sum.
+    const unrealizedTotal = totals.open_positions === 0 ? 0
+      : (marked.length >= totals.open_positions && !missingMarks
+        ? round2(marked.reduce((a, p) => a + p.unrealized_pnl, 0)) : null);
     const latestEquity = latestEquityByStrategy(dailyRows);
     const history = dailyPoints(dailyRows);
     const hasShadowRows = dailyRows.length > 0 || totals.closed_trades > 0 || totals.open_positions > 0;
@@ -193,9 +241,10 @@ export async function readAdaptiveView(options, select, now, market, day) {
         closedTrades: totals.closed_trades,
         todayFills: isPaper ? openRows.filter(r => r.entry_date === day).length : 0,
         openPositions: totals.open_positions, realized: totals.net_pnl_paise / 100,
-        unrealized: totals.open_positions ? null : 0,
-        total: totals.open_positions ? null : totals.net_pnl_paise / 100,
-        daily: null, staleMarks: totals.open_positions, missingMarks: totals.open_positions,
+        unrealized: unrealizedTotal,
+        total: unrealizedTotal === null ? null : round2(totals.net_pnl_paise / 100 + unrealizedTotal),
+        daily: null, staleMarks: missingMarks, missingMarks,
+        mark_basis: MARK_BASIS, mark_basis_label: MARK_BASIS_LABEL,
         pendingSignals: 0,
         equity: shadow.equity, equity_paise: shadow.equity_paise,
       },
@@ -204,7 +253,7 @@ export async function readAdaptiveView(options, select, now, market, day) {
         winRate: totals.closed_trades ? totals.wins / totals.closed_trades * 100 : null,
         averageHoldDays, matchedClosures: totals.closed_trades,
       },
-      signalsToday: 0, demoTrades: [], positions: openRows.map(positionRow),
+      signalsToday: 0, demoTrades: [], positions: marked,
       performance: per.map(p => ({
         strategy: p.strategy, closedTrades: p.closed_trades,
         winRate: p.closed_trades ? p.wins / p.closed_trades * 100 : null,
@@ -302,13 +351,16 @@ export async function readAdaptiveView(options, select, now, market, day) {
     const args = [ns, mode, strategy, strategy, scopeDay, scopeDay];
     const [count, rows] = await Promise.all([
       safeSelect(select, isPositions ? ADAPTIVE_SQL.positionsCount : ADAPTIVE_SQL.tradesCount, args),
-      safeSelect(select, isPositions ? ADAPTIVE_SQL.positionsRows : ADAPTIVE_SQL.tradesRows,
-        [...args, options.limit, (options.page - 1) * options.limit]),
+      isPositions
+        ? selectMarked(select, [...args, options.limit, (options.page - 1) * options.limit, options.limit], () => select(ADAPTIVE_SQL.positionsRows, [...args, options.limit, (options.page - 1) * options.limit]))
+        : safeSelect(select, ADAPTIVE_SQL.tradesRows, [...args, options.limit, (options.page - 1) * options.limit]),
     ]);
     const total = int(count[0]?.total) ?? 0;
     const pageHead = {...head, view: options.view, page: options.page, limit: options.limit, total};
     if (isPositions) {
-      return {...pageHead, pausesAvailable: false, rows: rows.map(positionRow)};
+      const marks = marksFromJoined(rows);
+      return {...pageHead, pausesAvailable: false, mark_basis: MARK_BASIS,
+        mark_basis_label: MARK_BASIS_LABEL, rows: rows.map(r => positionRow(r, marks))};
     }
     return {
       ...pageHead, totalCapped: total >= COUNT_CAP, costsAvailable: false, stopEventsAvailable: false,

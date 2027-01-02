@@ -6,7 +6,7 @@ describe('portal book allowlist', () => {
   it('pins the active book to paper_v2 and the archive to paper_v1', () => {
     expect(BOOKS).toEqual(['paper_v2', 'top_picks', 'paper_v1', 'adaptive']);
     expect(ADAPTIVE_BOOK).toBe('adaptive');
-    expect(ADAPTIVE_LABEL).toBe('Adaptive Engine · 17 strategies (shadow + replay)');
+    expect(ADAPTIVE_LABEL).toBe('Adaptive Engine · 17 strategies (live paper + shadow)');
     expect(strategiesFor('adaptive')).toHaveLength(17);
     expect(strategiesFor('paper_v2')).toEqual([1, 2, 3, 4, 5, 6, 7]);
     expect(ACTIVE_BOOK).toBe('paper_v2');

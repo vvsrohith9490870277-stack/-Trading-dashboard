@@ -135,7 +135,7 @@ def _fixture(strategy, mode='exit'):
 
 
 class RegistryTests(unittest.TestCase):
-    def test_a_pack_replay_only_and_ids_unique(self):
+    def test_a_pack_live_shadow_and_ids_unique(self):
         self.assertEqual(sorted(ac.CANDIDATE_STRATEGIES),
                          list(range(101, 110)) + list(range(201, 209)))
         all_ids = ac.all_strategy_ids()
@@ -144,11 +144,10 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(set(all_ids),
                          set(range(1, 8)) | set(range(101, 110))
                          | set(range(201, 209)))
-        for s in range(201, 209):
-            self.assertEqual(ac.CANDIDATE_STRATEGIES[s]['status'], 'replay_only')
-        for s in range(101, 110):
-            self.assertNotEqual(ac.CANDIDATE_STRATEGIES[s]['status'],
-                                'replay_only')
+        # All 17 live shadow + live paper from Mon 2027-01-04.
+        for s in list(range(101, 110)) + list(range(201, 209)):
+            self.assertEqual(ac.CANDIDATE_STRATEGIES[s]['status'],
+                             'shadow')
 
     def test_registry_summary_shape(self):
         summary = ac.registry_summary()
@@ -165,10 +164,12 @@ class RegistryTests(unittest.TestCase):
         families = [summary[s]['family'] for s in range(201, 209)]
         self.assertEqual(len(set(families)), 8)
 
-    def test_live_shadow_default_excludes_a_pack(self):
+    def test_live_shadow_default_includes_all_17(self):
         import candidate_shadow as cs
-        self.assertEqual(cs.default_strategies(), list(range(101, 110)))
-        self.assertEqual(ac.live_shadow_strategies(), list(range(101, 110)))
+        all17 = list(range(101, 110)) + list(range(201, 209))
+        self.assertEqual(cs.default_strategies(), all17)
+        self.assertEqual(ac.live_shadow_strategies(), all17)
+        self.assertEqual(ac.replay_only_strategies(), [])
         self.assertEqual(cs.parse_strategies('201,202'), [201, 202])
         self.assertEqual(cs.parse_strategies(' 202, 201,202 '), [201, 202])
         with self.assertRaises(ValueError):

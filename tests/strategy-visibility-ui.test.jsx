@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // 2026-12-23 visibility fixes, UI side: live-paper evidence kind is
-// selectable and never summed; 201-208 stay replay-only with an honest
-// reason; prefilter summary shows derived counts, not hard-coded ones.
+// selectable and never summed; all 17 live paper from Mon 2027-01-04
+// with an honest N/A reason when a sleeve has no fill yet; prefilter summary shows derived counts, not hard-coded ones.
 import {afterEach,describe,it,expect,vi} from 'vitest';
 import {cleanup,fireEvent,render,screen} from '@testing-library/react';
 import {EVIDENCE_KINDS,evidenceLabel,evidenceRows} from '../src/portal/adaptive';
@@ -20,17 +20,19 @@ describe('live paper evidence kind',()=>{
   expect(onChange).toHaveBeenCalledWith('live_paper');
   expect(screen.getByText(/never summed with the other evidence kinds/)).toBeVisible();
  });
- it('paper fills are active rows; 201-208 and no-fill strategies stay honest N/A',()=>{
+ it('paper fills are active rows incl. 201-208; no-fill strategies stay honest N/A',()=>{
   const payload={evidence:'live_paper',performance:[
    {strategy:101,closedTrades:0,winRate:null,realized:0,openPositions:1,netPnlPaise:0,equityPaise:null,tradeDate:null},
    {strategy:102,closedTrades:0,winRate:null,realized:0,openPositions:1,netPnlPaise:0,equityPaise:null,tradeDate:null},
    {strategy:103,closedTrades:0,winRate:null,realized:0,openPositions:1,netPnlPaise:0,equityPaise:null,tradeDate:null},
+   {strategy:205,closedTrades:0,winRate:null,realized:0,openPositions:1,netPnlPaise:0,equityPaise:null,tradeDate:null},
   ]};
   const rows=evidenceRows(null,payload,'live_paper');
   expect(rows).toHaveLength(17);
-  expect(rows.filter(r=>r.openPositions===1).map(r=>r.id)).toEqual([101,102,103]);
+  expect(rows.filter(r=>r.openPositions===1).map(r=>r.id)).toEqual([101,102,103,205]);
   expect(rows.find(r=>r.id===104).missingReason).toMatch(/no live paper fill/);
-  expect(rows.find(r=>r.id===201).missingReason).toMatch(/replay-only — no live paper fill/);
+  expect(rows.find(r=>r.id===201).missingReason).toMatch(/no live paper fill for this strategy yet/);
+  expect(rows.find(r=>r.id===205).missingReason).toBeNull();
   // A shadow payload must never render as paper evidence (never summed).
   const mismatched=evidenceRows(null,{...payload,evidence:'live_shadow'},'live_paper');
   expect(mismatched.every(r=>r.openPositions===null)).toBe(true);

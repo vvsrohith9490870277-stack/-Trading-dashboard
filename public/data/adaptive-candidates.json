@@ -2,7 +2,7 @@
   "_provenance": {
     "generated_from": "J5 branch feat/adaptive-pack-a-w52 (07a039b) automation/paper-trading/adaptive_candidates.py registry_summary()",
     "generated_by": "git show feat/adaptive-pack-a-w52:automation/paper-trading/adaptive_candidates.py > /tmp/j5reg/adaptive_candidates.py; cp automation/paper-trading/strategy_fitness.json /tmp/j5reg/; python3 -c import registry_summary, dump {candidates: [summary[k] for k in sorted(summary)]} (J6, 2026-12-18); no metrics in this file, only registry facts",
-    "status": "101-109 shadow; 201-208 replay_only (A1-A8, provisional until Gate G1); candidates never place orders and Paper V2 frozen strategies 1-7 are not in this book",
+    "status": "all 17 shadow + simulated live paper from Mon 2027-01-04 (VVS 2027-01-01); candidates never place real orders and Paper V2 frozen strategies 1-7 are not in this book",
     "note": "registry_summary() returns the 17 adaptive candidates; all_strategy_ids() is 24 including frozen 1-7, which are deliberately excluded here"
   },
   "candidates": [
@@ -255,7 +255,7 @@
       "tier": "trend",
       "warm_start_days": 200,
       "family": "volume_breakout",
-      "status": "replay_only",
+      "status": "shadow",
       "params": {
         "breakout_lookback": 55,
         "exit_lookback": 20,
@@ -268,7 +268,7 @@
         "type": "protective_stop",
         "definition": "Exit at entry close - 2.0 x ATR(14) at entry, or below the prior 20-session low."
       },
-      "notes": "Replay-only. Close above the prior 55-session high, above SMA200, volume above 1.5x its 20-session average.",
+      "notes": "Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). Close above the prior 55-session high, above SMA200, volume above 1.5x its 20-session average.",
       "regime_fit": {
         "bull": "best",
         "pullback": "partial",
@@ -283,7 +283,7 @@
       "tier": "fast_swing",
       "warm_start_days": 200,
       "family": "pullback_reclaim",
-      "status": "replay_only",
+      "status": "shadow",
       "params": {
         "sma_fast": 20,
         "sma_mid": 50,
@@ -299,7 +299,7 @@
         "type": "protective_stop",
         "definition": "Exit at entry close - 1.5 x ATR(14) at entry, RSI14 above 70, or below SMA20."
       },
-      "notes": "Replay-only. Pullback reclaim: cross above SMA20 while above SMA50 above SMA200, RSI14 40-65.",
+      "notes": "Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). Pullback reclaim: cross above SMA20 while above SMA50 above SMA200, RSI14 40-65.",
       "regime_fit": {
         "bull": "partial",
         "pullback": "best",
@@ -314,7 +314,7 @@
       "tier": "fast_swing",
       "warm_start_days": 200,
       "family": "range_mean_reversion",
-      "status": "replay_only",
+      "status": "shadow",
       "params": {
         "williams_period": 14,
         "williams_entry": -80,
@@ -328,7 +328,7 @@
         "type": "protective_stop",
         "definition": "Exit at entry close - 1.5 x ATR(14) at entry, or at/above SMA20."
       },
-      "notes": "Replay-only. %R(14) crosses up through -80 while price is within 5% of SMA200.",
+      "notes": "Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). %R(14) crosses up through -80 while price is within 5% of SMA200.",
       "regime_fit": {
         "bull": "partial",
         "pullback": "partial",
@@ -343,7 +343,7 @@
       "tier": "trend",
       "warm_start_days": 200,
       "family": "strength_breakout",
-      "status": "replay_only",
+      "status": "shadow",
       "params": {
         "lookback": 63,
         "min_return_63": 0.15,
@@ -356,7 +356,7 @@
         "type": "protective_stop",
         "definition": "Exit at entry close - 2.5 x ATR(14) at entry, or below SMA50."
       },
-      "notes": "Replay-only. New 63-session high with at least +15% over 63 sessions, SMA50 above SMA200.",
+      "notes": "Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). New 63-session high with at least +15% over 63 sessions, SMA50 above SMA200.",
       "regime_fit": {
         "bull": "best",
         "pullback": "partial",
@@ -371,7 +371,7 @@
       "tier": "fast_swing",
       "warm_start_days": 60,
       "family": "volatility_contraction_breakout",
-      "status": "replay_only",
+      "status": "shadow",
       "params": {
         "nr_lookback": 7,
         "nr_recent_sessions": 3,
@@ -385,7 +385,7 @@
         "type": "protective_stop",
         "definition": "Exit at entry close - 1.5 x ATR(14) at entry, or below SMA10."
       },
-      "notes": "Replay-only. Narrowest range in 7 sessions within the last 3, then close above the prior 10-session high above SMA50.",
+      "notes": "Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). Narrowest range in 7 sessions within the last 3, then close above the prior 10-session high above SMA50.",
       "regime_fit": {
         "bull": "best",
         "pullback": "partial",
@@ -400,7 +400,7 @@
       "tier": "trend",
       "warm_start_days": 200,
       "family": "low_volatility_trend",
-      "status": "replay_only",
+      "status": "shadow",
       "params": {
         "sma_mid": 50,
         "sma_trend": 200,
@@ -413,7 +413,7 @@
         "type": "protective_stop",
         "definition": "Exit at entry close - 1.5 x ATR(14) at entry, or below SMA50."
       },
-      "notes": "Replay-only. Cross above SMA50, above SMA200, 20-session annualised volatility below 25%.",
+      "notes": "Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). Cross above SMA50, above SMA200, 20-session annualised volatility below 25%.",
       "regime_fit": {
         "bull": "best",
         "pullback": "partial",
@@ -428,7 +428,7 @@
       "tier": "fast_swing",
       "warm_start_days": 60,
       "family": "gap_momentum",
-      "status": "replay_only",
+      "status": "shadow",
       "params": {
         "gap_min": 0.02,
         "volume_mult": 1.5,
@@ -441,7 +441,7 @@
         "type": "protective_stop",
         "definition": "Exit at entry close - 2.0 x ATR(14) at entry, or below SMA10."
       },
-      "notes": "Replay-only. Gap up at least 2%, close above open and SMA50, volume above 1.5x its 20-session average.",
+      "notes": "Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). Gap up at least 2%, close above open and SMA50, volume above 1.5x its 20-session average.",
       "regime_fit": {
         "bull": "best",
         "pullback": "partial",
@@ -456,7 +456,7 @@
       "tier": "trend",
       "warm_start_days": 200,
       "family": "multi_factor_score",
-      "status": "replay_only",
+      "status": "shadow",
       "params": {
         "score_entry": 4,
         "score_exit": 1,
@@ -471,7 +471,7 @@
         "type": "protective_stop",
         "definition": "Exit at entry close - 2.0 x ATR(14) at entry, or score at/below 1."
       },
-      "notes": "Replay-only. Score of trend, SMA alignment, RSI14 50-70, MACD histogram and volume; enter on transition to at least 4 of 5.",
+      "notes": "Live paper + shadow from Mon 2027-01-04 (VVS 2027-01-01). Score of trend, SMA alignment, RSI14 50-70, MACD histogram and volume; enter on transition to at least 4 of 5.",
       "regime_fit": {
         "bull": "partial",
         "pullback": "partial",

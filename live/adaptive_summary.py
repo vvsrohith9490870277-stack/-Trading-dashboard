@@ -8,8 +8,8 @@ computed_at) so the dashboard serves daily views from one PK seek
 
 Evidence is never summed: one call writes exactly one evidence source
 ('live_shadow' -> stored mode 'shadow', 'replay' -> mode 'replay'),
-namespace 'adaptive_v1' only. A1-A8 (201-208) are replay_only in W52
-and never started; they appear as empty registry rows.
+namespace 'adaptive_v1' only. All 17 strategies (101-109, 201-208)
+are live shadow from Mon 2027-01-04 (VVS 2027-01-01).
 
 This module is NOT called yet: adaptive_eod wiring lands in WP-52.9a
 (S6), and the DDL below is Gate-G1 code only -- it must not be applied

@@ -1,7 +1,9 @@
 """Candidate shadow runner (B3 + WP-52.8): evaluate registry challengers
-101-109 in shadow / observation mode only. Replay-only A1-A8 (201-208)
-are excluded from the default and run only when explicitly listed
-(--strategies 201,202); the live schedule never runs them.
+all 17 candidates (101-109 and A1-A8 201-208) in shadow /
+observation mode. VVS approved 2027-01-01: 201-208 join live shadow
+and live paper from Mon 2027-01-04; the runner splits them into the
+main child (101-109) and the pack child (201-208) so no strategy is
+evaluated twice in one evening.
 
 - Uses adaptive_engine.simulate_track_window with the signal_evaluator hook,
   so candidates get the SAME frozen sizing and costs as Track A (sleeve
@@ -123,8 +125,8 @@ POSITIONS_DDL = (
 
 
 def default_strategies():
-    """Live-shadow default: shadow-status candidates only (101-109).
-    Replay-only A1-A8 are absent unless explicitly listed."""
+    """Live-shadow default: shadow-status candidates (all 17:
+    101-109 and 201-208 from Mon 2027-01-04)."""
     return ac.live_shadow_strategies()
 
 
@@ -352,7 +354,7 @@ def load_market_sqlite(path, session_day):
 
 
 def main(argv=None, turso_writer=None):
-    ap = argparse.ArgumentParser(description='Shadow-evaluate candidate strategies 101-109 (observation only; replay-only 201-208 only when explicitly listed).')
+    ap = argparse.ArgumentParser(description='Shadow-evaluate candidate strategies 101-109 and 201-208 (observation only).')
     ap.add_argument('--db', required=True, help='sidecar adaptive.sqlite path')
     ap.add_argument('--session', required=True, help='session day YYYY-MM-DD')
     ap.add_argument('--namespace', default='adaptive_v1')
@@ -361,8 +363,8 @@ def main(argv=None, turso_writer=None):
     group.add_argument('--market-sqlite', default=None, help='local market.sqlite snapshot (as refreshed by the adaptive runner)')
     ap.add_argument('--strategies', default=None,
                     help='comma-separated candidate ids to run (only these); '
-                         'default is the live-shadow set 101-109, replay-only '
-                         '201-208 run only when explicitly listed here')
+                         'default is the live-shadow set (all 17); '
+                         'list a subset here to run only those')
     ap.add_argument('--turso', action='store_true',
                     help='also mirror the shadow results to the Turso adaptive_candidate_* tables')
     a = ap.parse_args(argv)

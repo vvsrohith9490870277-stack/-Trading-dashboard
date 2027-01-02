@@ -58,9 +58,11 @@ def run_morning_fill(db, signals, quotes, session_day, env=None,
     if total is None:
         return {'status': 'blocked', 'reason': reason, 'filled': 0,
                 'skipped': []}
-    # Only eligible strategies may fill (101-109). Replay-only
-    # 201-208 never fill unless VVS approves promotion, which would
-    # move them into eligible_strategies in the policy first.
+    # Only eligible strategies may fill. VVS approved 2027-01-01:
+    # all 17 (101-109 and 201-208) are eligible in the policy from
+    # Mon 2027-01-04, Rs15,000/sleeve, 1 slot each, Rs255,000 max.
+    # The replay_only check below stays as a fail-closed guard: a
+    # strategy listed there in policy never fills.
     strategies = [int(s) for s in (policy.get('eligible_strategies')
                                    or policy['strategies'])]
     replay_only = {int(s) for s in

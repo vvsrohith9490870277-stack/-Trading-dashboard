@@ -88,11 +88,14 @@ class BuildPicksTest(unittest.TestCase):
         self.assertEqual(out['rows'], [])
         self.assertEqual(out['cash_gate'], 'red')
 
-    def test_only_live_shadow_strategies_ranked(self):
+    def test_a_pack_ranked_unknown_strategy_not(self):
+        # All 17 live from Mon 2027-01-04: 205 ranks like 101;
+        # a frozen-seven id is still never ranked here.
         signals = {205: SIGNALS[101], 7: SIGNALS[101]}
         out = atp.build_picks(signals, FRAMES, '2026-12-17',
                               adv_floor_inr=1_000_000)
-        self.assertEqual(out['rows'], [])
+        self.assertEqual([r['strategy'] for r in out['rows']],
+                         [205, 205, 205])
 
 
 class PublishTest(unittest.TestCase):
@@ -117,23 +120,33 @@ class PublishTest(unittest.TestCase):
 
 
 class RegistryTest(unittest.TestCase):
-    def test_a_pack_all_replay_only_in_w52(self):
-        self.assertEqual(atp.live_shadow_pack_ids(), [])
-        for sid in range(201, 209):
-            self.assertEqual(atp.REGISTRY[sid]['status'], 'replay_only')
-        for sid in range(101, 110):
+    def test_all_17_live_shadow_from_4jan(self):
+        self.assertEqual(atp.live_shadow_pack_ids(),
+                         list(range(201, 209)))
+        for sid in list(range(101, 110)) + list(range(201, 209)):
             self.assertEqual(atp.REGISTRY[sid]['status'], 'live_shadow')
 
 
 class RunnerStepsTest(unittest.TestCase):
-    def test_pack_child_not_started_when_all_replay_only(self):
+    def test_pack_child_starts_201_208_when_simulated(self):
         import adaptive_runner as ar
         started = []
-        out = ar.pack_step('2026-12-17',
-                           runner_fn=lambda ids: started.append(ids))
+        out = ar.pack_step(
+            '2027-01-04', runner_fn=lambda ids: started.append(ids),
+            daily_report={'simulation_status': 'SIMULATED'})
+        self.assertEqual(started, [list(range(201, 209))])
+        self.assertEqual(out['status'], 'OK')
+        self.assertEqual(out['started'], list(range(201, 209)))
+
+    def test_pack_child_skipped_on_blocked_stale_input(self):
+        import adaptive_runner as ar
+        started = []
+        out = ar.pack_step(
+            '2027-01-04', runner_fn=lambda ids: started.append(ids),
+            daily_report={'simulation_status': 'BLOCKED_STALE_INPUT'})
         self.assertEqual(started, [])
         self.assertEqual(out['status'], 'SKIPPED')
-        self.assertEqual(out['reason'], 'a_pack_replay_only_w52')
+        self.assertEqual(out['reason'], 'daily_not_simulated')
 
     def test_one_step_failing_does_not_fail_adaptive_eod(self):
         import adaptive_runner as ar
@@ -187,12 +200,12 @@ class TopPickInputsTest(unittest.TestCase):
         with mock.patch.object(ar, 'STATE', Path(state_dir)):
             return ar._top_pick_inputs(day)
 
-    def test_replay_only_skipped_patched_live_shadow_included(self):
+    def test_all_17_evaluated_for_top_picks(self):
         import pandas as pd
         import adaptive_candidates as ac
         called = []
 
-        def stub(sid, frame, universe=None):
+        def stub(sid, frame, universe=None, sector_map=None):
             called.append(sid)
             return {'entry_condition': pd.Series([True] * len(frame))}
 
@@ -200,17 +213,21 @@ class TopPickInputsTest(unittest.TestCase):
             dates = make_market_db(td, ['AAA-EQ', 'BBB-EQ'], 40)
             with mock.patch.object(ac, 'candidate_signals', stub):
                 signals, _ = self._inputs(td, dates[-1])
-                # 201-208 replay_only in W52: never evaluated.
-                self.assertFalse(any(201 <= s <= 208 for s in called))
-                self.assertNotIn(205, signals)
-                self.assertEqual(sorted(signals), list(range(101, 110)))
-                # Promoted survivor works with no range() edit.
+                # All 17 live from Mon 2027-01-04: every strategy
+                # is evaluated for top picks.
+                self.assertEqual(
+                    sorted(set(called)),
+                    list(range(101, 110)) + list(range(201, 209)))
+                self.assertEqual(
+                    sorted(signals),
+                    list(range(101, 110)) + list(range(201, 209)))
+                # A future replay_only entry would be skipped again.
                 called.clear()
                 with mock.patch.dict(atp.REGISTRY[205],
-                                     {'status': 'live_shadow'}):
+                                     {'status': 'replay_only'}):
                     signals, _ = self._inputs(td, dates[-1])
-                self.assertIn(205, called)
-                self.assertIn(205, signals)
+                self.assertNotIn(205, called)
+                self.assertNotIn(205, signals)
 
     def test_lookback_window_drops_old_bars(self):
         import adaptive_candidates as ac
@@ -219,7 +236,7 @@ class TopPickInputsTest(unittest.TestCase):
             dates = make_market_db(td, [f'S{i}-EQ' for i in range(5)], 900)
             with mock.patch.object(
                     ac, 'candidate_signals',
-                    lambda sid, frame, universe=None:
+                    lambda sid, frame, universe=None, sector_map=None:
                     {'entry_condition': frame['close'] > 0}):
                 _, frames = self._inputs(td, dates[-1])
             self.assertEqual(len(frames), 5)
@@ -248,7 +265,7 @@ class TopPickInputsTest(unittest.TestCase):
                 'trade_date', conn, params=(day,))
             conn.close()
             expected = {}
-            for sid in range(101, 110):
+            for sid in list(range(101, 110)) + list(range(201, 209)):
                 picked = []
                 for symbol, frame in bars.groupby('symbol'):
                     frame = frame.reset_index(drop=True)
@@ -274,7 +291,7 @@ class TopPickInputsTest(unittest.TestCase):
                 'import resource, sys\n'
                 'from pathlib import Path\n'
                 'import adaptive_candidates as ac\n'
-                'ac.candidate_signals = lambda sid, frame, universe=None:'
+                'ac.candidate_signals = lambda sid, frame, universe=None, sector_map=None:'
                 " {'entry_condition': frame['close'] > 0}\n"
                 'import adaptive_runner as ar\n'
                 f'ar.STATE = Path({td!r})\n'

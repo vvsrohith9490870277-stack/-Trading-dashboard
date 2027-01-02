@@ -1,6 +1,6 @@
 // Adaptive Engine screen: the frozen seven (paper_v2, not in the
-// adaptive book) vs the 17 adaptive strategies (C101-C109 shadow +
-// A1-A8 replay-only).
+// adaptive book) vs the 17 adaptive strategies (C101-C109 + A1-A8,
+// all live shadow + simulated live paper from Mon 2027-01-04).
 // Read-only. Nothing here promotes, demotes, spawns or trades anything.
 // Data provenance, stated on the screen itself:
 //   - Main 7: public/data/historical.json (saved research export, as of 2026-11-06).
@@ -66,11 +66,11 @@ export default function AdaptiveEngine({refreshKey = 0} = {}) {
   // pinned to paper_v2/adaptive (see usePinnedAnalytics). The server
   // shadow queries are still LIMIT 9 (Senior-owned); this screen is
   // registry-driven for all 17 and shows explicit N/A for any row the
-  // read does not return, including replay-only A1-A8 live-shadow.
+  // read does not return.
   const analytics = usePinnedAnalytics(refreshKey);
   const shadow = analytics.data?.adaptive?.shadow_candidates ?? null;
   const [trendId, setTrendId] = useState(1);
-  const [evidenceKind, setEvidenceKind] = useState('live_shadow');
+  const [evidenceKind, setEvidenceKind] = useState('live_paper');
   // Candidate metrics: Senior adaptive analytics, evidence string +
   // strategies[]; switching kind refetches with evidence= param.
   const adaptiveRead = usePinnedAnalytics(refreshKey, `/api/dashboard?view=analytics&book=adaptive&evidence=${evidenceKind}`);
@@ -84,16 +84,16 @@ export default function AdaptiveEngine({refreshKey = 0} = {}) {
   const liveState = shadowState(shadow);
 
   return <div className="ad-screen">
-    <div className="ad-hero"><div><span className="ad-eyebrow">Adaptive engine · shadow + replay</span><h1>Adaptive Engine</h1>
-      <p>The frozen seven run the live paper book and are not in the adaptive book. Candidates C101–C109 watch from the side (live shadow) and A1–A8 are replay-only; none of the 17 ever trades or places orders. Replay and live-shadow evidence are shown one kind at a time and never summed. No promotion or demotion happens here; promotion is {PROMOTION_NOT_EVALUATED}.</p></div>
+    <div className="ad-hero"><div><span className="ad-eyebrow">Adaptive engine · live paper + shadow</span><h1>Adaptive Engine</h1>
+      <p>The frozen seven run the live paper book and are not in the adaptive book. All 17 candidates (C101–C109 and A1–A8) run live shadow and simulated live paper (₹15,000 per sleeve, 1 slot each, ₹255,000 max); none ever places a real order. Replay and live-shadow evidence are shown one kind at a time and never summed. No promotion or demotion happens here; promotion is {PROMOTION_NOT_EVALUATED}.</p></div>
       <div className="ad-hero-figure"><span>Latest live shadow date</span><strong>{aHealth.latestTradeDate ?? 'N/A'}</strong>
         <small>{liveState === 'live' ? `Live shadow rows as of ${aHealth.latestTradeDate}` : NOT_AVAILABLE_YET}</small></div>
     </div>
     <div className="ad-tiles">
-      <Tile label="Adaptive candidates" value={String(cands.length)} hint="C101–C109 shadow + A1–A8 replay-only"/>
+      <Tile label="Adaptive candidates" value={String(cands.length)} hint="C101–C109 + A1–A8, all live"/>
       <Tile label="Main strategies" value="7" hint="Frozen · run paper_v2, not in adaptive book"/>
       <Tile label="Forward shadow days" value={aHealth.daysObserved === undefined ? 'N/A' : String(aHealth.daysObserved)} hint={aHealth.available ? 'Observed live shadow, not replay' : NOT_AVAILABLE_YET}/>
-      <Tile label="Shadow candidates with a live row" value={`${cands.filter(c => c.live).length} / 9`} hint="A1–A8 live-shadow is N/A (replay-only)"/>
+      <Tile label="Shadow candidates with a live row" value={`${cands.filter(c => c.live).length} / ${cands.length}`} hint="All 17 live from Mon 4 Jan 2027"/>
       <Tile label="Evidence shown" value={evidenceLabel(evidenceKind)} hint="One kind at a time, never summed"/>
       <Tile label="Research export" value={history.data.asOf ?? 'N/A'} hint={`${history.data.coverage?.current ?? '?'} of ${history.data.coverage?.universe ?? '?'} symbols current`}/>
     </div>
@@ -112,14 +112,14 @@ export default function AdaptiveEngine({refreshKey = 0} = {}) {
       </div>
     </Section>
 
-    <Section eyebrow="17 candidates · C101–C109 shadow + A1–A8 replay-only" title="Adaptive candidates">
+    <Section eyebrow="17 candidates · C101–C109 + A1–A8, all live paper + shadow" title="Adaptive candidates">
       <EvidenceToggle value={evidenceKind} onChange={setEvidenceKind}/>
       {evidenceKind === 'live_paper'
-        ? <p className="ad-muted">Live paper evidence only: simulated fills from the adaptive paper book (adaptive_paper_v1), otherwise explicit N/A. A1–A8 are replay-only and hold no live paper fills until a promotion policy decision. Paper figures are never summed with shadow or replay figures, and never touch Paper V2.</p>
+        ? <p className="ad-muted">Live paper evidence only: simulated fills from the adaptive paper book (adaptive_paper_v1), otherwise explicit N/A. All 17 sleeves fill simulated paper at ₹15,000 with 1 slot each. Paper figures are never summed with shadow or replay figures, and never touch Paper V2.</p>
         : evidenceKind === 'replay'
         ? <p className="ad-muted">Replay evidence only: historical simulation rows from the adaptive analytics read, otherwise explicit N/A. Replay figures are never summed with live-shadow figures.</p>
         : liveState === 'live'
-        ? <p className="ad-muted">Live shadow rows as of {aHealth.latestTradeDate}, read from the live shadow tables. Simulated shadow equity and closed trades only; candidates never trade the paper book. A1–A8 are replay-only, so their live-shadow cells are N/A.</p>
+        ? <p className="ad-muted">Live shadow rows as of {aHealth.latestTradeDate}, read from the live shadow tables. Simulated shadow equity and closed trades only; live paper fills are the separate Live paper evidence.</p>
         : <p className="ad-muted">Live shadow results are “{NOT_AVAILABLE_YET}”: the live shadow tables hold no candidate rows yet, so every live metric below is N/A (“{NOT_AVAILABLE_YET}”). No synthetic or fixture numbers are shown instead.</p>}
       <SortTable caption="adaptive candidates, evidence metrics" rows={cands} rowKey={r => r.id} pageSize={cands.length} columns={[
         {key: 'id', title: 'Candidate', render: (v, r) => <span><strong>{strategyCode(v)}</strong> · {r.name}</span>},
@@ -130,7 +130,7 @@ export default function AdaptiveEngine({refreshKey = 0} = {}) {
         {key: 'equityPaise', title: 'Shadow equity', align: 'right', render: v => v === null || v === undefined ? naCell : inr(v / 100, 0)},
         {key: 'missingReason', title: 'Why N/A', render: (v, r) => v ? <span className="ad-muted ad-fine">{v}</span> : <span className="ad-muted ad-fine">live row {r.tradeDate ?? ''}</span>},
         {key: 'promotion', title: 'Promotion', render: (v, r) => {
-          if (evidenceKind !== 'live_shadow' || r.id >= 200) return <span className="ad-muted ad-fine">N/A — promotion is judged on live shadow only</span>;
+          if (evidenceKind !== 'live_shadow') return <span className="ad-muted ad-fine">N/A — promotion is judged on live shadow only</span>;
           const p = promotionLabel(shadow, r.id);
           return <span><Tag tone={p.verdict === 'yes' ? 'good' : p.verdict === 'no' ? 'warn' : 'neutral'}>{p.verdict}</Tag>{' '}<span className="ad-muted ad-fine">{p.reasons[0] ?? ''}</span></span>;
         }},
