@@ -959,7 +959,12 @@ def sync(db,api,target,symbols,max_requests=None,sleep=time.sleep,wait_budget=Fa
     candles=api.history(sym,start,target);requests+=1;transport=0;break
    except RuntimeError as e:
     err=str(e)
-    if err in ('market_data_budget_exhausted_minute','market_data_budget_exhausted_second','market_data_budget_restart_safety') and waited+step<=wait_cap:
+    if err in ('market_data_budget_exhausted_minute','market_data_budget_exhausted_second','market_data_budget_restart_safety','market_data_rate_limit') and waited+step<=wait_cap:
+     # Weekend/evening catch-up pacing (2 Jan 2027): a provider 429
+     # during the uncapped sync waits out the same bounded budget
+     # window as the per-minute cap and retries THIS symbol, instead
+     # of stopping the whole sync partial (1 Jan 19:41 run). The
+     # morning capped sync (wait_cap=0) still stops at once.
      sleep(step);waited+=step;continue
     if err.startswith('market_data_error_') and '300' in err:invalid.append({'symbol':sym,'reason':'invalid_symbol'});requests+=1;break
     if 'budget_exhausted' in err or err=='market_data_rate_limit':
